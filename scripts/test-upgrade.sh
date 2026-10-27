@@ -279,6 +279,17 @@ else
   FAILED=$((FAILED + 1))
 fi
 
+# --- 11b: review tier is limited to the chosen CI platform ---
+TOTAL=$((TOTAL + 1))
+if grep -q 'is skipped entirely. It is neither reviewed nor' "$SKILL_FILE" \
+    && grep -q "when the platform is \`jenkins\`" "$SKILL_FILE"; then
+  echo "PASS: SKILL.md limits review-tier files (and Jenkinsfile first-run) to the CI platform"
+  PASSED=$((PASSED + 1))
+else
+  echo "FAIL: SKILL.md does not limit review-tier files to the CI platform"
+  FAILED=$((FAILED + 1))
+fi
+
 # --- 12: overwrite tier is managed (never discards local edits) ---
 echo ""
 echo "=== Managed overwrite tier ==="

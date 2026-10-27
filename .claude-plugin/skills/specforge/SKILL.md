@@ -726,6 +726,12 @@ host).
 10. **Review tier:** For each file in the "review" list, handle upgrade
     review. The `Jenkinsfile` entry has a dedicated flow (step 10a);
     every other review-tier entry uses the generic flow (step 10b).
+    Platform files belong to one CI platform: an entry that exists only
+    under `$CPF/scaffold/<other>/`, where `<other>` is not the platform
+    chosen in step 6, is skipped entirely. It is neither reviewed nor
+    added; the `Jenkinsfile` is reviewed only for `jenkins`, and
+    `.gitlab/...` files only for `gitlab`. Entries under
+    `$CPF/scaffold/common/` apply to every platform.
 
     10a. **Jenkinsfile upstream-cache flow (ADR-008).** The baseline is
     the previously shipped plugin copy cached at
@@ -750,9 +756,10 @@ host).
        `bash "$HELPER" accept "$HOST" "$CACHE" "$NEW"`. On decline, run
        `bash "$HELPER" decline "$HOST" "$CACHE" "$NEW"`. Both paths
        refresh the cache so the same diff will not reappear next run.
-    5. Exit 2 (fresh install -- neither cache nor host exists): run
-       `bash "$HELPER" first-run "$HOST" "$CACHE" "$NEW"` without
-       prompting, seeding both the host copy and the cache.
+    5. Exit 2 (fresh install -- neither cache nor host exists): only
+       when the platform is `jenkins` (step 10 already skips this flow
+       otherwise), run `bash "$HELPER" first-run "$HOST" "$CACHE" "$NEW"`
+       without prompting, seeding both the host copy and the cache.
     6. Any other exit code: stop the review tier with an error and
        surface stderr from the helper.
 
