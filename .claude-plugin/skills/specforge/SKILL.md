@@ -677,7 +677,15 @@ host).
    alpha.12 guide is `cpf-migrate-alpha12.sh`; future versions get
    their own scripts (naming convention
    `cpf-migrate-<version-suffix>.sh`). Run as
-   `bash "$CPF/lib/cpf-migrate-alpha12.sh"`. The
+   `bash "$CPF/lib/cpf-migrate-alpha12.sh"`. Run without a TTY (as
+   here), the script never picks an answer itself: when it needs the
+   policy-seed answer it prints the question with a recommendation and
+   exits 4 without marking the migration applied. Relay the question
+   and the recommendation to the user (`infer` when the project already
+   has `.prettierignore`, `.markdownlint-cli2.yaml`, or
+   `.cpf/shellcheck-excludes.txt`: `defaults` would replace their
+   excludes), then rerun with
+   `CPF_MIGRATE_ANSWER=<defaults|infer|skip>`. The
    migration script handles its own idempotence (appends to
    `.specforge-migrations-applied` on success) and belt-and-suspenders
    suppresses itself on the cpf source repo (complementing step 1). A

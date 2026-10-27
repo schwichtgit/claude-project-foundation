@@ -180,6 +180,44 @@ else
     fail "verify-quality did not emit deprecation notice: $HOOK_OUT"
 fi
 
+# --- no answer without a TTY: ask, exit 4, do not mark applied ---
+echo ""
+echo "=== no answer: exit 4, not marked applied, recommendation ==="
+
+FIX_NOANS="$(make_fixture no-answer)"
+NOANS_RC=0
+NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || NOANS_RC=$?
+if [[ "$NOANS_RC" -eq 4 ]] && grep -qF 'Rerun with CPF_MIGRATE_ANSWER' <<<"$NOANS_OUT"; then
+    pass "no answer and no TTY: exit 4 with rerun instructions"
+else
+    fail "no answer: rc=$NOANS_RC out=$NOANS_OUT"
+fi
+if ! grep -qs . "$FIX_NOANS/.specforge-migrations-applied"; then
+    pass "unanswered migration is not marked applied"
+else
+    fail "unanswered migration was marked applied"
+fi
+if grep -qF '(recommended: defaults)' <<<"$NOANS_OUT"; then
+    pass "no lint configs: recommends defaults"
+else
+    fail "expected defaults recommendation: $NOANS_OUT"
+fi
+printf 'dist/\n' >"$FIX_NOANS/.prettierignore"
+NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || true
+if grep -qF '(recommended: infer)' <<<"$NOANS_OUT"; then
+    pass "existing .prettierignore: recommends infer"
+else
+    fail "expected infer recommendation: $NOANS_OUT"
+fi
+BAD_RC=0
+BAD_OUT="$(CPF_MIGRATE_ANSWER=maybe run_migrate "$FIX_NOANS" </dev/null 2>&1)" || BAD_RC=$?
+if [[ "$BAD_RC" -eq 4 ]] && grep -qF "unrecognized answer 'maybe'" <<<"$BAD_OUT" \
+    && ! grep -qs . "$FIX_NOANS/.specforge-migrations-applied"; then
+    pass "unrecognized answer: exit 4, not marked applied"
+else
+    fail "unrecognized answer: rc=$BAD_RC out=$BAD_OUT"
+fi
+
 # --- testing_step 8: idempotence (no re-prompt on second run) ---
 echo ""
 echo "=== idempotence ==="

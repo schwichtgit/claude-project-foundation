@@ -13,7 +13,10 @@
 #      prompting.
 #   3. Policy seed prompt. If .cpf/policy.json is absent, prompts
 #      `Create .cpf/policy.json? [defaults/infer/skip]` and handles
-#      each answer.
+#      each answer. `infer` is recommended when the host already has
+#      lint configs (.prettierignore, .markdownlint-cli2.yaml,
+#      .cpf/shellcheck-excludes.txt): `defaults` would replace their
+#      excludes with the bundled ones.
 #   4. Reorg notice. Enumerates each path listed in reorg_paths and
 #      names the `.cpf/overrides/<path>` replacement target when the
 #      host copy diverges from the last-shipped scaffold version.
@@ -30,13 +33,17 @@
 #   cpf-migrate-alpha12.sh [--rerun-migration <version>]
 #     [--project-dir <path>] [--tiers-file <path>]
 #
-# Non-interactive testing: set CPF_MIGRATE_ANSWER={defaults,infer,skip}
-# to skip the read. No default; absence + TTY-absent drops to `skip`.
+# Non-interactive callers (the upgrade skill runs this without a TTY) set
+# CPF_MIGRATE_ANSWER={defaults,infer,skip}. Without an answer and without
+# a TTY, or with an unrecognized answer, the script prints the question
+# and the recommendation, exits 4, and does NOT mark the migration
+# applied, so the next run asks again.
 #
 # Exit codes:
 #   0  success (guide ran, or suppressed, or idempotent no-op)
 #   2  usage error or missing prerequisites
 #   3  policy validation / write failure
+#   4  answer needed: rerun with CPF_MIGRATE_ANSWER set
 
 set -euo pipefail
 
@@ -140,20 +147,45 @@ _mig_unmark_applied() {
 
 # --- policy seed -----------------------------------------------------------
 
+# Prints the answer; returns 1 when there is none (no CPF_MIGRATE_ANSWER
+# and no TTY to read from).
 _mig_read_answer() {
     local answer=""
     if [[ -n "${CPF_MIGRATE_ANSWER:-}" ]]; then
         printf '%s' "$CPF_MIGRATE_ANSWER"
         return 0
     fi
-    # Non-interactive fallback: default to skip. Callers driving the guide
-    # in CI should set CPF_MIGRATE_ANSWER explicitly.
     if ! [[ -t 0 ]]; then
-        printf 'skip'
-        return 0
+        return 1
     fi
     IFS= read -r answer || true
     printf '%s' "$answer"
+}
+
+# `infer` when the host has lint configs to infer from, else `defaults`.
+_mig_recommended_answer() {
+    local project_dir="$1" f
+    for f in .prettierignore .markdownlint-cli2.yaml .cpf/shellcheck-excludes.txt; do
+        if [[ -f "$project_dir/$f" ]]; then
+            printf 'infer'
+            return 0
+        fi
+    done
+    printf 'defaults'
+}
+
+_mig_answer_needed() {
+    local project_dir="$1" why="$2" rec
+    rec="$(_mig_recommended_answer "$project_dir")"
+    echo "policy: $why" >&2
+    echo "  Create .cpf/policy.json? [defaults/infer/skip] (recommended: $rec)" >&2
+    if [[ "$rec" == infer ]]; then
+        echo "  This project has lint configs; infer keeps their excludes," \
+            "defaults would replace them with the bundled ones." >&2
+    fi
+    echo "  Rerun with CPF_MIGRATE_ANSWER=<answer>. The migration is not" \
+        "marked applied until it is answered." >&2
+    return 4
 }
 
 _mig_prompt_policy_seed() {
@@ -164,9 +196,13 @@ _mig_prompt_policy_seed() {
         return 0
     fi
 
-    echo "Create .cpf/policy.json? [defaults/infer/skip]"
+    echo "Create .cpf/policy.json? [defaults/infer/skip]" \
+        "(recommended: $(_mig_recommended_answer "$project_dir"))"
     local answer
-    answer="$(_mig_read_answer)"
+    if ! answer="$(_mig_read_answer)"; then
+        _mig_answer_needed "$project_dir" "no answer (no TTY and CPF_MIGRATE_ANSWER unset)"
+        return $?
+    fi
     answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
 
     case "$answer" in
@@ -181,9 +217,8 @@ _mig_prompt_policy_seed() {
                 "INFRA-019 deprecation notice until .cpf/policy.json is created."
             ;;
         *)
-            echo "policy: unrecognized answer '$answer'; treating as skip." >&2
-            echo "policy: skipped. Subsequent hook runs will emit the" \
-                "INFRA-019 deprecation notice until .cpf/policy.json is created."
+            _mig_answer_needed "$project_dir" "unrecognized answer '$answer'"
+            return $?
             ;;
     esac
 }
