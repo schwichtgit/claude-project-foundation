@@ -244,6 +244,12 @@ copy when the project has no `.cpf/runtime/verify.sh`.
    managed; an existing file keeps its `config:` block, other keys, and
    comments. A nonzero exit aborts init with the generator's stderr
    message; do not proceed to conflict resolution if generation failed.
+   Then run
+   `bash "$CPF/lib/cpf-coverage-report.sh" "$CLAUDE_PROJECT_DIR"` and
+   show its output: tracked files prettier or markdownlint support that
+   the policy neither includes nor excludes. Ask whether an earlier CI
+   job or hook checked them; if so, offer to add the suggested globs to
+   the tool's `include` (or to `exclude` to leave them out on purpose).
 10. **Conflict resolution via diffs:** For each file that already exists in
     the target project:
     - If the existing file is identical to the scaffold version, skip it
@@ -792,7 +798,12 @@ host).
     policy's `hooks`, and manages only the `ignores:` list of
     `.markdownlint-cli2.yaml`. A nonzero exit aborts upgrade with the
     generator's stderr message; do not proceed to "new files" if
-    generation failed.
+    generation failed. Then run
+    `bash "$CPF/lib/cpf-coverage-report.sh" "$CLAUDE_PROJECT_DIR"` and
+    show its output: tracked files prettier or markdownlint support that
+    the policy neither includes nor excludes. Ask whether an earlier CI
+    job or hook checked them; if so, offer to add the suggested globs to
+    the tool's `include` (or to `exclude` to leave them out on purpose).
 14. **New files:** Files present in the scaffold but not listed in any
     tier in `upgrade-tiers.json` (and not under a plugin-cache prefix)
     are handled like the overwrite tier (step 9): installed without
