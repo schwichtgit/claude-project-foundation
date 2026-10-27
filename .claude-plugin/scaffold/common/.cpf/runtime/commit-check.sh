@@ -84,13 +84,13 @@ check_prose() {
     if _has_emoji "$text"; then
         err "Emoji in $label."
     fi
-    if grep -qiE "\\b(I have|I've|I updated|I fixed|I added|I removed|I refactored)\\b" <<<"$text"; then
+    if grep -qiE "\\b(I have|I've|I updated|I fixed|I added|I removed|I refactored|my changes)\\b" <<<"$text"; then
         err "Self-referential language in $label."
     fi
     if grep -qiE "\\b(Certainly|I'd be happy to|As an AI|Happy to help)\\b" <<<"$text"; then
         err "AI filler language in $label."
     fi
-    if grep -qiE '\b(seamless|robust|powerful|elegant|streamlined|polished|enhanced|refined)\b' <<<"$text"; then
+    if grep -qiE '\b(seamless|robust|powerful|elegant|streamlined|polished|enhanced|refined|beautified|improved efficiency)\b' <<<"$text"; then
         err "Marketing adjective in $label."
     fi
     if grep -qiE '\b(Anthropic|GPT|OpenAI|Copilot)\b' <<<"$text"; then
