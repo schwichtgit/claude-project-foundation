@@ -9,7 +9,9 @@
         ".claude/mind.*",
         "LICENSE",
         ".cpf/scripts/hooks/pre-commit",
-        ".cpf/scripts/hooks/commit-msg"
+        ".cpf/scripts/hooks/commit-msg",
+        ".terraform/**",
+        "**/.terraform/**"
       ],
       "orchestrator": "none",
       "severity": "error"
@@ -22,7 +24,9 @@
         "**/node_modules/**",
         ".venv/**",
         "**/.venv/**",
-        "**/target/**"
+        "**/target/**",
+        ".terraform/**",
+        "**/.terraform/**"
       ],
       "orchestrator": "none",
       "severity": "error"

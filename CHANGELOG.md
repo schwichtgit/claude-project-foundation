@@ -53,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `commit-check.sh --title-length warn` reports an over-long title as a
   warning, and the GitHub commit-standards job passes it for PRs opened
   by `dependabot[bot]`; every other title rule still applies.
+- The default policy for new projects excludes OpenTofu/Terraform
+  provider caches (`.terraform/**`, `**/.terraform/**`) from prettier
+  and markdownlint. Existing projects add the globs to their own
+  `.cpf/policy.json`, which upgrade never overwrites. Reported by a CPF
+  downstream project.
 - shellcheck resolves `shellcheck-py` from `.venv` or `uv run --frozen`
   when `uv.lock` lists it.
 - Doctor install hints for prettier, markdownlint-cli2, and shellcheck
