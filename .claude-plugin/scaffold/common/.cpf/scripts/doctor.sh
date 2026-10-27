@@ -125,6 +125,38 @@ check_tool() {
   fi
 }
 
+# The project's own Claude Code Stop hook also runs `task lint`/`task test`
+# while cpf's verify-quality uses the task orchestrator: both run on every
+# stop, at the same time, and concurrent `npm ci` runs corrupt
+# node_modules. Prints the offending hook command and returns 0 when found.
+TASK_RUN_RE='(^|[;&|(`[:space:]])task[[:space:]]+(lint|test)([[:space:]]|$|[;&|)])'
+detect_duplicate_task_stop_hook() {
+  local project_dir="$1" f cmd script
+  [[ "$(jq -r '.hooks["verify-quality"].orchestrator // empty' "$project_dir/.cpf/policy.json" 2>/dev/null)" == "task" ]] \
+    || return 1
+  for f in "$project_dir/.claude/settings.json" "$project_dir/.claude/settings.local.json"; do
+    [[ -f "$f" ]] || continue
+    while IFS= read -r cmd; do
+      [[ -n "$cmd" ]] || continue
+      if grep -qE "$TASK_RUN_RE" <<<"$cmd"; then
+        printf '%s\n' "$cmd"
+        return 0
+      fi
+      # Scripts the command runs, resolved against the project.
+      while IFS= read -r script; do
+        script="${script//\$\{CLAUDE_PROJECT_DIR\}/$project_dir}"
+        script="${script//\$CLAUDE_PROJECT_DIR/$project_dir}"
+        [[ "$script" == /* ]] || script="$project_dir/$script"
+        if [[ -f "$script" ]] && grep -qE "$TASK_RUN_RE" "$script"; then
+          printf '%s\n' "$cmd"
+          return 0
+        fi
+      done < <(tr -d "\"'" <<<"$cmd" | grep -oE '[^[:space:]]+\.(sh|bash)' || true)
+    done < <(jq -r '.hooks.Stop[]?.hooks[]?.command // empty' "$f" 2>/dev/null)
+  done
+  return 1
+}
+
 output_text() {
   local platform="$1" project_types_str="$2" results="$3"
   local passed="$4" warnings="$5" failures="$6" missing_required="$7"
@@ -171,7 +203,9 @@ output_text() {
   if [[ -n "$policy_warn_msg" ]]; then
     echo ""
     echo "Checks"
-    echo "  $policy_warn_msg"
+    while IFS= read -r line; do
+      echo "  $line"
+    done <<<"$policy_warn_msg"
   fi
   echo ""
   echo "Summary: $passed passed, $warnings warning, $failures failure"
@@ -258,6 +292,16 @@ main() {
     policy_present="false"
     warnings=$((warnings + 1))
   fi
+  local dup_hook="" duplicate_task_hook="false"
+  if dup_hook="$(detect_duplicate_task_stop_hook "$PROJECT_DIR")"; then
+    duplicate_task_hook="true"
+    warnings=$((warnings + 1))
+    local dup_msg="WARN: a project Stop hook also runs task lint/test ($dup_hook)"
+    dup_msg+=$'\n'"  while .cpf/policy.json runs verify-quality with orchestrator task:"
+    dup_msg+=$'\n'"  both run on every stop, and concurrent npm ci runs corrupt node_modules."
+    dup_msg+=$'\n'"  Retire the project hook, or set hooks.verify-quality.orchestrator to none."
+    policy_warn_msg="${policy_warn_msg:+$policy_warn_msg$'\n'}$dup_msg"
+  fi
   # Pin compliance (.cpf/runtime/pins.sh): reported, never a doctor failure.
   local pins_sh="$PROJECT_DIR/.cpf/runtime/pins.sh"
   if [[ "$OUTPUT_FORMAT" == "json" ]]; then
@@ -266,7 +310,8 @@ main() {
       pins_json="$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$pins_sh" report --json 2>/dev/null || echo null)"
     fi
     output_json "$platform" "$project_types_str" "$results" "$passed" "$warnings" "$failures" "$policy_present" \
-      | jq --argjson p "${pins_json:-null}" '. + {pins: $p}'
+      | jq --argjson p "${pins_json:-null}" --argjson d "$duplicate_task_hook" \
+        '. + {pins: $p} | .checks.duplicate_task_stop_hook = $d'
   else
     output_text "$platform" "$project_types_str" "$results" "$passed" "$warnings" "$failures" "$missing_required" "$policy_warn_msg"
     if [[ -f "$pins_sh" ]]; then

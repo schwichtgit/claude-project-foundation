@@ -835,6 +835,13 @@ host).
     each finding's fix. Do not pin anything yourself. Say that CI
     reports findings as warnings until the project sets
     `"pins": {"severity": "error"}` in `.cpf/policy.json`.
+21. **Project checks:** Run `bash .cpf/scripts/doctor.sh` and relay its
+    "Checks" section. In particular, when a project Stop hook in
+    `.claude/settings*.json` also runs `task lint`/`task test` while the
+    policy's `verify-quality` orchestrator is `task`, both run on every
+    stop at the same time and concurrent `npm ci` runs corrupt
+    `node_modules`: offer to retire the project hook or to set the
+    orchestrator to `none`. Change neither without the user's answer.
 
 **Notes:**
 

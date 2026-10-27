@@ -1,0 +1,75 @@
+#!/bin/bash
+set -uo pipefail
+
+# Doctor's project checks: a project Stop hook that also runs
+# `task lint`/`task test` while cpf's verify-quality uses the task
+# orchestrator is reported (both would run at once on every stop).
+
+REPO_ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
+DOCTOR="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/scripts/doctor.sh"
+REGISTRY="$REPO_ROOT/.claude-plugin/scaffold/common/.specify/doctor-registry.json"
+
+PASSED=0
+FAILED=0
+
+pass() {
+    echo "PASS: $1"
+    PASSED=$((PASSED + 1))
+}
+
+fail() {
+    echo "FAIL: $1"
+    FAILED=$((FAILED + 1))
+}
+
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+# host <name> <orchestrator> <hook script body>
+host() {
+    local h="$WORKDIR/$1"
+    mkdir -p "$h/.cpf" "$h/.claude/hooks"
+    jq -n --arg o "$2" '{hooks: {"verify-quality": {orchestrator: $o, severity: "error"}}}' \
+        >"$h/.cpf/policy.json"
+    printf '#!/bin/bash\n%s\n' "$3" >"$h/.claude/hooks/check.sh"
+    # shellcheck disable=SC2016  # literal command, expanded by Claude Code
+    jq -n '{hooks: {Stop: [{hooks: [{type: "command", command: "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check.sh"}]}]}}' \
+        >"$h/.claude/settings.json"
+    echo "$h"
+}
+
+doctor() {
+    bash "$DOCTOR" --registry "$REGISTRY" --project-dir "$1" "${@:2}" 2>&1
+}
+
+H="$(host dup task 'cd frontend && task lint && task test')"
+OUT="$(doctor "$H")"
+if grep -q 'WARN: a project Stop hook also runs task lint/test' <<<"$OUT" \
+    && grep -q 'orchestrator to none' <<<"$OUT"; then
+    pass "project Stop hook script running task lint is reported"
+else
+    fail "duplicate not reported: $(grep -A3 Checks <<<"$OUT")"
+fi
+if [[ "$(doctor "$H" --output=json | jq -r '.checks.duplicate_task_stop_hook')" == true ]]; then
+    pass "JSON output sets checks.duplicate_task_stop_hook"
+else
+    fail "JSON flag missing"
+fi
+
+H="$(host none-orch none 'task lint')"
+if ! grep -q 'also runs task lint/test' <<<"$(doctor "$H")"; then
+    pass "orchestrator none: no warning"
+else
+    fail "warned although cpf does not run task"
+fi
+
+H="$(host other task 'echo done; npm run tasks')"
+if ! grep -q 'also runs task lint/test' <<<"$(doctor "$H")"; then
+    pass "hook without task lint/test: no warning"
+else
+    fail "false positive on a hook that does not run task"
+fi
+
+echo
+echo "Results: $PASSED passed, $FAILED failed"
+[[ "$FAILED" -eq 0 ]]

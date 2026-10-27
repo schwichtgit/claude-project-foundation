@@ -83,6 +83,8 @@ jobs:
         run: bash scripts/test-pins.sh
       - name: Lint coverage report test
         run: bash scripts/test-coverage-report.sh
+      - name: Doctor project checks test
+        run: bash scripts/test-doctor-checks.sh
       - name: Runtime survives a bare lib/ gitignore
         run: bash scripts/test-runtime-gitignore.sh
       - name: Asset resolver test
