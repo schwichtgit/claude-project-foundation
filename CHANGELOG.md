@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `verify.sh`. Doctor and upgrade show the report.
 - A project can pin a shellcheck version cpf has no checksum for by
   adding the release checksums to `.cpf/shellcheck-checksums`.
+- `lib/cpf-coverage-report.sh`: init and upgrade list tracked files that
+  prettier or markdownlint support but the policy neither includes nor
+  excludes, counted per extension. A CPF downstream project's policy
+  seed had silently dropped 99 tsx/ts/css files that its earlier
+  `prettier --check .` job covered.
+- Doctor warns when a project Stop hook in `.claude/settings*.json` also
+  runs `task lint`/`task test` while the policy's `verify-quality`
+  orchestrator is `task`: both ran on every stop, and their concurrent
+  `npm ci` runs corrupted `node_modules`. Upgrade relays the warning.
+  Reported by a CPF downstream project.
 - `"node": {"root": "<dir>"}` in `.cpf/policy.json` names where the node
   linters are pinned and installed, for monorepos whose tooling lives in
   a subdirectory such as `frontend/`. The runtime, `pins.sh`, and the CI
@@ -107,6 +117,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Reported by a CPF downstream project.
 - The Jenkins template installs `curl` and `xz`, which the pinned
   shellcheck download needs.
+- The policy migration (`cpf-migrate-alpha12.sh`) no longer picks
+  `skip` without a terminal, which is how upgrade runs it, and records
+  the migration as applied. Without `CPF_MIGRATE_ANSWER`, or with an
+  unrecognized answer, it prints the question and exits 4 unmarked;
+  upgrade relays the question. It recommends `infer` when the project
+  has lint configs, since `defaults` would replace their excludes.
+  Reported by a CPF downstream project.
+- Upgrade reviews CI files only for the project's CI platform. A GitHub
+  project was offered a Jenkinsfile. Reported by a CPF downstream
+  project.
+- The commit and PR prose rules block "my changes", "beautified", and
+  "improved efficiency". Reported by a CPF downstream project.
 - The Taskfile orchestrator puts `~/.cargo/bin` on `PATH`, as the legacy
   checks did. Without it, `task lint` and `task test` failed with exit
   127 in the Claude Code Stop hook for Rust projects. Reported by a CPF
