@@ -24,10 +24,11 @@ if command -v jq >/dev/null 2>&1; then
     fi
 fi
 
-PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 # shellcheck source=_runtime.sh
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
+# Check the checkout the session's shell is in (a worktree, if it is in one).
+PROJECT_ROOT="$(cpf_hook_project_root)"
 RUNTIME="$(cpf_runtime_dir "$PROJECT_ROOT")"
 cpf_runtime_version_note "$PROJECT_ROOT"
 

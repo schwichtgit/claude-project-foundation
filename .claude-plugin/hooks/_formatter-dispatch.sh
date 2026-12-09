@@ -24,7 +24,8 @@ find_prettier_root() {
     local dir
     dir=$(dirname "$file_path")
     local git_root
-    git_root=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+    # The file's own checkout, not the shell's: in a worktree they differ.
+    git_root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo "")
     while [[ "$dir" != "/" ]]; do
         if [[ -f "$dir/package.json" ]]; then
             echo "$dir"
@@ -50,7 +51,9 @@ find_prettier_root() {
     return 1
 }
 
-# Project-root resolution shared by exclude lookups.
+# Project-root resolution shared by exclude lookups. The hooks that source
+# this file export CLAUDE_PROJECT_DIR as the checkout they work on
+# (cpf_hook_project_root), so a worktree resolves to itself.
 _cpf_dispatch_project_root() {
     if [[ -n "${CLAUDE_PROJECT_DIR:-}" ]]; then
         printf '%s\n' "$CLAUDE_PROJECT_DIR"

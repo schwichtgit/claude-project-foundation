@@ -60,6 +60,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In a git worktree, the Stop hook `format-changed` rewrote files in the
+  primary checkout. It listed changed files in the worktree the shell was
+  in, then formatted the same paths under `CLAUDE_PROJECT_DIR`, another
+  branch's working copy. The plugin hooks now resolve one checkout: the
+  shell's, when it is a worktree of the project, else
+  `CLAUDE_PROJECT_DIR`. `format-changed` takes its file list from that
+  checkout; `verify-quality` and `validate-pr` run its runtime;
+  `post-edit` reads policy and tool pins from the edited file's checkout.
 - A `.tool-versions` shellcheck version without a checksum, or a failed
   download, silently fell back to the shellcheck on `$PATH`. The reason
   is now shown on the warning.
