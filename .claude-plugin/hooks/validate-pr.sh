@@ -46,10 +46,10 @@ with open(f"{work}/body", "w") as f:
     f.write(body_match.group(1) if body_match else "")
 PYTHON_SCRIPT
 
-PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 # shellcheck source=_runtime.sh
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
+PROJECT_ROOT="$(cpf_hook_project_root)"
 CHECK="$(cpf_runtime_dir "$PROJECT_ROOT")/commit-check.sh"
 [[ -f "$CHECK" ]] || exit 0
 

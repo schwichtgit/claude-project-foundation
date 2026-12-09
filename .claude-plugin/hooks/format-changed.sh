@@ -37,7 +37,15 @@ SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 CPF_HOOK_LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 
-PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+# The changed-file list and the paths formatted must come from the same
+# checkout. In a git worktree the session's shell can sit in a different
+# checkout than CLAUDE_PROJECT_DIR; mixing the two rewrites files in a
+# checkout the session never touched.
+# shellcheck source=_runtime.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_runtime.sh"
+PROJECT_ROOT="$(cpf_hook_project_root)"
+export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
 
 # ADR-006 fallback decisions.
 # REMOVE AT v0.2.0
@@ -75,10 +83,10 @@ fi
 source "$SCRIPT_DIR/_formatter-dispatch.sh"
 
 # Discover changed files (exclude deleted files)
-changed_files=$(git diff --name-only --diff-filter=d HEAD 2>/dev/null || true)
+changed_files=$(git -C "$PROJECT_ROOT" diff --name-only --diff-filter=d HEAD 2>/dev/null || true)
 if [[ -z "$changed_files" ]]; then
     # Also check unstaged changes
-    changed_files=$(git diff --name-only --diff-filter=d 2>/dev/null || true)
+    changed_files=$(git -C "$PROJECT_ROOT" diff --name-only --diff-filter=d 2>/dev/null || true)
 fi
 
 if [[ -z "$changed_files" ]]; then

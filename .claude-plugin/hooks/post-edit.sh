@@ -34,6 +34,14 @@ SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 CPF_HOOK_LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 
+# Policy, excludes and tool pins come from the checkout that holds the
+# edited file, which in a git worktree is not CLAUDE_PROJECT_DIR.
+# shellcheck source=_runtime.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_runtime.sh"
+CLAUDE_PROJECT_DIR="$(cpf_hook_project_root "$(dirname "$FILE_PATH")")"
+export CLAUDE_PROJECT_DIR
+
 # REMOVE AT v0.2.0
 LEGACY_MODE=0
 SEVERITY="warning"

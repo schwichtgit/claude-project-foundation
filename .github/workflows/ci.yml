@@ -99,6 +99,8 @@ jobs:
         run: bash scripts/test-commit-msg.sh
       - name: Hook contract test
         run: bash scripts/test-hooks.sh
+      - name: Hook worktree root test
+        run: bash scripts/test-hook-worktree-root.sh
       - name: Hook JSON key test
         run: bash scripts/test-json-keys.sh
       - name: Scaffold quality test
