@@ -238,8 +238,8 @@ scan_ci() {
         elif grep -qE '(-g|--global)([[:space:]]|$)' <<<"$text"; then
             why="installs a linter globally"
         elif grep -qE '(prettier|markdownlint-cli2|shellcheck)@' <<<"$text" \
-            && grep -oE '(prettier|markdownlint-cli2|shellcheck)@[^[:space:]]*' <<<"$text" \
-            | grep -vqE '@[0-9]+\.[0-9]+\.[0-9]+$'; then
+            && grep -vqE '@[0-9]+\.[0-9]+\.[0-9]+$' \
+                <<<"$(grep -oE '(prettier|markdownlint-cli2|shellcheck)@[^[:space:]]*' <<<"$text")"; then
             why="installs a linter by version range"
         elif grep -qE 'shellcheck-py([[:space:]]|$|[<>~!])' <<<"$text"; then
             why="installs shellcheck-py without an exact version"

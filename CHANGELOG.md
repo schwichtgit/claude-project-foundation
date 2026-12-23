@@ -58,6 +58,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Doctor install hints for prettier, markdownlint-cli2, and shellcheck
   describe how to pin them instead of `npm install -g`, brew, or apt.
 
+### Security
+
+- Guard checks missed matches near the start of large inputs. Under
+  `set -o pipefail`, `echo "$x" | grep -q PAT` exits on the first match,
+  `echo` then dies of SIGPIPE, and the check reads "no match"
+  (shellcheck SC2337). Affected, now fixed:
+  - the pre-commit secret scan (AWS, OpenAI, GitHub, GitLab, Slack keys,
+    password/token assignments, credential paths): a key on line 1 of a
+    400 KB file was missed in every run;
+  - `validate-bash` (13 dangerous-command checks), `protect-files` (3),
+    `validate-pr` (recognising `gh pr create`);
+  - commit-check's standalone "Claude" rule on long texts, the CI-file
+    scan in `pins.sh`, the per-service opt-out in `verify.sh`, and a
+    doctor helper.
+- The guards now use `grep -q PAT <<<"$x"`.
+  `scripts/test-pipefail-guards.sh` checks each with a match on line 1 of
+  400 KB and rejects new pipes into `grep -q`.
+
 ### Fixed
 
 - In a git worktree, the Stop hook `format-changed` rewrote files in the

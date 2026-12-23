@@ -70,9 +70,13 @@ sys.exit(0 if pattern.search(text) else 1)
 # "Claude Code" and not inside an identifier or path such as
 # CLAUDE_PROJECT_DIR or .claude/settings.json.
 _has_standalone_claude() {
-    printf '%s\n' "$1" | sed 's/Claude Code//g' | tr -s '[:space:]' '\n' \
-        | sed "s/^[\"'(\[{<,;:!?]*//; s/[\"')\]}>,;:!?.]*\$//" \
-        | grep -qix 'claude'
+    # Collect the words first: under pipefail, grep -q exiting on an early
+    # match would make the upstream stages fail with SIGPIPE and the match
+    # read as no match.
+    local words
+    words="$(printf '%s\n' "$1" | sed 's/Claude Code//g' | tr -s '[:space:]' '\n' \
+        | sed "s/^[\"'(\[{<,;:!?]*//; s/[\"')\]}>,;:!?.]*\$//")"
+    grep -qix 'claude' <<<"$words"
 }
 
 check_prose() {

@@ -368,8 +368,7 @@ run_legacy_walk_and_detect() {
             for svc_tool in "${svc_tools[@]}"; do
                 # Per-service opt-out is applied first.
                 if [[ -n "$svc_skip_list" ]] \
-                    && printf '%s\n' "$svc_skip_list" \
-                        | grep -Fxq "$svc_tool"; then
+                    && grep -Fxq "$svc_tool" <<<"$svc_skip_list"; then
                     echo "  SKIP: opted out ($svc_tool)" >&2
                     continue
                 fi

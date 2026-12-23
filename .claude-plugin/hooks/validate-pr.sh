@@ -17,7 +17,7 @@ INPUT=$(cat /dev/stdin)
 COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null || echo "")
 
 # Only check gh pr create commands
-if ! echo "$COMMAND" | grep -qE 'gh\s+pr\s+create'; then
+if ! grep -qE 'gh\s+pr\s+create' <<<"$COMMAND"; then
     exit 0
 fi
 

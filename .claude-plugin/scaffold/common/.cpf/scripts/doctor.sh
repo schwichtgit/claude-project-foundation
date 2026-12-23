@@ -60,7 +60,7 @@ resolve_registry_path() {
 
 detect_platform() { uname -s | tr '[:upper:]' '[:lower:]'; }
 
-_has_file() { find "$1" -maxdepth 2 "${@:2}" -print -quit 2>/dev/null | grep -q .; }
+_has_file() { [[ -n "$(find "$1" -maxdepth 2 "${@:2}" -print -quit 2>/dev/null)" ]]; }
 
 detect_project_types() {
   local dir="$1" types=""
