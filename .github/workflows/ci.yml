@@ -13,6 +13,14 @@ on:
 permissions:
   contents: read
 
+# One run per PR (or ref). PR `edited` events re-run CI on the same
+# commit; without this, two runs overlap and the one that finishes last
+# sets the commit status. Pushes to the default branch are never
+# cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # ---------------------------------------------------------------------------
   # Lint: pin/config drift checks, then the cpf checks runtime at the ci
@@ -109,6 +117,8 @@ jobs:
         run: bash scripts/test-pipefail-guards.sh
       - name: Go walk test
         run: bash scripts/test-go-walk.sh
+      - name: CI ordering test
+        run: bash scripts/test-ci-ordering.sh
       - name: Hook JSON key test
         run: bash scripts/test-json-keys.sh
       - name: Scaffold quality test
@@ -214,10 +224,17 @@ jobs:
           echo "Plugin:   ${{ needs.plugin-validation.result }}"
 
           for result in "${{ needs.lint.result }}" "${{ needs.tests.result }}" "${{ needs.commit-standards.result }}" "${{ needs.plugin-validation.result }}"; do
-            if [[ "$result" == "failure" ]]; then
-              echo "One or more checks failed."
-              exit 1
-            fi
+            # Only success (or a job skipped by its own condition) passes.
+            # `cancelled` must fail too: this job runs under always(), so a
+            # cancelled or timed-out check would otherwise turn the
+            # required summary green.
+            case "$result" in
+              success | skipped) ;;
+              *)
+                echo "One or more checks did not pass ($result)."
+                exit 1
+                ;;
+            esac
           done
 
           echo "All checks passed."

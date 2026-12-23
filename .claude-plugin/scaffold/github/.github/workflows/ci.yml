@@ -13,6 +13,14 @@ on:
 permissions:
   contents: read
 
+# One run per PR (or ref). PR `edited` events re-run CI on the same
+# commit; without this, two runs overlap and the one that finishes last
+# sets the commit status. Pushes to the default branch are never
+# cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   base:
     uses: ./.github/workflows/ci-base.yml

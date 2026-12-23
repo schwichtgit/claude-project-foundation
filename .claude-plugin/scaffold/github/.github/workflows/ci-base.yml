@@ -97,9 +97,16 @@ jobs:
           echo "Checks:  ${{ needs.checks.result }}"
           echo "Commits: ${{ needs.commit-standards.result }}"
           for result in "${{ needs.checks.result }}" "${{ needs.commit-standards.result }}"; do
-            if [[ "$result" == "failure" ]]; then
-              echo "One or more checks failed."
-              exit 1
-            fi
+            # Only success (or a job skipped by its own condition) passes.
+            # `cancelled` must fail too: this job runs under always(), so a
+            # cancelled or timed-out check would otherwise turn the
+            # required summary green.
+            case "$result" in
+              success | skipped) ;;
+              *)
+                echo "One or more checks did not pass ($result)."
+                exit 1
+                ;;
+            esac
           done
           echo "All checks passed."

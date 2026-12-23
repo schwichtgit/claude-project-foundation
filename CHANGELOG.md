@@ -93,6 +93,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The required `summary` job in the GitHub CI template passed when a
+  check job was cancelled or timed out: it runs under `always()` and
+  failed only on `failure`. It now fails on any result but `success` or
+  `skipped`. Upgrade brings this to `ci-base.yml` (overwrite tier).
+- GitHub CI runs for the same PR could overlap (PR `edited` events re-run
+  CI on the same commit), and the last to finish set the status. The
+  scaffold `ci.yml` now has a concurrency group that cancels superseded
+  PR runs and never cancels default-branch pushes. `ci.yml` is project
+  owned (skip tier): existing projects add the `concurrency` block by
+  hand. GitLab lint jobs are `interruptible`, so auto-cancel can stop
+  redundant MR pipelines; the release job is not.
 - Go checks in the built-in verify walk never failed the run. `go vet`
   and `go test` ran in a subshell, so a failure printed FAIL but the
   count was lost and `verify.sh` passed. They now run in the parent
