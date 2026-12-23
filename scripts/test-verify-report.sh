@@ -106,6 +106,8 @@ if python3 -c 'import sys, xml.dom.minidom as m; d = m.parse(sys.argv[1]); s = d
     pass "junit is valid XML with the failure"
 else
     fail "junit rendering invalid or missing the failure"
+    python3 -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$WORK/junit.xml" 2>&1 | tail -2 || true
+    head -c 1500 "$WORK/junit.xml" | cat -v
 fi
 expect "missing report renders a notice and exits 0" \
     "$(bash "$RUNTIME_SRC/report.sh" github "$WORK/none.json" >/dev/null 2>&1; echo $?)" 0

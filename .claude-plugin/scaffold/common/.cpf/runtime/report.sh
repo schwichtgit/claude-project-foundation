@@ -54,7 +54,9 @@ case "$FORMAT" in
         ;;
     junit)
         jq -r '
-          def x: tostring | @html;
+          # XML 1.0 forbids most control characters; tool output can
+          # carry them (colour codes), so drop them before escaping.
+          def x: tostring | gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f]"; "") | @html;
           def secs: (. / 1000 | tostring);
           "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
           "<testsuites>",
