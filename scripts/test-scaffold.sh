@@ -114,6 +114,7 @@ COMMON_FILES=(
   ".cpf/runtime/lib/cpf-shellcheck-fragment.sh"
   ".cpf/runtime/lib/cpf-shellcheck.sh"
   ".cpf/runtime/lib/cpf-tools.sh"
+  ".cpf/runtime/lib/cpf-mise.sh"
   "CLAUDE.md.template"
 )
 

@@ -72,6 +72,14 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
 # shellcheck disable=SC1091
 source "$(cpf_runtime_dir "$(_cpf_dispatch_project_root)")/lib/cpf-tools.sh"
 
+# Formatters the project pins with mise (gofmt via go, rustfmt, shfmt, ...)
+# run as the mise copy: put the installed mise tool directories first on
+# PATH, as the checks runtime does at every boundary. No-op without a mise
+# config; older projected runtimes without lib/cpf-mise.sh skip it.
+if command -v cpf_mise_path_prefix >/dev/null 2>&1; then
+    CPF_PROJECT_ROOT="$(_cpf_dispatch_project_root)" cpf_mise_path_prefix
+fi
+
 # Resolve a pinned Python tool for <file>: the nearest directory with
 # pyproject.toml (up to the project root) is the service; its .venv, else
 # `uv run --frozen` with a uv.lock; the project root's .venv as a last

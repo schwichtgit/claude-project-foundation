@@ -152,6 +152,21 @@ _cpf_gate_begin() {
     _cpf_section_start "$_CPF_GATE_ID" "$_CPF_GATE_TITLE"
 }
 
+# The tool a gate ran: CPF_TOOL_CMD[0], or for `env VAR=x ... <tool>` (the
+# mise node wrapper) the first word after the assignments.
+_cpf_gate_tool() {
+    local w seen_env=0
+    for w in "${CPF_TOOL_CMD[@]:-}"; do
+        if [[ "$seen_env" -eq 0 && "$w" == "env" ]]; then
+            seen_env=1
+            continue
+        fi
+        [[ "$seen_env" -eq 1 && "$w" == *=* ]] && continue
+        printf '%s\n' "$w"
+        return 0
+    done
+}
+
 _cpf_gate_end() {
     local t1 verdict detail=""
     _cpf_section_end "$_CPF_GATE_ID"
@@ -174,7 +189,7 @@ _cpf_gate_end() {
         --argjson failed "$((FAILED - _CPF_GATE_F0))" \
         --argjson warnings "$((WARNINGS - _CPF_GATE_W0))" \
         --argjson checks "$((CHECKS_RUN - _CPF_GATE_C0))" --arg files "${CPF_GATE_FILES:-}" \
-        --arg tool "${CPF_TOOL_CMD[0]:-}" --arg source "${CPF_TOOL_SOURCE:-}" \
+        --arg tool "$(_cpf_gate_tool)" --arg source "${CPF_TOOL_SOURCE:-}" \
         --arg detail "$detail" \
         '{id: $id, title: $title, verdict: $verdict, duration_ms: $ms,
           failed: $failed, warnings: $warnings, checks: $checks,
@@ -231,6 +246,7 @@ source "$CPF_RUNTIME_DIR/lib/cpf-tools.sh"
 FAILED=0
 WARNINGS=0
 CHECKS_RUN=0
+
 
 # Lines of tool output shown under a FAIL/WARN/INTERNAL line, and the
 # per-line character cap. Overridable for tests and noisy tools.
@@ -662,7 +678,9 @@ run_legacy_walk_and_detect() {
             echo "Rust project: $rel_dir"
 
             # Ensure cargo is on PATH (rustup default location)
-            if [[ -d "$HOME/.cargo/bin" ]]; then
+            # Only when PATH has no cargo: a mise-pinned rust is already
+            # first on PATH and must not be shadowed by rustup's copy.
+            if [[ -d "$HOME/.cargo/bin" ]] && ! command -v cargo >/dev/null 2>&1; then
                 export PATH="$HOME/.cargo/bin:$PATH"
             fi
 
@@ -711,7 +729,8 @@ run_legacy_walk_and_detect() {
 run_task_orchestrator() {
     # Same as the legacy walk: rustup installs cargo in ~/.cargo/bin, which
     # the Claude Code Stop hook's PATH does not include.
-    if [[ -d "$HOME/.cargo/bin" && ":$PATH:" != *":$HOME/.cargo/bin:"* ]]; then
+    if [[ -d "$HOME/.cargo/bin" && ":$PATH:" != *":$HOME/.cargo/bin:"* ]] \
+        && ! command -v cargo >/dev/null 2>&1; then
         export PATH="$HOME/.cargo/bin:$PATH"
     fi
     if ! command -v task >/dev/null 2>&1; then
@@ -841,6 +860,10 @@ _cpf_unpinned() {
 # the caller stops.
 _cpf_pin_broken() {
     local tool="$1" why="$2"
+    if [[ -n "${CPF_MISE_REPORTED:-}" ]] && grep -qxF -- "$tool" <<<"$CPF_MISE_REPORTED"; then
+        echo "  not checked: $tool is not installed (failed in the toolchain gate above)" >&2
+        return 1
+    fi
     echo "  FAIL: $tool $why; files not checked with an unpinned fallback" >&2
     FAILED=$((FAILED + 1))
     return 1
@@ -1139,6 +1162,26 @@ run_staged_file_checks() {
 # Dispatch
 # ---------------------------------------------------------------------------
 echo "=== Quality Gate ($BOUNDARY) ==="
+
+# Tools the project pins with mise run as the mise copy in every check at
+# every boundary: their directories go first on PATH, and a declared tool
+# that is not installed fails the run (no PATH fallback). Without a mise
+# config this calls nothing and prints nothing (lib/cpf-mise.sh).
+cpf_mise_path_prefix
+if cpf_mise_active; then
+    _cpf_gate_begin toolchain "Toolchain (mise)"
+    cpf_mise_check_installs
+    FAILED=$((FAILED + CPF_MISE_FAILED))
+    WARNINGS=$((WARNINGS + CPF_MISE_WARNED))
+    CHECKS_RUN=$((CHECKS_RUN + 1))
+    _cpf_gate_end
+fi
+# Tool names the toolchain gate already failed as not installed, so the
+# linter passes report them once instead of failing a second time.
+CPF_MISE_REPORTED=""
+if [[ -n "${CPF_MISE_MISSING:-}" ]]; then
+    CPF_MISE_REPORTED="$(awk '{ n = $1; sub(/^.*[:\/]/, "", n); print n }' <<<"$CPF_MISE_MISSING")"
+fi
 
 ORCHESTRATOR=""
 SEVERITY=""

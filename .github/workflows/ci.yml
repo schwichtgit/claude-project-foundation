@@ -124,6 +124,8 @@ jobs:
         run: bash scripts/test-go-walk.sh
       - name: Node walk test
         run: bash scripts/test-node-walk.sh
+      - name: Optional mise resolution test
+        run: bash scripts/test-mise-resolve.sh
       - name: CI ordering test
         run: bash scripts/test-ci-ordering.sh
       - name: Verify report test

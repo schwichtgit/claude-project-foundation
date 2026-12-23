@@ -25,12 +25,21 @@
 #                 upstream release and checksum-verified; else shellcheck-py
 #                 when <root>/uv.lock lists it (.venv, else uv run); else
 #                 $PATH, reported as unpinned; otherwise unavailable.
+# With a mise config (mise.toml/.mise.toml) and mise on PATH (lib/cpf-mise.sh;
+# without either, nothing below calls mise):
+#   node tools    node_modules first, run with `mise which node`'s directory
+#                 first on PATH; else `mise which <bin>`; else $PATH.
+#   ShellCheck    `mise which shellcheck` when the mise config declares it
+#                 (no cpf download); else the order above.
 # CPF_TOOL_SOURCE names where the tool came from. CPF_TOOL_PIN_ERROR is set
 # when the project declares a pin that cannot be honored (pinned version
 # not installable, locked package not installed); verify.sh fails on it at
 # the ci boundary instead of running the fallback.
 
 CPF_RUNTIME_LIB_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=lib/cpf-mise.sh
+# shellcheck disable=SC1091
+source "$CPF_RUNTIME_LIB_DIR/cpf-mise.sh"
 
 # --- Glob matching ----------------------------------------------------------
 
@@ -191,6 +200,25 @@ cpf_node_declared() {
     jq -r --arg p "$pkg" '.devDependencies[$p] // .dependencies[$p] // empty' "$json" 2>/dev/null || true
 }
 
+# Run a node CLI under mise's node when mise is active and has one: its
+# `#!/usr/bin/env node` shebang would otherwise pick whatever node is on
+# PATH. Sets CPF_TOOL_CMD; the PATH change applies to that command only.
+# mise is asked once per run.
+_CPF_MISE_NODE_DIR=""
+_cpf_node_cmd() {
+    local bin="$1"
+    CPF_TOOL_CMD=("$bin")
+    if [[ -z "$_CPF_MISE_NODE_DIR" ]]; then
+        _CPF_MISE_NODE_DIR="-"
+        if cpf_mise_which node; then
+            _CPF_MISE_NODE_DIR="$(dirname "$CPF_MISE_PATH")"
+        fi
+    fi
+    if [[ "$_CPF_MISE_NODE_DIR" != "-" ]]; then
+        CPF_TOOL_CMD=(env "PATH=$_CPF_MISE_NODE_DIR:$PATH" "$bin")
+    fi
+}
+
 # Resolve a node CLI. Sets CPF_TOOL_CMD, CPF_TOOL_PINNED (1/0),
 # CPF_TOOL_SOURCE, and CPF_TOOL_PIN_ERROR.
 cpf_node_tool() {
@@ -202,8 +230,11 @@ cpf_node_tool() {
     root="$(cpf_node_root)"
     local declared
     declared="$(cpf_node_declared "$bin")"
+    # Sets the run's mise state (and prints its one warning) here, in
+    # this shell.
+    cpf_mise_active || true
     if [[ -x "$CPF_PROJECT_ROOT/$root/node_modules/.bin/$bin" ]]; then
-        CPF_TOOL_CMD=("$CPF_PROJECT_ROOT/$root/node_modules/.bin/$bin")
+        _cpf_node_cmd "$CPF_PROJECT_ROOT/$root/node_modules/.bin/$bin"
         CPF_TOOL_SOURCE="${root#.}/node_modules"
         CPF_TOOL_SOURCE="${CPF_TOOL_SOURCE#/}"
         # Installed but not declared (e.g. an unversioned CI fallback
@@ -218,12 +249,33 @@ cpf_node_tool() {
     if [[ -n "$declared" ]]; then
         CPF_TOOL_PIN_ERROR="$root/package.json pins $bin $declared but it is not installed (npm ci --prefix $root)"
     fi
+    if cpf_mise_active; then
+        cpf_mise_pin "$bin" || true
+        if cpf_mise_which "$bin" && [[ "$CPF_MISE_PATH" != */node_modules/.bin/* ]]; then
+            _cpf_node_cmd "$CPF_MISE_PATH"
+            CPF_TOOL_SOURCE="mise"
+            [[ -n "$CPF_MISE_PIN" && -z "$declared" ]] && CPF_TOOL_PINNED=1
+            return 0
+        fi
+        _cpf_mise_pin_missing "$bin"
+    fi
     if command -v "$bin" >/dev/null 2>&1; then
         CPF_TOOL_CMD=("$bin")
         CPF_TOOL_SOURCE="PATH"
         return 0
     fi
     return 1
+}
+
+# mise is active and pins <tool> exactly, but `mise which` has no install:
+# a declared pin that is not honored (as a missing node_modules is). Not
+# when mise refused the config (untrusted): that warns and falls back.
+_cpf_mise_pin_missing() {
+    local tool="$1"
+    [[ -n "$CPF_MISE_PIN" ]] || return 0
+    cpf_mise_active || return 0
+    [[ -n "$CPF_TOOL_PIN_ERROR" ]] && return 0
+    CPF_TOOL_PIN_ERROR="$CPF_MISE_PIN_SOURCE pins $tool $CPF_MISE_PIN but mise has no install of it (mise install)"
 }
 
 # Version of <package> in <root>/uv.lock, empty when it is not locked.
@@ -244,6 +296,29 @@ cpf_shellcheck_tool() {
     CPF_TOOL_PINNED=0
     CPF_TOOL_SOURCE=""
     CPF_TOOL_PIN_ERROR=""
+    cpf_mise_active || true
+    # A shellcheck the mise config declares comes from mise (mise.lock
+    # carries its checksums); the cpf download below is not attempted.
+    # An exact mise pin with no install is a broken pin: no download, no
+    # other pin source. When mise refuses the config (untrusted), the
+    # order below applies.
+    if cpf_mise_active && cpf_mise_pin shellcheck; then
+        if cpf_mise_which shellcheck && [[ "$CPF_MISE_PATH" != */node_modules/.bin/* ]]; then
+            CPF_TOOL_CMD=("$CPF_MISE_PATH")
+            CPF_TOOL_SOURCE="mise"
+            [[ -n "$CPF_MISE_PIN" ]] && CPF_TOOL_PINNED=1
+            return 0
+        fi
+        _cpf_mise_pin_missing shellcheck
+        if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
+            if command -v shellcheck >/dev/null 2>&1; then
+                CPF_TOOL_CMD=(shellcheck)
+                CPF_TOOL_SOURCE="PATH"
+                return 0
+            fi
+            return 1
+        fi
+    fi
     local bin err
     err="$(mktemp)"
     if bin="$(CPF_PROJECT_ROOT="$CPF_PROJECT_ROOT" \
