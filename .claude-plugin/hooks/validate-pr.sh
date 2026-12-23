@@ -31,11 +31,16 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-python3 - "$COMMAND" "$WORK" <<'PYTHON_SCRIPT'
+# The command goes through a file, not argv: Linux caps one argument at
+# 128 KB, and a failed python3 call would fail open through the ERR trap.
+printf '%s' "$COMMAND" >"$WORK/command"
+python3 - "$WORK" <<'PYTHON_SCRIPT'
 import re
 import sys
 
-command, work = sys.argv[1], sys.argv[2]
+work = sys.argv[1]
+with open(f"{work}/command", encoding="utf-8", errors="replace") as f:
+    command = f.read()
 title_match = re.search(r'--title\s+["\']([^"\']*)["\']', command)
 body_match = re.search(r'--body\s+["\']([^"\']*)["\']', command, re.DOTALL)
 if not body_match:
