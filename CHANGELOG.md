@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Per-gate record. `verify.sh` writes one JSON record per run, at every
+  boundary, to the git dir's `cpf-verify-report.json` (or
+  `--report <file>`, env `CPF_VERIFY_REPORT`). It holds each gate's
+  verdict, duration, file count, tool source, and the tail of a failing
+  tool's output. Writing it never changes a verdict.
+- CI rendering through `.cpf/runtime/report.sh github|junit|text`:
+  - GitHub: a per-gate table in the job summary, and each gate as a
+    collapsible log group.
+  - GitLab: each gate as a collapsible log section, JUnit XML in
+    `artifacts:reports:junit` (MR test widget), the JSON record as an
+    artifact.
+    Upgrade brings both to `ci-base.yml` and `gitlab-ci-base.yml`
+    (overwrite tier). Jenkins follows in a later release.
 - Pin compliance: `.cpf/runtime/pins.sh report [--json]` and
   `pins.sh check`. cpf reports how each linter is pinned and how to pin
   the rest; it never creates pins itself.

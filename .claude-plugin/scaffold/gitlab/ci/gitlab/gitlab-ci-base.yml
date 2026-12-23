@@ -43,8 +43,19 @@ checks:
         npm install --no-save --no-package-lock --prefix "$root" prettier@3 markdownlint-cli2 # cpf: unpinned fallback
       fi
   script:
-    - bash .cpf/runtime/verify.sh --boundary ci
+    - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
     - bash .cpf/runtime/pins.sh check
+  # Per-gate results in the MR test widget (JUnit) and the JSON record.
+  # after_script runs whether script passed or failed, in this same job.
+  after_script:
+    - bash .cpf/runtime/report.sh junit cpf-verify-report.json >cpf-verify-junit.xml || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - cpf-verify-report.json
+    reports:
+      junit: cpf-verify-junit.xml
   rules:
     - if: $CI_MERGE_REQUEST_IID
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

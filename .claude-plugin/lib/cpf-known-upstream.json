@@ -28,8 +28,11 @@
   ".cpf/runtime/pins.sh": [
     "cc676132c870b7686cc52d5dabf22661a9cecd87685ce82da491b0cd499d2621"
   ],
+  ".cpf/runtime/report.sh": [
+    "4a50f50fd8bc829e487135fac9a14f9df26e158fd2df53ca28fb1b08c28e1046"
+  ],
   ".cpf/runtime/verify.sh": [
-    "360ddc3ab1fb53f4af8d05616165a6a3ddfd3078ff66554ea369f67cb84731d6",
+    "bdbe782aa512f56924fea4831a7918f8ade4ec59a13359db011690d3f3f9bcd2",
     "e440534dcc7fcc8ed4b981dfcf59cb5fd46f9ca3ca83fd062cf292e72a102937"
   ],
   ".cpf/scripts/doctor.sh": [
@@ -58,7 +61,7 @@
   ".github/workflows/ci-base.yml": [
     "03d106d6f8faca96e6b866280c987a6ae1a580bf800e92cdf1510afeae09cbdc",
     "19f6f331e00d4ee7c8a5ef74a2ed7b0c3b20dad018f8d54e21126b75afbd22b9",
-    "b04c9d3c379089489de43985abf6b1ddb7a84ddbfa1ee68ac0ef48ac9ce2f460",
+    "9ada01f79e29079c4f4ae346f3ed7da3ac5346bd7e7a6745d278fdd538d6a8eb",
     "d98eaa5fe6a88a30e73a64d9a0985e1a85aaa0d2b20d98fadb82c37d71949bc3"
   ],
   ".specify/WORKFLOW.md": [
@@ -89,7 +92,7 @@
   ],
   "ci/gitlab/gitlab-ci-base.yml": [
     "3305949f222b020a24a0628b06a9994db24b5e0ed9b31dfcad1aa0f415acd213",
-    "529ef0c2a273852afb481929cde07e448a8140f110e204e3c5dd0b682989cd54",
+    "8eaa9739880c5040fddc0bd0eeaaddfbf67f67eb13abf665a23c6441029580a8",
     "a9bd055425a96f42667f4b6d6df62e2437d106c3e5e758d039385fcb47c1d1bc",
     "b34d16386d30d50b3527fdaa29657929f49ed97a0b3e592c3962d5f0ea45690c"
   ],

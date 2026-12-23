@@ -36,7 +36,12 @@ jobs:
       - name: Install pinned linters (package-lock.json)
         run: npm ci
       - name: cpf checks runtime (ci boundary)
+        env:
+          CPF_VERIFY_REPORT: cpf-verify-report.json
         run: bash scripts/lint.sh
+      - name: cpf checks summary
+        if: always()
+        run: bash .cpf/runtime/report.sh github cpf-verify-report.json >>"$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Tests
@@ -119,6 +124,8 @@ jobs:
         run: bash scripts/test-go-walk.sh
       - name: CI ordering test
         run: bash scripts/test-ci-ordering.sh
+      - name: Verify report test
+        run: bash scripts/test-verify-report.sh
       - name: Hook JSON key test
         run: bash scripts/test-json-keys.sh
       - name: Scaffold quality test

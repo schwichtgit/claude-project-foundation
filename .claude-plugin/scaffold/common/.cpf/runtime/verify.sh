@@ -6,6 +6,10 @@
 #   verify.sh --boundary agent          Claude Code Stop hook (plugin shim)
 #   verify.sh --boundary git [--staged] git pre-commit hook
 #   verify.sh --boundary ci             CI templates (GitHub, GitLab, Jenkins)
+#   ... [--report <file>]               also write the per-gate JSON record
+#                                       there (default: the git dir's
+#                                       cpf-verify-report.json; env
+#                                       CPF_VERIFY_REPORT)
 #
 # What runs where:
 #   static linters   prettier, markdownlint, shellcheck over the file sets
@@ -44,6 +48,14 @@ while [[ $# -gt 0 ]]; do
             STAGED_MODE="--staged"
             shift
             ;;
+        --report)
+            CPF_VERIFY_REPORT="${2:-}"
+            shift 2
+            ;;
+        --report=*)
+            CPF_VERIFY_REPORT="${1#--report=}"
+            shift
+            ;;
         *)
             echo "verify.sh: unknown argument: $1" >&2
             exit 2
@@ -76,6 +88,140 @@ fi
 PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 export CPF_PROJECT_ROOT="$PROJECT_ROOT"
 CPF_RUNTIME_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+# ---------------------------------------------------------------------------
+# Per-gate record (observability). Each top-level gate runs through
+# _cpf_gate, which notes its verdict, duration, and the tool it resolved.
+# The record is written as JSON at the end of the run; report.sh renders
+# it for CI. In GitHub Actions and GitLab CI each gate's log is also a
+# collapsible group. None of this may change the verdict: every step is
+# guarded, because the agent boundary runs under `trap 'exit 0' ERR`.
+# ---------------------------------------------------------------------------
+_CPF_GATES_JSONL=""
+_CPF_RUN_START_MS=""
+
+_cpf_now_ms() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        local t="${EPOCHREALTIME/[.,]/}"
+        printf '%s\n' "${t:0:13}"
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
+_cpf_section_start() {
+    local id="$1" title="$2"
+    if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+        echo "::group::$title"
+    elif [[ "${GITLAB_CI:-}" == "true" ]]; then
+        printf '\033[0Ksection_start:%s:cpf_%s[collapsed=false]\r\033[0K%s\n' "$(date +%s)" "$id" "$title"
+    fi
+    return 0
+}
+
+_cpf_section_end() {
+    local id="$1"
+    if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+        echo "::endgroup::"
+    elif [[ "${GITLAB_CI:-}" == "true" ]]; then
+        printf '\033[0Ksection_end:%s:cpf_%s\r\033[0K\n' "$(date +%s)" "$id"
+    fi
+    return 0
+}
+
+# _cpf_gate_begin <id> <title> ... run the gate ... _cpf_gate_end
+# The gate function is called directly between the two (not passed as an
+# argument), so it runs in this shell and shellcheck can follow it.
+_CPF_GATE_ID=""
+_CPF_GATE_TITLE=""
+_CPF_GATE_F0=0
+_CPF_GATE_W0=0
+_CPF_GATE_C0=0
+_CPF_GATE_T0=0
+_cpf_gate_begin() {
+    _CPF_GATE_ID="$1"
+    _CPF_GATE_TITLE="$2"
+    _CPF_GATE_F0="$FAILED"
+    _CPF_GATE_W0="$WARNINGS"
+    _CPF_GATE_C0="$CHECKS_RUN"
+    _CPF_GATE_T0="$(_cpf_now_ms)"
+    CPF_TOOL_SOURCE=""
+    CPF_TOOL_CMD=()
+    CPF_GATE_FILES=""
+    _CPF_OUT=""
+    _cpf_section_start "$_CPF_GATE_ID" "$_CPF_GATE_TITLE"
+}
+
+_cpf_gate_end() {
+    local t1 verdict detail=""
+    _cpf_section_end "$_CPF_GATE_ID"
+    t1="$(_cpf_now_ms)"
+    if [[ "$FAILED" -gt "$_CPF_GATE_F0" ]]; then
+        verdict="fail"
+    elif [[ "$WARNINGS" -gt "$_CPF_GATE_W0" ]]; then
+        verdict="warn"
+    elif [[ "$CHECKS_RUN" -eq "$_CPF_GATE_C0" && -z "$CPF_GATE_FILES" ]]; then
+        verdict="skipped"
+    else
+        verdict="pass"
+    fi
+    if [[ "$verdict" == "fail" || "$verdict" == "warn" ]]; then
+        detail="$(printf '%s\n' "${_CPF_OUT:-}" | tail -n 40 | cut -c 1-300)" || detail=""
+    fi
+    [[ -n "$_CPF_GATES_JSONL" ]] || return 0
+    jq -nc --arg id "$_CPF_GATE_ID" --arg title "$_CPF_GATE_TITLE" --arg verdict "$verdict" \
+        --argjson ms "$((t1 - _CPF_GATE_T0))" \
+        --argjson failed "$((FAILED - _CPF_GATE_F0))" \
+        --argjson warnings "$((WARNINGS - _CPF_GATE_W0))" \
+        --argjson checks "$((CHECKS_RUN - _CPF_GATE_C0))" --arg files "${CPF_GATE_FILES:-}" \
+        --arg tool "${CPF_TOOL_CMD[0]:-}" --arg source "${CPF_TOOL_SOURCE:-}" \
+        --arg detail "$detail" \
+        '{id: $id, title: $title, verdict: $verdict, duration_ms: $ms,
+          failed: $failed, warnings: $warnings, checks: $checks,
+          files: (if $files == "" then null else ($files | tonumber) end),
+          tool: (if $tool == "" then null else $tool end),
+          tool_source: (if $source == "" then null else $source end),
+          detail: (if $detail == "" then null else $detail end)}' \
+        >>"$_CPF_GATES_JSONL" 2>/dev/null || true
+    return 0
+}
+
+_cpf_report_path() {
+    if [[ -n "${CPF_VERIFY_REPORT:-}" ]]; then
+        printf '%s\n' "$CPF_VERIFY_REPORT"
+        return 0
+    fi
+    local gd
+    gd="$(git -C "$PROJECT_ROOT" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+    printf '%s/cpf-verify-report.json\n' "$gd"
+}
+
+_cpf_write_report() {
+    [[ -n "$_CPF_GATES_JSONL" && -f "$_CPF_GATES_JSONL" ]] || return 0
+    local out end verdict="pass"
+    out="$(_cpf_report_path)" || { rm -f "$_CPF_GATES_JSONL"; return 0; }
+    end="$(_cpf_now_ms)"
+    [[ "$WARNINGS" -gt 0 ]] && verdict="warn"
+    [[ "$FAILED" -gt 0 ]] && verdict="fail"
+    jq -s --arg boundary "$BOUNDARY" --arg verdict "$verdict" \
+        --arg version "$(cat "$CPF_RUNTIME_DIR/VERSION" 2>/dev/null || echo unknown)" \
+        --argjson ms "$((end - _CPF_RUN_START_MS))" \
+        --argjson failed "$FAILED" --argjson warnings "$WARNINGS" \
+        --argjson checks "$CHECKS_RUN" \
+        '{schema: 1, boundary: $boundary, runtime_version: $version,
+          verdict: $verdict, duration_ms: $ms, failed: $failed,
+          warnings: $warnings, checks: $checks, gates: .}' \
+        "$_CPF_GATES_JSONL" >"$out.tmp" 2>/dev/null || true
+    if [[ -s "$out.tmp" ]]; then
+        mv -f "$out.tmp" "$out" 2>/dev/null || true
+    fi
+    rm -f "$out.tmp" 2>/dev/null || true
+    rm -f "$_CPF_GATES_JSONL"
+    return 0
+}
+
+_CPF_RUN_START_MS="$(_cpf_now_ms)"
+_CPF_GATES_JSONL="$(mktemp "${TMPDIR:-/tmp}/cpf-gates.XXXXXX" 2>/dev/null)" || _CPF_GATES_JSONL=""
 POLICY_LIB="$CPF_RUNTIME_DIR/lib/cpf-policy.sh"
 # shellcheck source=lib/cpf-tools.sh
 # shellcheck disable=SC1091
@@ -702,6 +848,7 @@ run_shellcheck_pass() {
     fi
 
     echo "Shellcheck (${#files[@]} file(s))"
+    CPF_GATE_FILES="${#files[@]}"
     if [[ -n "$pin_error" ]]; then
         _cpf_pin_broken shellcheck "$pin_error" || return 0
         [[ "$have" -eq 1 ]] || return 0
@@ -740,6 +887,7 @@ run_prettier_pass() {
     local have=1 cmd=()
     cpf_node_tool prettier || have=0
     echo "Prettier (${#files[@]} file(s))"
+    CPF_GATE_FILES="${#files[@]}"
     if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
         _cpf_pin_broken prettier "$CPF_TOOL_PIN_ERROR" || return 0
         [[ "$have" -eq 1 ]] || return 0
@@ -781,6 +929,7 @@ run_markdownlint_pass() {
     local have=1 cmd=()
     cpf_node_tool markdownlint-cli2 || have=0
     echo "Markdownlint (${#files[@]} file(s))"
+    CPF_GATE_FILES="${#files[@]}"
     if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
         _cpf_pin_broken markdownlint-cli2 "$CPF_TOOL_PIN_ERROR" || return 0
         [[ "$have" -eq 1 ]] || return 0
@@ -966,28 +1115,44 @@ fi
 
 # Static linters run at every boundary, so a check that passes here passes
 # at the next boundary too.
+_cpf_gate_begin shellcheck "Shellcheck"
 run_shellcheck_pass
+_cpf_gate_end
+_cpf_gate_begin prettier "Prettier"
 run_prettier_pass
+_cpf_gate_end
+_cpf_gate_begin markdownlint "Markdownlint"
 run_markdownlint_pass
+_cpf_gate_end
 
 if [[ "$BOUNDARY" == "git" ]]; then
+    _cpf_gate_begin staged "Staged-file lint"
     run_staged_file_checks
+    _cpf_gate_end
 fi
 
 if [[ "$BOUNDARY" == "agent" ]]; then
     if [[ "$POLICY_LOADED" -eq 0 ]]; then
         # REMOVE AT v0.2.0
+        _cpf_gate_begin project "Project checks"
         run_legacy_walk_and_detect
+        _cpf_gate_end
     else
         case "${ORCHESTRATOR:-none}" in
             none | "")
+                _cpf_gate_begin project "Project checks"
                 run_legacy_walk_and_detect
+                _cpf_gate_end
                 ;;
             task)
+                _cpf_gate_begin project "Project checks (task)"
                 run_task_orchestrator
+                _cpf_gate_end
                 ;;
             custom)
+                _cpf_gate_begin project "Project checks (custom)"
                 run_custom_orchestrator "$CUSTOM_COMMAND" "$SEVERITY"
+                _cpf_gate_end
                 ;;
             *)
                 echo "ERROR: unknown verify-quality.orchestrator \"$ORCHESTRATOR\"" >&2
@@ -996,6 +1161,8 @@ if [[ "$BOUNDARY" == "agent" ]]; then
         esac
     fi
 fi
+
+_cpf_write_report
 
 echo ""
 echo "--- Summary ---"
