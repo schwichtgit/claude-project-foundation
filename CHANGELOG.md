@@ -127,13 +127,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Go checks in the built-in verify walk never failed the run. `go vet`
   and `go test` ran in a subshell, so a failure printed FAIL but the
   count was lost and `verify.sh` passed. They now run in the parent
-  shell (`run_check --in <dir>`). Behaviour change: a Go project with
-  existing `go vet` findings now fails the Stop gate where it used to
-  pass. `go test` stays an optional check: a failing test is now counted
-  as a warning (it was not counted at all) and does not block. Fix the
-  vet findings before updating; the built-in walk has no
-  warning-only switch (`verify-quality.severity` applies to the `custom`
-  orchestrator only).
+  shell (`run_check --in <dir>`). Behaviour change: existing `go vet`
+  findings and failing Go tests now fail the Stop gate where they used
+  to pass.
+- Test runs in the built-in walk fail the gate: `go test`, `cargo test`
+  (which now runs the tests, not only compiles them), `npm test`, and
+  pytest. A project can opt out with
+  `"hooks": {"verify-quality": {"test_failures": "warn"}}` in
+  `.cpf/policy.json`, which counts a failing test run as a warning. A
+  project without `.cpf/` opts out with a `.cpf/policy.json` holding
+  only that key. Missing tests still follow `on_missing_tests`; lint and
+  type checks are not affected.
 - A Go module with no packages (a `go.mod` that only pins tools) is
   skipped instead of failing `go vet ./...` with "matched no packages".
   Only a successful, empty `go list` counts: a broken `go.mod` is still

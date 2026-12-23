@@ -323,6 +323,17 @@ run_optional_check() {
     CHECKS_RUN=$((CHECKS_RUN + 1))
 }
 
+# run_test_check [--in <dir>] <name> <command...>: a test run. Required
+# (fails the gate) unless the policy opts in to test_failures = "warn".
+CPF_TEST_FAILURES="fail"
+run_test_check() {
+    if [[ "$CPF_TEST_FAILURES" == "warn" ]]; then
+        run_optional_check "$@"
+    else
+        run_check "$@"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # INFRA-025 helpers for the Python branch of the legacy walker.
 #
@@ -420,9 +431,15 @@ run_pytest_classified() {
             echo "    PASS"
             ;;
         1)
-            echo "    FAIL: Pytest ($rel_dir)" >&2
-            _cpf_emit_tail
-            FAILED=$((FAILED + 1))
+            if [[ "$CPF_TEST_FAILURES" == "warn" ]]; then
+                echo "    WARN: Pytest ($rel_dir) (test_failures = warn)" >&2
+                _cpf_emit_tail
+                WARNINGS=$((WARNINGS + 1))
+            else
+                echo "    FAIL: Pytest ($rel_dir)" >&2
+                _cpf_emit_tail
+                FAILED=$((FAILED + 1))
+            fi
             ;;
         5)
             case "$on_missing_tests" in
@@ -480,6 +497,17 @@ run_legacy_walk_and_detect() {
         *) on_missing_tests="skip" ;;
     esac
 
+    # A failing test run (pytest, go test, cargo test) fails the gate.
+    # Projects opt in to counting it as a warning with
+    # hooks.verify-quality.test_failures = "warn". Missing tests follow
+    # on_missing_tests; lint and type checks are not affected.
+    CPF_TEST_FAILURES="fail"
+    if [[ "$POLICY_LOADED" -eq 1 ]]; then
+        local policy_test_failures
+        policy_test_failures="$(cpf_policy_get verify-quality test_failures)"
+        [[ "$policy_test_failures" == "warn" ]] && CPF_TEST_FAILURES="warn"
+    fi
+
     local search_dirs=("$PROJECT_ROOT")
 
     # Also check one level of subdirectories for monorepo support
@@ -501,16 +529,33 @@ run_legacy_walk_and_detect() {
             echo ""
             echo "Node.js project: $rel_dir"
 
-            if [[ -f "$dir/node_modules/.bin/eslint" ]]; then
-                run_optional_check "ESLint ($rel_dir)" bash -c "cd '$dir' && npx eslint . --quiet"
+            # Project-local installs only, never npx: npx can download a
+            # package (an unrelated one, for `tsc`) when none is installed.
+            if [[ -x "$dir/node_modules/.bin/eslint" ]]; then
+                run_optional_check --in "$dir" "ESLint ($rel_dir)" "$dir/node_modules/.bin/eslint" . --quiet
             fi
 
             if [[ -f "$dir/tsconfig.json" ]]; then
-                run_check "TypeScript ($rel_dir)" bash -c "cd '$dir' && npx tsc --noEmit"
+                if [[ -x "$dir/node_modules/.bin/tsc" ]]; then
+                    run_check --in "$dir" "TypeScript ($rel_dir)" "$dir/node_modules/.bin/tsc" --noEmit
+                elif jq -e '(.devDependencies // {}) + (.dependencies // {}) | has("typescript")' \
+                    "$dir/package.json" >/dev/null 2>&1; then
+                    echo "  FAIL: TypeScript ($rel_dir): typescript is in package.json but not installed (npm ci)" >&2
+                    FAILED=$((FAILED + 1))
+                else
+                    echo "  WARN: TypeScript ($rel_dir): tsconfig.json but typescript is not installed" >&2
+                    WARNINGS=$((WARNINGS + 1))
+                fi
             fi
 
-            if grep -q '"test"' "$dir/package.json" 2>/dev/null; then
-                run_check "Tests ($rel_dir)" bash -c "cd '$dir' && npm test"
+            # `npm init` writes a placeholder test script that always fails
+            # ("Error: no test specified"); that is no tests, not a failure.
+            local npm_test
+            npm_test="$(jq -r '.scripts.test // empty' "$dir/package.json" 2>/dev/null || true)"
+            if [[ "$npm_test" == *"no test specified"* ]]; then
+                echo "  SKIP: Tests ($rel_dir): package.json has the npm init placeholder test script"
+            elif [[ -n "$npm_test" ]]; then
+                run_test_check --in "$dir" "Tests ($rel_dir)" npm test
             fi
         fi
 
@@ -624,7 +669,7 @@ run_legacy_walk_and_detect() {
             if command -v cargo >/dev/null 2>&1; then
                 run_check "Cargo check ($rel_dir)" cargo check --manifest-path "$dir/Cargo.toml"
                 run_check "Clippy ($rel_dir)" cargo clippy --manifest-path "$dir/Cargo.toml" -- -D warnings
-                run_optional_check "Cargo test compile ($rel_dir)" cargo test --manifest-path "$dir/Cargo.toml" --no-run
+                run_test_check "Cargo test ($rel_dir)" cargo test --manifest-path "$dir/Cargo.toml"
             else
                 echo "  Skipping: cargo not found"
             fi
@@ -648,7 +693,7 @@ run_legacy_walk_and_detect() {
                 echo "  SKIP: no Go packages in $rel_dir (tools-only module)"
             else
                 run_check --in "$dir" "go vet ($rel_dir)" go vet ./...
-                run_optional_check --in "$dir" "go test ($rel_dir)" go test ./... -count=1
+                run_test_check --in "$dir" "go test ($rel_dir)" go test ./... -count=1
             fi
         fi
     done
@@ -1052,6 +1097,10 @@ except yaml.YAMLError as e:
     print(f'  YAML error: {e}', file=sys.stderr)
     sys.exit(1)
 " || return 1
+            else
+                # No python with PyYAML: tell the caller, which reports it
+                # once per run instead of skipping silently.
+                echo "cpf-yaml-unchecked"
             fi
             ;;
     esac
@@ -1066,17 +1115,24 @@ run_staged_file_checks() {
     [[ "${#files[@]}" -eq 0 ]] && return 0
     echo ""
     echo "Staged files (${#files[@]})"
+    local yaml_unchecked=0
     for f in "${files[@]}"; do
         [[ -f "$PROJECT_ROOT/$f" ]] || continue
         CHECKS_RUN=$((CHECKS_RUN + 1))
         _CPF_RC=0
         _CPF_OUT="$(_cpf_lint_one_staged_file "$f" 2>&1)" || _CPF_RC=$?
+        if grep -qx 'cpf-yaml-unchecked' <<<"$_CPF_OUT"; then
+            yaml_unchecked=$((yaml_unchecked + 1))
+        fi
         if [[ "$_CPF_RC" -ne 0 ]]; then
             echo "  LINT FAIL: $f" >&2
             _cpf_emit_tail
             FAILED=$((FAILED + 1))
         fi
     done
+    if [[ "$yaml_unchecked" -gt 0 ]]; then
+        _cpf_tool_missing "$yaml_unchecked YAML file(s) not checked: no python with PyYAML (add pyyaml to the project's .venv)"
+    fi
 }
 
 # ---------------------------------------------------------------------------

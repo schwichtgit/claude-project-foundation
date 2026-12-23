@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # The verify-quality walk skips Go modules that have no packages (a
 # go.mod that only pins tools) instead of failing on `go vet ./...`
 # "matched no packages", and still vets a module that has packages.
@@ -80,6 +84,34 @@ if [[ "$rc" -eq 2 ]] && ! grep -q 'SKIP: no Go packages' <<<"$OUT"; then
     pass "a broken go.mod is not skipped as tools-only; go vet fails the run"
 else
     fail "broken go.mod: exit $rc; $(grep -E 'SKIP|go vet' <<<"$OUT" | head -3)"
+fi
+
+# A failing test (vet clean) fails the gate by default; the policy can
+# opt in to counting it as a warning. A project without .cpf/ opts in with
+# a minimal .cpf/policy.json holding only that key.
+P3="$WORK/tests"
+mkdir -p "$P3/m"
+printf 'module example.com/m\n\ngo 1.21\n' >"$P3/m/go.mod"
+printf 'package m\n\nfunc Add(a, b int) int { return a + b }\n' >"$P3/m/m.go"
+printf 'package m\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 1) != 3 {\n\t\tt.Fatal("want 3")\n\t}\n}\n' >"$P3/m/m_test.go"
+git -C "$P3" init -q -b feat
+git -C "$P3" add -A
+rc=0
+OUT="$(cd "$P3" && CLAUDE_PROJECT_DIR="$P3" bash "$VERIFY" --boundary agent 2>&1)" || rc=$?
+if [[ "$rc" -eq 2 ]] && grep -q 'FAIL: go test (m)' <<<"$OUT"; then
+    pass "a failing go test fails the gate by default"
+else
+    fail "failing go test: exit $rc; $(grep -E 'go test' <<<"$OUT" | head -3)"
+fi
+mkdir -p "$P3/.cpf"
+printf '{"hooks": {"verify-quality": {"test_failures": "warn"}}}\n' >"$P3/.cpf/policy.json"
+git -C "$P3" add -A
+rc=0
+OUT="$(cd "$P3" && CLAUDE_PROJECT_DIR="$P3" bash "$VERIFY" --boundary agent 2>&1)" || rc=$?
+if [[ "$rc" -eq 0 ]] && grep -q 'WARN: go test (m)' <<<"$OUT"; then
+    pass "test_failures = warn (minimal policy) counts it as a warning"
+else
+    fail "test_failures = warn: exit $rc; $(grep -E 'go test|policy' <<<"$OUT" | head -3)"
 fi
 
 echo ""

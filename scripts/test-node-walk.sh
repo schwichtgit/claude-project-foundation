@@ -1,0 +1,92 @@
+#!/bin/bash
+set -euo pipefail
+
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
+# Node branch of the verify-quality walk: project-local tools only (no
+# npx), a declared but uninstalled typescript fails, the npm init
+# placeholder test script counts as no tests, and a failing npm test
+# fails the gate unless the policy sets test_failures = "warn".
+
+REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+VERIFY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime/verify.sh"
+PASS=0
+FAIL=0
+pass() {
+    echo "PASS: $1"
+    PASS=$((PASS + 1))
+}
+fail() {
+    echo "FAIL: $1"
+    FAIL=$((FAIL + 1))
+}
+
+if ! command -v npm >/dev/null 2>&1; then
+    echo "SKIP: npm not installed"
+    exit 0
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# A failing npx stub on PATH proves the walk never calls npx.
+mkdir -p "$WORK/bin"
+printf '#!/bin/sh\necho "npx called" >&2\nexit 99\n' >"$WORK/bin/npx"
+chmod +x "$WORK/bin/npx"
+export PATH="$WORK/bin:$PATH"
+
+project() {
+    local p="$WORK/$1"
+    mkdir -p "$p"
+    printf '%s\n' "$2" >"$p/package.json"
+    git -C "$p" init -q -b feat
+    printf '%s\n' "$p"
+}
+run() {
+    RC=0
+    OUT="$(cd "$1" && CLAUDE_PROJECT_DIR="$1" bash "$VERIFY" --boundary agent 2>&1)" || RC=$?
+}
+
+P="$(project placeholder '{"name": "x", "scripts": {"test": "echo \"Error: no test specified\" && exit 1"}}')"
+git -C "$P" add -A
+run "$P"
+if [[ "$RC" -eq 0 ]] && grep -q 'SKIP: Tests (.): package.json has the npm init placeholder' <<<"$OUT"; then
+    pass "the npm init placeholder test script counts as no tests"
+else
+    fail "placeholder: exit $RC; $(grep -E 'Tests' <<<"$OUT" | head -2)"
+fi
+
+P="$(project ts '{"name": "x", "devDependencies": {"typescript": "5.0.0"}}')"
+printf '{}\n' >"$P/tsconfig.json"
+git -C "$P" add -A
+run "$P"
+if [[ "$RC" -eq 2 ]] && grep -q 'typescript is in package.json but not installed (npm ci)' <<<"$OUT" \
+    && ! grep -q 'npx called' <<<"$OUT"; then
+    pass "declared but uninstalled typescript fails, without npx"
+else
+    fail "typescript: exit $RC; $(grep -E 'TypeScript|npx' <<<"$OUT" | head -2)"
+fi
+
+P="$(project failing '{"name": "x", "scripts": {"test": "exit 1"}}')"
+git -C "$P" add -A
+run "$P"
+if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: Tests (.)' <<<"$OUT"; then
+    pass "a failing npm test fails the gate"
+else
+    fail "failing npm test: exit $RC"
+fi
+mkdir -p "$P/.cpf"
+printf '{"hooks": {"verify-quality": {"test_failures": "warn"}}}\n' >"$P/.cpf/policy.json"
+git -C "$P" add -A
+run "$P"
+if [[ "$RC" -eq 0 ]] && grep -q 'WARN: Tests (.)' <<<"$OUT"; then
+    pass "test_failures = warn counts a failing npm test as a warning"
+else
+    fail "test_failures = warn: exit $RC"
+fi
+
+echo ""
+echo "Passed: $PASS  Failed: $FAIL"
+[[ "$FAIL" -eq 0 ]]
