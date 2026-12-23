@@ -638,16 +638,16 @@ _cpf_unpinned() {
 # this fails and the tool is not run (returns 1): running an unpinned
 # fallback is the drift the pin exists to prevent. Locally it warns and the
 # caller may run the fallback, so an offline laptop does not block.
+# A pin is declared but its install is missing or unusable (a fresh
+# worktree without node_modules, a shellcheck version with no checksum).
+# Fails at every boundary: an unpinned fallback could pass with another
+# version, and skipping would pass with the files unchecked. Returns 1 so
+# the caller stops.
 _cpf_pin_broken() {
     local tool="$1" why="$2"
-    if [[ "$BOUNDARY" == "ci" ]]; then
-        echo "  FAIL: $tool $why; no unpinned fallback at the ci boundary" >&2
-        FAILED=$((FAILED + 1))
-        return 1
-    fi
-    echo "  WARN: $tool $why; using an unpinned fallback" >&2
-    WARNINGS=$((WARNINGS + 1))
-    return 0
+    echo "  FAIL: $tool $why; files not checked with an unpinned fallback" >&2
+    FAILED=$((FAILED + 1))
+    return 1
 }
 
 # Map a nonzero tool result through a severity. Args: label severity.

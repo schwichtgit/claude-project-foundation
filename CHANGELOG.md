@@ -48,9 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A declared pin that is not honored is a broken pin, distinct from no
   pin: the `.tool-versions` shellcheck cannot be installed, a locked
   `shellcheck-py` has no environment, or `package.json` pins a node
-  linter that is not installed. At the ci boundary `verify.sh` fails and
-  does not run an unpinned fallback; at the agent and git boundaries it
-  warns and runs the fallback. `pins.sh check` fails on broken pins
+  linter that is not installed. `verify.sh` fails at every boundary and
+  never runs an unpinned fallback: a fresh worktree without
+  `node_modules` used to pass the agent and git boundaries with "files
+  not checked", or with a different globally installed version. The
+  failure names the install command. `pins.sh check` fails on broken pins
   whatever `pins.severity` says; `severity` governs undeclared pins
   only. Reported by a CPF downstream project.
 - A node linter in `node_modules` that `package.json` does not declare

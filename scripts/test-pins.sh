@@ -303,13 +303,14 @@ if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: shellcheck pinned in .tool-versions but u
 else
     fail "ci broken pin: rc=$RC; $(grep -i shellcheck <<<"$OUT" | head -2)"
 fi
+: >"$WORKDIR/path-shellcheck.log"
 OUT="$(CLAUDE_PROJECT_DIR="$H" bash "$H/.cpf/runtime/verify.sh" --boundary agent 2>&1)"
 RC=$?
-if [[ "$RC" -eq 0 ]] && grep -q 'WARN: shellcheck pinned in .tool-versions but unavailable' <<<"$OUT" \
-    && [[ -s "$WORKDIR/path-shellcheck.log" ]]; then
-    pass "agent boundary: broken shellcheck pin warns and runs the fallback"
+if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: shellcheck pinned in .tool-versions but unavailable' <<<"$OUT" \
+    && [[ ! -s "$WORKDIR/path-shellcheck.log" ]]; then
+    pass "agent boundary: broken shellcheck pin fails too, fallback not run"
 else
-    fail "agent broken pin: rc=$RC"
+    fail "agent broken pin: rc=$RC; $(grep -i shellcheck <<<"$OUT" | head -2)"
 fi
 
 # --- 13c. A locked node linter that is not installed fails ci.
@@ -324,6 +325,17 @@ if grep -q 'FAIL: prettier ./package.json pins prettier 3.9.9 but it is not inst
 else
     fail "uninstalled prettier: $(grep -i prettier <<<"$OUT" | head -3)"
 fi
+# The fresh-worktree case: the agent and git boundaries fail as well,
+# instead of passing with "files not checked".
+for b in agent git; do
+    RC=0
+    OUT="$(CLAUDE_PROJECT_DIR="$H" bash "$H/.cpf/runtime/verify.sh" --boundary "$b" 2>&1)" || RC=$?
+    if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: prettier ./package.json pins prettier 3.9.9 but it is not installed (npm ci' <<<"$OUT"; then
+        pass "$b boundary: declared but uninstalled prettier fails and names npm ci"
+    else
+        fail "$b uninstalled prettier: rc=$RC; $(grep -i prettier <<<"$OUT" | head -2)"
+    fi
+done
 
 # --- 13d. Installed in node_modules but not declared is not a pin.
 H="$(new_host node-undeclared)"
