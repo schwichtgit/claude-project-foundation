@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `.cpf/policy.json` it fails.
   - The GitHub, GitLab, and Jenkins templates run `pins.sh check` after
     `verify.sh`. Doctor and upgrade show the report.
+- Built-in checksums for shellcheck 0.12.0 (the `.tar.xz` release
+  assets, from GitHub's published digests; one re-hashed after download).
 - A project can pin a shellcheck version cpf has no checksum for by
   adding the release checksums to `.cpf/shellcheck-checksums`.
 - `lib/cpf-coverage-report.sh`: init and upgrade list tracked files that
