@@ -11,6 +11,9 @@
     "c53dd1395b6b04b14e6d5bd05f11dcc95512cdbed1afe5505f3de62be44572e9",
     "d38403801011e67811214a72982f6d4389638309cf4a25802985af6b19e59fe1"
   ],
+  ".cpf/runtime/lib/cpf-mise.sh": [
+    "01482f0a9a1aa585547b2705435792ee247a4f7dd06d94de1a603b4be8d8b563"
+  ],
   ".cpf/runtime/lib/cpf-policy.sh": [
     "16bf7a54ddaeb4e8f4ffc6f438c8d2dd07af6f646856cb5e90dd1534a9a8e47d",
     "45412aebc4de2e159d0c3c8cba0d95c524406d8e9f49bb8afc388898b1b573ed"
@@ -23,17 +26,17 @@
     "9ff46e04c7b92ba5d04bb5e96553b9741e0e498baa9a9bcb61a01857a3023e62"
   ],
   ".cpf/runtime/lib/cpf-tools.sh": [
-    "84436839ab8ed9e3afe19f0e6252965c52822e2fea61d8fce79ef673af39f6d5",
+    "86d93c8fda6e0ecaec4cf259591fd58343d3ca3a9bdcc820739b9d0e305a114b",
     "e0f7f229d78b4c009c7f80296caafef60c0191864c3d651ed178f03571e2624c"
   ],
   ".cpf/runtime/pins.sh": [
-    "cc676132c870b7686cc52d5dabf22661a9cecd87685ce82da491b0cd499d2621"
+    "33ad81fb824801865730357c1516aca0f5107d3c352f6ecec3d89d1777f4a774"
   ],
   ".cpf/runtime/report.sh": [
     "72d11f15f0601a0d50c809eea980b4d1a8ab61fd03166dcb3abb8cb79f086854"
   ],
   ".cpf/runtime/verify.sh": [
-    "9c22019de4c7089f30001bde71b8f2bee824e23d631bef655e328ea948f7f68c",
+    "a94b13e289790d19658270586c83aa4e4c88697e2b243e950d88962fdbe5cbec",
     "e440534dcc7fcc8ed4b981dfcf59cb5fd46f9ca3ca83fd062cf292e72a102937"
   ],
   ".cpf/scripts/doctor.sh": [
