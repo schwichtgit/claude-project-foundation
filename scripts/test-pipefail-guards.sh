@@ -51,16 +51,18 @@ expect_every() {
 }
 
 # --- validate-bash.sh: a dangerous command followed by a large heredoc ---
+# The inputs go through files: Linux caps one argument at 128 KB, so
+# `jq --arg` with 400 KB fails there (macOS allows it).
 CMD_JSON="$WORK/cmd.json"
-jq -n --arg c "rm -rf /
-$FILLER" '{tool_name: "Bash", tool_input: {command: $c}}' >"$CMD_JSON"
+printf 'rm -rf /\n%s\n' "$FILLER" >"$WORK/cmd.txt"
+jq -n --rawfile c "$WORK/cmd.txt" '{tool_name: "Bash", tool_input: {command: $c}}' >"$CMD_JSON"
 run_validate_bash() { bash "$HOOKS/validate-bash.sh" <"$CMD_JSON"; }
 expect_every "validate-bash blocks rm -rf / before 400 KB of text" 2 run_validate_bash
 
 # --- validate-pr.sh: `gh pr create` must be recognised in a long command ---
 PR_JSON="$WORK/pr.json"
-jq -n --arg c "gh pr create --title \"feat: add the thing 🚀\" --body \"x\"
-$FILLER" '{tool_name: "Bash", tool_input: {command: $c}}' >"$PR_JSON"
+printf '%s\n%s\n' 'gh pr create --title "feat: add the thing 🚀" --body "x"' "$FILLER" >"$WORK/pr.txt"
+jq -n --rawfile c "$WORK/pr.txt" '{tool_name: "Bash", tool_input: {command: $c}}' >"$PR_JSON"
 run_validate_pr() { bash "$HOOKS/validate-pr.sh" <"$PR_JSON"; }
 expect_every "validate-pr checks a PR title in a long command" 2 run_validate_pr
 
