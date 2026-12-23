@@ -129,7 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count was lost and `verify.sh` passed. They now run in the parent
   shell (`run_check --in <dir>`). Behaviour change: a Go project with
   existing `go vet` findings now fails the Stop gate where it used to
-  pass. Fix the findings before updating; the built-in walk has no
+  pass. `go test` stays an optional check: a failing test is now counted
+  as a warning (it was not counted at all) and does not block. Fix the
+  vet findings before updating; the built-in walk has no
   warning-only switch (`verify-quality.severity` applies to the `custom`
   orchestrator only).
 - A Go module with no packages (a `go.mod` that only pins tools) is
