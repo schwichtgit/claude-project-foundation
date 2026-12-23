@@ -29,7 +29,7 @@ assert_exit() {
 assert_contains() {
   local name="$1" haystack="$2" needle="$3"
   TOTAL=$((TOTAL + 1))
-  if echo "$haystack" | grep -qF "$needle"; then
+  if grep -qF "$needle" <<<"$haystack"; then
     echo "PASS: $name"
     PASSED=$((PASSED + 1))
   else
@@ -209,10 +209,10 @@ PLUGIN_CACHE_ENTRIES=$(jq -r '.tiers["plugin-cache"] // [] | .[]' "$TIERS_FILE" 
 DUPLICATES=0
 while IFS= read -r entry; do
   COUNT=0
-  echo "$OVERWRITE_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
-  echo "$REVIEW_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
-  echo "$SKIP_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
-  echo "$PLUGIN_CACHE_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$OVERWRITE_ENTRIES" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$REVIEW_ENTRIES" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$SKIP_ENTRIES" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$PLUGIN_CACHE_ENTRIES" && COUNT=$((COUNT + 1))
   if [[ "$COUNT" -gt 1 ]]; then
     echo "  DUPLICATE: $entry appears in $COUNT tiers"
     DUPLICATES=$((DUPLICATES + 1))
@@ -232,7 +232,7 @@ echo ""
 echo "=== Tier content validation ==="
 
 TOTAL=$((TOTAL + 1))
-if echo "$PLUGIN_CACHE_ENTRIES" | grep -qFx "ci/principles/"; then
+if grep -qFx "ci/principles/" <<<"$PLUGIN_CACHE_ENTRIES"; then
   echo "PASS: plugin-cache tier includes ci/principles/"
   PASSED=$((PASSED + 1))
 else
@@ -242,7 +242,7 @@ fi
 
 # --- 9: Review tier includes .github/workflows/*.yml ---
 TOTAL=$((TOTAL + 1))
-if echo "$REVIEW_ENTRIES" | grep -q '\.github/workflows/.*\.yml'; then
+if grep -q '\.github/workflows/.*\.yml' <<<"$REVIEW_ENTRIES"; then
   echo "PASS: review tier includes .github/workflows/*.yml"
   PASSED=$((PASSED + 1))
 else
@@ -253,11 +253,11 @@ fi
 # --- 10: Skip tier includes CLAUDE.md and feature_list.json ---
 TOTAL=$((TOTAL + 1))
 SKIP_HAS_BOTH=true
-if ! echo "$SKIP_ENTRIES" | grep -qFx "CLAUDE.md"; then
+if ! grep -qFx "CLAUDE.md" <<<"$SKIP_ENTRIES"; then
   echo "  MISSING from skip: CLAUDE.md"
   SKIP_HAS_BOTH=false
 fi
-if ! echo "$SKIP_ENTRIES" | grep -qFx "feature_list.json"; then
+if ! grep -qFx "feature_list.json" <<<"$SKIP_ENTRIES"; then
   echo "  MISSING from skip: feature_list.json"
   SKIP_HAS_BOTH=false
 fi

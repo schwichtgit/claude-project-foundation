@@ -96,7 +96,7 @@ echo "=== policy seed prompt text ==="
 
 FIX_PROMPT="$(make_fixture prompt-text)"
 PROMPT_OUT="$(CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_PROMPT" 2>&1)"
-if echo "$PROMPT_OUT" | grep -qF '[defaults/infer/skip]'; then
+if grep -qF '[defaults/infer/skip]' <<<"$PROMPT_OUT"; then
     pass "prompt contains literal [defaults/infer/skip]"
 else
     fail "prompt missing [defaults/infer/skip]: $PROMPT_OUT"
@@ -178,7 +178,7 @@ HOOK_OUT="$(printf '{"stop_hook_active":false}' \
     | env -u CLAUDE_PROJECT_DIR \
         CLAUDE_PROJECT_DIR="$FIX_SKIP" \
         bash "$VERIFY_HOOK" 2>&1 || true)"
-if echo "$HOOK_OUT" | grep -qF 'falling back to legacy walk'; then
+if grep -qF 'falling back to legacy walk' <<<"$HOOK_OUT"; then
     pass "verify-quality emits INFRA-019 deprecation notice"
 else
     fail "verify-quality did not emit deprecation notice: $HOOK_OUT"
@@ -254,7 +254,7 @@ if [[ "$BEFORE" == "$AFTER" ]]; then
 else
     fail "rerun-migration mutated .cpf/policy.json"
 fi
-if echo "$RERUN_OUT" | grep -qF 're-running guide'; then
+if grep -qF 're-running guide' <<<"$RERUN_OUT"; then
     pass "rerun-migration emits re-display message"
 else
     fail "rerun-migration missing re-display message: $RERUN_OUT"
@@ -298,8 +298,7 @@ printf '\n# host-local override line\n' \
     >>"$FIX_CUSTOM/prompts/coding-prompt.md"
 
 CUSTOM_OUT="$(CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_CUSTOM" 2>&1)"
-if echo "$CUSTOM_OUT" \
-    | grep -qF '.cpf/overrides/prompts/coding-prompt.md'; then
+if grep -qF '.cpf/overrides/prompts/coding-prompt.md' <<<"$CUSTOM_OUT"; then
     pass "customized prompts/coding-prompt.md surfaces full override target"
 else
     fail "missing .cpf/overrides/prompts/coding-prompt.md target line"
@@ -314,7 +313,7 @@ FIX_CPF="$(make_fixture cpf-source-repo)"
 mkdir -p "$FIX_CPF/.claude-plugin"
 echo '{"name":"cpf"}' >"$FIX_CPF/.claude-plugin/plugin.json"
 CPF_OUT="$(CPF_MIGRATE_ANSWER=defaults run_migrate "$FIX_CPF" 2>&1)"
-if echo "$CPF_OUT" | grep -qF 'plugin source repo detected'; then
+if grep -qF 'plugin source repo detected' <<<"$CPF_OUT"; then
     pass "cpf source repo suppresses migration guide"
 else
     fail "cpf source repo did not suppress guide: $CPF_OUT"
@@ -344,7 +343,7 @@ echo "=== rerun on never-applied version ==="
 FIX_RERUN2="$(make_fixture rerun-fresh)"
 RERUN2_OUT="$(run_migrate "$FIX_RERUN2" \
     --rerun-migration 0.1.0-alpha.12 2>&1)"
-if echo "$RERUN2_OUT" | grep -qF 're-running guide'; then
+if grep -qF 're-running guide' <<<"$RERUN2_OUT"; then
     pass "rerun-migration on fresh fixture emits re-display message"
 else
     fail "rerun-migration on fresh fixture: $RERUN2_OUT"

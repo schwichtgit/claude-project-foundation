@@ -76,7 +76,7 @@ NO_SEV="$(write_policy no-sev '{
   "hooks": { "verify-quality": { "orchestrator": "none" } }
 }')"
 ERR_OUT="$(cpf_validate_policy "$NO_SEV" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'missing required field "severity"'; then
+if grep -q 'missing required field "severity"' <<<"$ERR_OUT"; then
     pass "missing severity detected"
 else
     fail "missing severity not detected: $ERR_OUT"
@@ -90,7 +90,7 @@ BOGUS_ORCH="$(write_policy bogus-orch '{
   "hooks": { "verify-quality": { "orchestrator": "bogus", "severity": "error" } }
 }')"
 ERR_OUT="$(cpf_validate_policy "$BOGUS_ORCH" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'verify-quality: invalid orchestrator "bogus"'; then
+if grep -q 'verify-quality: invalid orchestrator "bogus"' <<<"$ERR_OUT"; then
     pass "bogus orchestrator rejected with hook name + value"
 else
     fail "bogus orchestrator not rejected: $ERR_OUT"
@@ -100,7 +100,7 @@ BOGUS_SEV="$(write_policy bogus-sev '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "loud" } }
 }')"
 ERR_OUT="$(cpf_validate_policy "$BOGUS_SEV" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'invalid severity "loud"'; then
+if grep -q 'invalid severity "loud"' <<<"$ERR_OUT"; then
     pass "bogus severity rejected"
 else
     fail "bogus severity not rejected: $ERR_OUT"
@@ -117,7 +117,7 @@ BOGUS_RUN="$(write_policy bogus-runner '{
   }
 }')"
 ERR_OUT="$(cpf_validate_policy "$BOGUS_RUN" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'verify-quality: invalid on_missing_runner "bogus"'; then
+if grep -q 'verify-quality: invalid on_missing_runner "bogus"' <<<"$ERR_OUT"; then
     pass "INFRA-025: bogus on_missing_runner rejected with hook name + value"
 else
     fail "INFRA-025: bogus on_missing_runner not rejected: $ERR_OUT"
@@ -134,7 +134,7 @@ FAIL_RUN="$(write_policy fail-runner '{
   }
 }')"
 ERR_OUT="$(cpf_validate_policy "$FAIL_RUN" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'verify-quality: invalid on_missing_runner "fail"'; then
+if grep -q 'verify-quality: invalid on_missing_runner "fail"' <<<"$ERR_OUT"; then
     pass "INFRA-025: \"fail\" rejected (enum narrowed to warn|skip)"
 else
     fail "INFRA-025: \"fail\" should be rejected: $ERR_OUT"
@@ -198,7 +198,7 @@ BOGUS_TESTS="$(write_policy bogus-tests '{
   }
 }')"
 ERR_OUT="$(cpf_validate_policy "$BOGUS_TESTS" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'verify-quality: invalid on_missing_tests "bogus"'; then
+if grep -q 'verify-quality: invalid on_missing_tests "bogus"' <<<"$ERR_OUT"; then
     pass "INFRA-026: bogus on_missing_tests rejected with hook name + value"
 else
     fail "INFRA-026: bogus on_missing_tests not rejected: $ERR_OUT"
@@ -280,8 +280,7 @@ CUSTOM_NO_CMD="$(write_policy custom-no-cmd '{
   }
 }')"
 ERR_OUT="$(cpf_validate_policy "$CUSTOM_NO_CMD" 2>&1 || true)"
-if echo "$ERR_OUT" \
-    | grep -q 'verify-quality: orchestrator "custom" requires non-empty "custom_command"'; then
+if grep -q 'verify-quality: orchestrator "custom" requires non-empty "custom_command"' <<<"$ERR_OUT"; then
     pass "custom without custom_command rejected with hook name"
 else
     fail "custom without custom_command not rejected: $ERR_OUT"
@@ -297,8 +296,7 @@ CUSTOM_EMPTY="$(write_policy custom-empty '{
   }
 }')"
 ERR_OUT="$(cpf_validate_policy "$CUSTOM_EMPTY" 2>&1 || true)"
-if echo "$ERR_OUT" \
-    | grep -q 'verify-quality: orchestrator "custom" requires non-empty "custom_command"'; then
+if grep -q 'verify-quality: orchestrator "custom" requires non-empty "custom_command"' <<<"$ERR_OUT"; then
     pass "custom with empty custom_command rejected"
 else
     fail "custom with empty custom_command not rejected: $ERR_OUT"
@@ -384,7 +382,7 @@ echo "=== malformed JSON rejected ==="
 
 BAD_JSON="$(write_policy bad '{ not valid json')"
 ERR_OUT="$(cpf_validate_policy "$BAD_JSON" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'not valid JSON'; then
+if grep -q 'not valid JSON' <<<"$ERR_OUT"; then
     pass "malformed JSON rejected"
 else
     fail "malformed JSON not rejected: $ERR_OUT"
@@ -393,7 +391,7 @@ fi
 # Top-level non-object rejected
 BAD_SHAPE="$(write_policy bad-shape '[]')"
 ERR_OUT="$(cpf_validate_policy "$BAD_SHAPE" 2>&1 || true)"
-if echo "$ERR_OUT" | grep -q 'must be an object'; then
+if grep -q 'must be an object' <<<"$ERR_OUT"; then
     pass "non-object root rejected"
 else
     fail "non-object root not rejected: $ERR_OUT"

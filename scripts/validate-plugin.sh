@@ -30,7 +30,7 @@ check "plugin.json has hooks field" jq -e '.hooks' "$PLUGIN_DIR/plugin.json"
 # Version format (semver)
 TOTAL=$((TOTAL + 1))
 VERSION=$(jq -r '.version' "$PLUGIN_DIR/plugin.json" 2>/dev/null || echo "")
-if echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; then
+if grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$' <<<"$VERSION"; then
     echo "PASS: version matches semver ($VERSION)"
     PASS=$((PASS + 1))
 else

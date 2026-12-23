@@ -193,7 +193,7 @@ if [[ "$ERR_RC" -ne 0 ]]; then
 else
     fail "malformed policy exited 0"
 fi
-if echo "$ERR_OUT" | grep -qiE 'ERROR|invalid|JSON'; then
+if grep -qiE 'ERROR|invalid|JSON' <<<"$ERR_OUT"; then
     pass "malformed policy emits readable error"
 else
     fail "malformed policy error output not informative: $ERR_OUT"
@@ -279,7 +279,7 @@ echo "=== INFRA-031: _third_party_tool_config registry ==="
 
 THIRD_PARTY="$(jq -r '._third_party_tool_config[]?' "$TIERS_FILE")"
 for expected in .prettierignore .markdownlint-cli2.yaml .prettierrc.json .gitignore; do
-    if echo "$THIRD_PARTY" | grep -qx "$expected"; then
+    if grep -qx "$expected" <<<"$THIRD_PARTY"; then
         pass "$expected listed in _third_party_tool_config"
     else
         fail "$expected missing from _third_party_tool_config"

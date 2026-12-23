@@ -125,8 +125,8 @@ mkdir -p "$WORKDIR/evalfix/path with space"
 echo "echo nope" >"$WORKDIR/evalfix/path with space/skipme.sh"
 echo "echo yes" >"$WORKDIR/evalfix/keepme.sh"
 RESULT="$(eval "find '$WORKDIR/evalfix' -name '*.sh' $FRAG -print")"
-if echo "$RESULT" | grep -q 'keepme.sh' \
-    && ! echo "$RESULT" | grep -q 'skipme.sh'; then
+if grep -q 'keepme.sh' <<<"$RESULT" \
+    && ! grep -q 'skipme.sh' <<<"$RESULT"; then
     pass "spaces in glob survive eval"
 else
     fail "eval splitting broke the fragment, got: $RESULT"

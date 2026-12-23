@@ -95,7 +95,7 @@ else
     fail "stale cache vs new: expected exit 1, got $DIFF_RC"
 fi
 
-if echo "$DIFF_OUT" | grep -q '^--- ' && echo "$DIFF_OUT" | grep -q '^+++ '; then
+if grep -q '^--- ' <<<"$DIFF_OUT" && grep -q '^+++ ' <<<"$DIFF_OUT"; then
     pass "diff output contains unified diff headers"
 else
     fail "diff output missing unified diff headers"
@@ -194,7 +194,7 @@ FALLBACK_OUT="$(cpf_jf_diff "$HOST" "$CACHE" "$NEW")"
 FALLBACK_RC=$?
 set -e
 
-if [[ "$FALLBACK_RC" -eq 1 ]] && echo "$FALLBACK_OUT" | grep -q '^--- '; then
+if [[ "$FALLBACK_RC" -eq 1 ]] && grep -q '^--- ' <<<"$FALLBACK_OUT"; then
     pass "host-only baseline: diff falls back to host (exit 1)"
 else
     fail "host-only baseline: expected exit 1 with diff, got rc=$FALLBACK_RC"

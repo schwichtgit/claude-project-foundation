@@ -182,7 +182,7 @@ run_hook "$FORMAT_HOOK" "$FIX" CPF_TEST_SHFMT_LOG="$FIX/shfmt.log"
 # Legacy mode: format ran (or attempted). The acceptance is that the hook
 # emits the deprecation notice rather than silently doing nothing -- the
 # alpha.11 contract is "format unconditionally."
-if echo "$LAST_OUT" | grep -q 'legacy mode'; then
+if grep -q 'legacy mode' <<<"$LAST_OUT"; then
     pass "missing policy emits legacy-mode notice"
 else
     fail "missing policy did not emit legacy-mode notice; got: $LAST_OUT"
@@ -201,7 +201,7 @@ echo "=== 4. verify-quality deprecation notice names v0.2.0 ==="
 FIX="$(new_fixture verifynop)"
 # No .cpf/policy.json on disk. CPF_POLICY_FILE points at the missing file.
 run_hook "$VERIFY_HOOK" "$FIX"
-if echo "$LAST_OUT" | grep -q 'REMOVE AT v0\.2\.0'; then
+if grep -q 'REMOVE AT v0\.2\.0' <<<"$LAST_OUT"; then
     pass "verify-quality stderr contains v0.2.0 deprecation notice"
 else
     fail "verify-quality stderr missing v0.2.0 notice; got: $LAST_OUT"
@@ -233,7 +233,7 @@ LAST_OUT="$(
         bash "$POSTEDIT_HOOK" <<<"$INPUT_JSON" 2>&1
 )" && LAST_RC=0 || LAST_RC=$?
 if [[ "$LAST_RC" -eq 0 ]] \
-    && echo "$LAST_OUT" | grep -q 'WARNING'; then
+    && grep -q 'WARNING' <<<"$LAST_OUT"; then
     pass "severity=warning -> exit 0 + WARNING log"
 else
     fail "severity=warning failed: rc=$LAST_RC out=$LAST_OUT"
@@ -280,8 +280,8 @@ SCOPE_PATTERN='(--ignore-path|--exclude|--config[ =])'
 HITS=0
 for hook in "$FORMAT_HOOK" "$VERIFY_HOOK" "$POSTEDIT_HOOK" "$DISPATCH_LIB"; do
     while IFS= read -r line; do
-        if echo "$line" | grep -qE "$TOOLS_PATTERN" \
-            && echo "$line" | grep -qE "$SCOPE_PATTERN"; then
+        if grep -qE "$TOOLS_PATTERN" <<<"$line" \
+            && grep -qE "$SCOPE_PATTERN" <<<"$line"; then
             echo "  hit: $hook -> $line"
             HITS=$((HITS + 1))
         fi

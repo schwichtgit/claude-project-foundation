@@ -160,7 +160,8 @@ fi
 
 # --- 5. A .tool-versions version cpf has no checksum for is not a pin.
 H="$(new_host nosum)"
-echo "shellcheck 0.12.0" >"$H/.tool-versions"
+# A version cpf has no built-in checksum for (0.12.0 now has one).
+echo "shellcheck 0.99.0" >"$H/.tool-versions"
 if [[ "$(field "$H" '.tools[0].status')" == broken ]] \
     && has_finding "$H" 'pinned in .tool-versions but unavailable' \
     && grep -q 'shellcheck-checksums' <<<"$(pins "$H" report 2>/dev/null)"; then
@@ -296,7 +297,8 @@ TMP_POL="$(mktemp)"
 jq 'del(.hooks.prettier, .hooks.markdownlint)' "$H/.cpf/policy.json" >"$TMP_POL"
 mv "$TMP_POL" "$H/.cpf/policy.json"
 printf '#!/bin/sh\necho hi\n' >"$H/run.sh"
-echo "shellcheck 0.12.0" >"$H/.tool-versions"
+# A version cpf has no built-in checksum for (0.12.0 now has one).
+echo "shellcheck 0.99.0" >"$H/.tool-versions"
 git -C "$H" add -A >/dev/null
 : >"$WORKDIR/path-shellcheck.log"
 OUT="$(CLAUDE_PROJECT_DIR="$H" bash "$H/.cpf/runtime/verify.sh" --boundary ci 2>&1)"

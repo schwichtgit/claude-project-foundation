@@ -20,7 +20,7 @@ for dir in .claude/hooks .claude-plugin/hooks; do
 
         # Match .input as a jq accessor (e.g. .input.file_path, .input.command)
         # Exclude .tool_input (correct) and comments
-        if grep -nE '\.input\b' "$file" | grep -vE '\.tool_input|^[[:space:]]*#' | grep -qE '\.input\.'; then
+        if grep -qE '\.input\.' <<<"$(grep -nE '\.input\b' "$file" | grep -vE '\.tool_input|^[[:space:]]*#' || true)"; then
             echo "FAIL: Legacy .input accessor found in $file:"
             grep -nE '\.input\.' "$file" | grep -vE '\.tool_input|^[[:space:]]*#'
             VIOLATIONS=$((VIOLATIONS + 1))

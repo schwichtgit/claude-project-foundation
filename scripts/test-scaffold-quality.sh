@@ -31,7 +31,7 @@ assert_exit() {
 assert_contains() {
   local name="$1" haystack="$2" needle="$3"
   TOTAL=$((TOTAL + 1))
-  if echo "$haystack" | grep -qF "$needle"; then
+  if grep -qF "$needle" <<<"$haystack"; then
     echo "PASS: $name"
     PASSED=$((PASSED + 1))
   else

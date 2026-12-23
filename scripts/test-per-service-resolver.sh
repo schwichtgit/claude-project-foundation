@@ -213,7 +213,7 @@ write_policy "$FIX" '{
 }'
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
 
-if echo "$LAST_OUT" | grep -q 'WARN: no resolver for svc-bare'; then
+if grep -q 'WARN: no resolver for svc-bare' <<<"$LAST_OUT"; then
     pass "step 3: WARN: no resolver for svc-bare emitted"
 else
     fail "step 3: missing WARN line"
@@ -246,13 +246,13 @@ write_policy "$FIX" '{
 }'
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
 
-if echo "$LAST_OUT" | grep -q 'SKIP: no resolver for svc-skip'; then
+if grep -q 'SKIP: no resolver for svc-skip' <<<"$LAST_OUT"; then
     pass "step 4: SKIP: no resolver for svc-skip emitted"
 else
     fail "step 4: missing SKIP line"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
-if echo "$LAST_OUT" | grep -q 'WARN: no resolver for svc-skip'; then
+if grep -q 'WARN: no resolver for svc-skip' <<<"$LAST_OUT"; then
     fail "step 4: SKIP path should NOT emit WARN"
 else
     pass "step 4: no WARN line emitted under skip"
@@ -284,8 +284,7 @@ write_policy "$FIX" '{
 # shellcheck disable=SC1091
 source "$POLICY_LIB"
 ERR_OUT="$(cpf_validate_policy "$FIX/.cpf/policy.json" 2>&1 || true)"
-if echo "$ERR_OUT" \
-    | grep -q 'verify-quality: invalid on_missing_runner "bogus"'; then
+if grep -q 'verify-quality: invalid on_missing_runner "bogus"' <<<"$ERR_OUT"; then
     pass "step 5: validator rejects bogus on_missing_runner"
 else
     fail "step 5: validator did not reject: $ERR_OUT"
@@ -340,7 +339,7 @@ run_hook "$FIX" \
     CPF_TEST_VENV_LOG="$FIX/venv.log" \
     CPF_TEST_UV_LOG="$FIX/uv.log"
 
-if echo "$LAST_OUT" | grep -q 'SKIP: opted out (pytest)'; then
+if grep -q 'SKIP: opted out (pytest)' <<<"$LAST_OUT"; then
     pass "step 7: SKIP: opted out (pytest) emitted"
 else
     fail "step 7: opt-out SKIP line not found"
@@ -385,12 +384,12 @@ mkdir -p "$FIX/svc-bare"
 printf '[project]\nname="bare"\n' >"$FIX/svc-bare/pyproject.toml"
 # Deliberately NO .cpf/policy.json -> ADR-006 fallback path.
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
-if echo "$LAST_OUT" | grep -q 'falling back to legacy walk'; then
+if grep -q 'falling back to legacy walk' <<<"$LAST_OUT"; then
     pass "bonus: ADR-006 fallback notice emitted"
 else
     fail "bonus: ADR-006 notice missing"
 fi
-if echo "$LAST_OUT" | grep -q 'WARN: no resolver for svc-bare'; then
+if grep -q 'WARN: no resolver for svc-bare' <<<"$LAST_OUT"; then
     pass "bonus: fallback path defaults on_missing_runner to warn"
 else
     fail "bonus: fallback did not default to warn"
