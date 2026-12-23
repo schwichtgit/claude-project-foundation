@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Behavior tests for the scaffold git pre-commit hook
 # (.claude-plugin/scaffold/common/.cpf/scripts/hooks/pre-commit).
 # Real git fixtures; ruff, uv, and python3 are stubs on PATH so results do
@@ -108,6 +112,32 @@ else
 fi
 
 echo ""
+echo "=== credential assignments: both quote styles, not variable references ==="
+# Built from parts so this file holds no credential pattern itself.
+kw="pass""word"
+R="$(new_repo creds)"
+for v in "$kw = 'mysecretpass'" "$kw=\"testpassword\"" "$kw = \"hunter2hunter2\""; do
+    printf '%s\n' "$v" >"$R/settings.py"
+    (cd "$R" && git add settings.py)
+    run_hook "$R"
+    if [[ "$LAST_RC" -ne 0 ]] && grep -q 'SECRET' <<<"$LAST_OUT"; then
+        pass "credential literal blocked: $v"
+    else
+        fail "credential literal not blocked (rc=$LAST_RC): $v"
+    fi
+done
+for v in "TOKEN=\"\$GITHUB_TOKEN\"" "$kw: \"\${DB_PASSWORD}\""; do
+    printf '%s\n' "$v" >"$R/settings.py"
+    (cd "$R" && git add settings.py)
+    run_hook "$R"
+    if ! grep -q 'SECRET' <<<"$LAST_OUT"; then
+        pass "variable reference allowed: $v"
+    else
+        fail "variable reference blocked: $v"
+    fi
+done
+
+echo ""
 echo "=== YAML check skips when PyYAML is unavailable ==="
 R="$(new_repo yaml)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"
@@ -118,6 +148,11 @@ if [[ "$LAST_RC" -eq 0 ]] && ! grep -q 'LINT FAIL' <<<"$LAST_OUT"; then
     pass "python3 without PyYAML: YAML files are not failed"
 else
     fail "YAML failed without PyYAML (rc=$LAST_RC): $LAST_OUT"
+fi
+if grep -q 'WARN: 1 YAML file(s) not checked: no python with PyYAML' <<<"$LAST_OUT"; then
+    pass "the unchecked YAML is reported once, not skipped silently"
+else
+    fail "no warning for unchecked YAML: $LAST_OUT"
 fi
 mkdir -p "$R/.venv/bin"
 cat >"$R/.venv/bin/python" <<'MOCK'

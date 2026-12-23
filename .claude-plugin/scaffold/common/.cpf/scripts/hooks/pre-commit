@@ -89,7 +89,12 @@ check_for_secrets() {
     fi
 
     # Generic password/secret/token assignments
-    if grep -qiE '(password|secret|api_key|token)\s*[=:]\s*["\x27][^\s"'\'']{8,}' <<<"$content"; then
+    # POSIX classes only: BSD grep (macOS) reads \s and \x27 inside a
+    # bracket as literal characters, which missed single-quoted values and
+    # any value containing an "s". A value starting with $, < or { is a
+    # variable reference or placeholder, not a literal secret. Same rule
+    # as the protect-files hook.
+    if grep -qiE '(password|secret|api_key|token)[[:space:]]*[=:][[:space:]]*["'\''][^[:space:]"'\''$<{][^[:space:]"'\'']{7,}' <<<"$content"; then
         echo "  SECRET: Possible credential assignment in $file" >&2
         return 1
     fi

@@ -36,6 +36,21 @@ parse_args() {
   fi
 }
 
+# installPath of the cpf plugin enabled for <project_dir>, from
+# `claude plugin list --json` (run in that directory). Fails when the CLI
+# is missing or no enabled cpf install is listed.
+_cpf_installed_plugin_root() {
+  local project_dir="$1" json
+  command -v claude >/dev/null 2>&1 || return 1
+  json="$(cd "$project_dir" && claude plugin list --json 2>/dev/null)" || return 1
+  jq -r --arg p "$project_dir" '
+    [.[]? | select((.id // "") | startswith("cpf@")) | select(.enabled == true)]
+    | (map(select(.projectPath == $p and .scope == "local"))
+       + map(select(.projectPath == $p and .scope == "project"))
+       + map(select(.scope == "user")))
+    | first | .installPath // empty' <<<"$json" 2>/dev/null | grep . || return 1
+}
+
 # Resolve the doctor-registry path via cpf-resolve-asset.sh.
 # Echoes the absolute path on success; returns nonzero on failure.
 # Honors CLAUDE_PROJECT_DIR for the override lookup (set explicitly
@@ -45,7 +60,10 @@ resolve_registry_path() {
   local project_dir="$1"
   local plugin_root="${CLAUDE_PLUGIN_ROOT:-}"
   if [[ -z "$plugin_root" ]]; then
-    return 1
+    # Run bare from a terminal, there is no CLAUDE_PLUGIN_ROOT. Ask the
+    # Claude Code CLI which cpf install is enabled for this project:
+    # project and local scope for this directory first, then user scope.
+    plugin_root="$(_cpf_installed_plugin_root "$project_dir")" || return 1
   fi
   # CLAUDE_PLUGIN_ROOT is the install root; assets live in .claude-plugin/.
   if [[ -d "$plugin_root/.claude-plugin" ]]; then
