@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional mise support. When the project root has `mise.toml` or
+  `.mise.toml`, the tools it pins run as the mise copy in every check at
+  every boundary (agent, git, ci) and in the formatter hooks; a declared
+  tool that is not installed fails the run ("run: mise install").
+  `pins.sh` reads `mise.toml` and `mise.lock` as pin sources and reports
+  every declared tool with its pin and resolved version. cpf only asks
+  mise (`which`, `bin-paths`, `ls`); it never installs during a gate.
+  Without a mise config nothing calls mise and nothing changes; with a
+  config but no mise, one warning and the PATH tools (unpinned).
+- `ci/gitlab/gitlab-ci-base.mise.yml`, projected instead of the default
+  GitLab base when the project has a mise config: no images or package
+  installs of its own, jobs inherit the host's pinned default image.
+  Upgrade offers the switch with a diff; it is never applied silently.
+- `commit-check.sh --title ... --gitlab-draft` strips a GitLab draft
+  prefix (`Draft:`, `[Draft]`, `(Draft)`, `WIP:`, `[WIP]`); the GitLab
+  templates pass it. GitHub titles are checked as they are.
 - Per-gate record. `verify.sh` writes one JSON record per run, at every
   boundary, to the git dir's `cpf-verify-report.json` (or
   `--report <file>`, env `CPF_VERIFY_REPORT`). It holds each gate's
@@ -58,6 +74,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The GitLab base pins every image by tag and digest instead of
+  `node:22-slim` and `alpine:latest`. `NODE_VERSION` stays as a variable
+  for host jobs but no longer selects the image.
+- `validate-bash` evaluates each simple command on its own (a later
+  `tail -f` is no longer read as a force push). It blocks `-f`,
+  `--force`, short clusters containing `f`, and `+refspec` pushes, and
+  allows `--force-with-lease` and `--force-if-includes`.
+- `protect-files` blocks secret-file names (`.env`, keys, certificates,
+  credential files, `.ssh`/`.gnupg`/`.aws`/`.gcloud`) and scans the
+  content of every write for secret material. Names that only contain a
+  word such as password or token (`test_reset_password.py`,
+  `token_bucket.py`) are no longer blocked. `.env.example`,
+  `.env.sample`, `.env.template`, `.env.dist` are allowed; their content
+  is still scanned.
+- The guard hooks allow when their input cannot be read and block on an
+  internal error once it has been read; before, `trap 'exit 0' ERR`
+  allowed on any error.
+- The formatter hooks run the project's installed prettier
+  (`node_modules/.bin`), never `npx`, which can download the newest
+  version.
 - `verify.sh` reports an unpinned linter as a warning at every boundary
   instead of a note. Warnings never block a stop, a commit, or CI.
 - A declared pin that is not honored is a broken pin, distinct from no
@@ -113,6 +149,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `validate-pr` stopped reading the PR title or body at the first quote
+  of either kind, so text after an apostrophe was never checked, and it
+  ignored `--title=`, `-t`, `-b`, `--body-file`/`-F` and heredoc bodies.
+  It now parses the command with shlex and checks all of them; a command
+  it cannot parse is checked whole.
+- The pre-commit credential rule missed single-quoted values and any
+  value containing an "s" on macOS (BSD grep reads `\s` inside brackets
+  literally). It uses POSIX classes now and skips variable references
+  such as `"$TOKEN"`.
+- Run bare from a terminal, `doctor.sh` could not find
+  `doctor-registry.json`. It asks `claude plugin list --json` which cpf
+  install is enabled for the project.
+- Staged YAML that cannot be checked (no python with PyYAML) is reported
+  once instead of skipped silently.
 - The required `summary` job in the GitHub CI template passed when a
   check job was cancelled or timed out: it runs under `always()` and
   failed only on `failure`. It now fails on any result but `success` or
@@ -185,6 +235,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- Rerun `.cpf/scripts/install-hooks.sh` after upgrading: the copies in
+  `.git/hooks` keep the old secret scan until they are reinstalled.
+- Projects that kept a local here-string fix for the secret scan, or a
+  local mise patch in `.cpf/runtime/`, get the new upstream files in
+  `.cpf/pending/`: take them and drop the local patch.
 - `.cpf/.gitignore` and `.cpf/runtime/pins.sh` arrive as new files.
 - `.cpf/scripts/install-hooks.sh` writes `.git/hooks`, which every
   worktree of the repository shares. Run it after the upgrade is merged,
