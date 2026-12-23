@@ -8,7 +8,7 @@
     "f42aa323cd0630932d71ff1fefc517cf2364238dbdbe1c7d49970abcc5582fe1"
   ],
   ".cpf/runtime/commit-check.sh": [
-    "b075812c782112715963f2ea06af5399108c7568286740ee1d17814d79206228",
+    "c53dd1395b6b04b14e6d5bd05f11dcc95512cdbed1afe5505f3de62be44572e9",
     "d38403801011e67811214a72982f6d4389638309cf4a25802985af6b19e59fe1"
   ],
   ".cpf/runtime/lib/cpf-policy.sh": [
@@ -62,7 +62,7 @@
   ".github/workflows/ci-base.yml": [
     "03d106d6f8faca96e6b866280c987a6ae1a580bf800e92cdf1510afeae09cbdc",
     "19f6f331e00d4ee7c8a5ef74a2ed7b0c3b20dad018f8d54e21126b75afbd22b9",
-    "9ada01f79e29079c4f4ae346f3ed7da3ac5346bd7e7a6745d278fdd538d6a8eb",
+    "2fe6c34fe1523dd564fde6769e2d043c5fc203c672da240733bb1ad0ae813754",
     "d98eaa5fe6a88a30e73a64d9a0985e1a85aaa0d2b20d98fadb82c37d71949bc3"
   ],
   ".specify/WORKFLOW.md": [
@@ -91,9 +91,12 @@
     "04804de6c1e25c8588eae91bebd0b20fa24aff4329c688d1a18e93ded058b91f",
     "30d235ededdab8478675cc3d188e41ec34cd7b98c1740c973d1e449b72ab023d"
   ],
+  "ci/gitlab/gitlab-ci-base.mise.yml": [
+    "4ea503d2a90bfe61341f519e7a86ded5d0bd22fb37854d01c7b8f1c373df291c"
+  ],
   "ci/gitlab/gitlab-ci-base.yml": [
+    "15fedd5b40bda9ed20b6bbd241c16b69644013397d3f770f7b10c08718977885",
     "3305949f222b020a24a0628b06a9994db24b5e0ed9b31dfcad1aa0f415acd213",
-    "8eaa9739880c5040fddc0bd0eeaaddfbf67f67eb13abf665a23c6441029580a8",
     "a9bd055425a96f42667f4b6d6df62e2437d106c3e5e758d039385fcb47c1d1bc",
     "b34d16386d30d50b3527fdaa29657929f49ed97a0b3e592c3962d5f0ea45690c"
   ],
