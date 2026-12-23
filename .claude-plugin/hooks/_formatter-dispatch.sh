@@ -166,11 +166,18 @@ format_file() {
                 && _cpf_path_excluded_for_tool markdownlint "$file_path"; then
                 return 0
             fi
-            if PRETTIER_ROOT=$(find_prettier_root "$file_path"); then
-                if command -v npx >/dev/null 2>&1; then
-                    _cpf_run_tool npx --prefix "$PRETTIER_ROOT" prettier \
-                        --write "$file_path" || rc=$?
-                fi
+            # The installed copy pinned by the nearest package.json, never
+            # npx: npx can download whatever version is newest.
+            if PRETTIER_ROOT=$(find_prettier_root "$file_path") \
+                && [[ -x "$PRETTIER_ROOT/node_modules/.bin/prettier" ]]; then
+                _cpf_run_tool "$PRETTIER_ROOT/node_modules/.bin/prettier" \
+                    --write "$file_path" || rc=$?
+            elif [[ -n "${PRETTIER_ROOT:-}" ]] \
+                && jq -e '(.devDependencies // {}) + (.dependencies // {}) | has("prettier")' \
+                    "$PRETTIER_ROOT/package.json" >/dev/null 2>&1; then
+                # Declared but not installed: another version would format
+                # differently from the gate, so leave the file alone.
+                echo "cpf: prettier is pinned in $PRETTIER_ROOT/package.json but not installed (npm ci); $file_path not formatted" >&2
             elif command -v prettier >/dev/null 2>&1; then
                 _cpf_run_tool prettier --write "$file_path" || rc=$?
             fi
