@@ -42,8 +42,17 @@ echo "=== protect-files names and content ==="
 # literal patterns never appear in this file (the pre-commit secret scan
 # and the protect-files content check would block it).
 PF_HOOK="$HOOKS/protect-files.sh"
-pf_write() { jq -cn --arg p "$1" --arg c "$2" '{tool_input:{file_path:$p,content:$c}}'; }
-pf_edit() { jq -cn --arg p "$1" --arg c "$2" '{tool_input:{file_path:$p,old_string:"x",new_string:$c}}'; }
+# Content goes through a file: Linux caps one argument at 128 KB, so
+# `jq --arg` with the 200 KB cases fails there and sends the hook nothing.
+PF_TMP="$(mktemp -d)"
+pf_write() {
+    printf '%s' "$2" >"$PF_TMP/content"
+    jq -cn --arg p "$1" --rawfile c "$PF_TMP/content" '{tool_input:{file_path:$p,content:$c}}'
+}
+pf_edit() {
+    printf '%s' "$2" >"$PF_TMP/content"
+    jq -cn --arg p "$1" --rawfile c "$PF_TMP/content" '{tool_input:{file_path:$p,old_string:"x",new_string:$c}}'
+}
 PF_AWS="AKIA""ABCDEFGHIJKLMNOP"
 PF_PEM="-----BEGIN RSA ""PRIVATE KEY-----"
 PF_PW="pass""word = \"hunter2hunter2\""
@@ -81,7 +90,7 @@ PF_STUB="$(mktemp -d)"
 printf '#!/bin/sh\nexit 2\n' >"$PF_STUB/grep"
 chmod +x "$PF_STUB/grep"
 check "fail-closed grep error"        2 env PATH="$PF_STUB:$PATH" bash "$PF_HOOK" <<<"$(pf_write src/a.py 'x = 1')"
-rm -rf "$PF_STUB"
+rm -rf "$PF_STUB" "$PF_TMP"
 
 echo ""
 echo "=== validate-bash.sh ==="
