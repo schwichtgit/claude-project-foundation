@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Boundary parity: the cpf checks runtime gives the same verdict at every
 # boundary. A downstream-style fixture (a copied .cpf/runtime, no plugin
 # tree, pinned tools) is checked with

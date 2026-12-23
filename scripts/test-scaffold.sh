@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # TEST-003: Scaffold Projection Test
 # Validates that the scaffold directory structure is correct for all 3 platforms.
 

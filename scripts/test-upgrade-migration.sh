@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-029: upgrade migration guide tests for the alpha.12 transition.
 # Exercises every testing_steps entry from the
 # `upgrade-migration-guide-alpha12` feature without launching the full

@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-024: per-hook orchestrator dispatch tests for verify-quality.sh
 # and the cpf-taskfile-detect helper. All fixtures live in a single
 # mktemp_d workdir; the `task` binary is mocked at <workdir>/bin/task and

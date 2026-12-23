@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-019: cpf-shellcheck-fragment.sh helper tests.
 # Verifies that the find-fragment generator handles empty/missing files,
 # strips comments and blanks, single-quotes globs for safe eval embedding,

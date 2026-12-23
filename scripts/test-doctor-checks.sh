@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Doctor's project checks: a project Stop hook that also runs
 # `task lint`/`task test` while cpf's verify-quality uses the task
 # orchestrator is reported (both would run at once on every stop).

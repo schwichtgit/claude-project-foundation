@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Test the commit-msg hook against valid, invalid, and warning-only messages.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # The per-gate record verify.sh writes, its CI renderings (report.sh), the
 # collapsible log sections, and the rule that none of it changes a
 # verdict.

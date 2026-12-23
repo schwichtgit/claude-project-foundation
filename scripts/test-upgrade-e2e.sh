@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # End-to-end migration test: a GitHub project scaffolded by the real
 # v0.1.0-alpha.10 release, carrying the kinds of local edits downstream
 # projects make, is upgraded through the deterministic steps of

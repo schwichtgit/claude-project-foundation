@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Tests for .claude-plugin/lib/cpf-resolve-asset.sh under every form of
 # CLAUDE_PLUGIN_ROOT it meets: the install root Claude Code actually sets
 # (holds .claude-plugin/), the .claude-plugin/ directory itself, and unset.

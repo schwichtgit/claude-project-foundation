@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Regression test: guard checks must catch a match near the start of a
 # large input. Under `set -o pipefail`, `echo "$x" | grep -q PAT` exits on
 # the first match; echo then dies of SIGPIPE writing the rest, and the

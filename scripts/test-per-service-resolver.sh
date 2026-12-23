@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-025: per-service-resolver-verify-quality acceptance tests.
 # Each of the 8 testing_steps from feature_list.json maps to one or more
 # assertions in this script. Fixtures live in mktemp_d workdirs. The only

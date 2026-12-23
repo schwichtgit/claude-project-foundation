@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-017 + INFRA-024: cpf-policy.sh loader and validator tests.
 # Exercises cpf_policy_get, cpf_policy_list, and cpf_validate_policy
 # against fixture policy files in a single mktemp_d workdir.

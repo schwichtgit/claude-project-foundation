@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-019: native-tool-config-for-hooks acceptance tests.
 # Each of the 11 testing_steps from feature_list.json maps to an assertion
 # in this script. Fixtures live in mktemp_d workdirs; the only external

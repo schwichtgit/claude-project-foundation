@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-028: Jenkinsfile upstream-cache flow test.
 # Exercises the seven scenario testing_steps for the
 # `jenkinsfile-review-tier` feature without needing a live upgrade

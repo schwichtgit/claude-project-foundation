@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Tests for .cpf/runtime/pins.sh and the pin-aware tool resolution in
 # lib/cpf-tools.sh: every real pin route is recognized, fake pins and
 # unpinned CI installs are named, and pins.sh check fails only under

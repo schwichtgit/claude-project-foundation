@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-018: Platform Config Generation test.
 # Exercises every testing_step from feature `platform-config-generation`
 # in feature_list.json against mktemp fixtures, with no live init or

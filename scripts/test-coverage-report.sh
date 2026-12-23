@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Tests for .claude-plugin/lib/cpf-coverage-report.sh: tracked files a
 # linter supports but the policy neither includes nor excludes are named,
 # deliberate excludes are not.

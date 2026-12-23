@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-031: namespace-discipline lint test harness.
 # Exercises scripts/check-namespace-discipline.sh against the
 # real source repo (pass path) and against synthesized fixture

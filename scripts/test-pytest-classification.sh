@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-026: pytest-exit-code-classification acceptance tests. Each of the
 # 7 testing_steps from feature_list.json maps to one or more assertions
 # below. Fixtures live in a single mktemp_d workdir. Real pytest is never
