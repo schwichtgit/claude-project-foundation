@@ -78,6 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Go checks in the built-in verify walk never failed the run. `go vet`
+  and `go test` ran in a subshell, so a failure printed FAIL but the
+  count was lost and `verify.sh` passed. They now run in the parent
+  shell (`run_check --in <dir>`).
+- A Go module with no packages (a `go.mod` that only pins tools) is
+  skipped instead of failing `go vet ./...` with "matched no packages".
 - In a git worktree, the Stop hook `format-changed` rewrote files in the
   primary checkout. It listed changed files in the worktree the shell was
   in, then formatted the same paths under `CLAUDE_PROJECT_DIR`, another

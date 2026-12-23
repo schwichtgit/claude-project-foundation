@@ -106,6 +106,17 @@ _cpf_capture_in_root() {
     _CPF_OUT="$(cd "$PROJECT_ROOT" && "$@" 2>&1)" || _CPF_RC=$?
 }
 
+# Same as _cpf_capture, but runs "$@" from <dir>. Callers pass the
+# directory instead of wrapping the check in `(cd dir && run_check ...)`:
+# that subshell would drop the FAILED and WARNINGS counts, so a failing
+# check printed FAIL and the run still passed.
+_cpf_capture_in_dir() {
+    local dir="$1"
+    shift
+    _CPF_RC=0
+    _CPF_OUT="$(cd "$dir" && "$@" 2>&1)" || _CPF_RC=$?
+}
+
 # Print the tail of the last captured output to stderr so the agent can see
 # which file/rule/test failed. No-op when the tool printed nothing.
 _cpf_emit_tail() {
@@ -116,11 +127,21 @@ _cpf_emit_tail() {
         | sed 's/^/      | /' >&2
 }
 
+# run_check [--in <dir>] <name> <command...>
 run_check() {
+    local dir=""
+    if [[ "$1" == "--in" ]]; then
+        dir="$2"
+        shift 2
+    fi
     local name="$1"
     shift
     echo "  [check] $name"
-    _cpf_capture "$@"
+    if [[ -n "$dir" ]]; then
+        _cpf_capture_in_dir "$dir" "$@"
+    else
+        _cpf_capture "$@"
+    fi
     if [[ "$_CPF_RC" -eq 0 ]]; then
         echo "    PASS"
     else
@@ -131,11 +152,21 @@ run_check() {
     CHECKS_RUN=$((CHECKS_RUN + 1))
 }
 
+# run_optional_check [--in <dir>] <name> <command...>
 run_optional_check() {
+    local dir=""
+    if [[ "$1" == "--in" ]]; then
+        dir="$2"
+        shift 2
+    fi
     local name="$1"
     shift
     echo "  [optional] $name"
-    _cpf_capture "$@"
+    if [[ -n "$dir" ]]; then
+        _cpf_capture_in_dir "$dir" "$@"
+    else
+        _cpf_capture "$@"
+    fi
     if [[ "$_CPF_RC" -eq 0 ]]; then
         echo "    PASS"
     else
@@ -459,8 +490,15 @@ run_legacy_walk_and_detect() {
             echo ""
             echo "Go project: $rel_dir"
 
-            (cd "$dir" && run_check "go vet ($rel_dir)" go vet ./...)
-            (cd "$dir" && run_optional_check "go test ($rel_dir)" go test ./... -count=1)
+            # A module with no packages (one that only pins tools in its
+            # go.mod) makes `go vet ./...` fail with "matched no packages".
+            # There is nothing to vet or test, so skip it.
+            if [[ -z "$(cd "$dir" && go list ./... 2>/dev/null)" ]]; then
+                echo "  SKIP: no Go packages in $rel_dir (tools-only module)"
+            else
+                run_check --in "$dir" "go vet ($rel_dir)" go vet ./...
+                run_optional_check --in "$dir" "go test ($rel_dir)" go test ./... -count=1
+            fi
         fi
     done
 
