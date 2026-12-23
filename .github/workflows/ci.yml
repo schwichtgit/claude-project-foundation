@@ -122,6 +122,8 @@ jobs:
         run: bash scripts/test-pipefail-guards.sh
       - name: Go walk test
         run: bash scripts/test-go-walk.sh
+      - name: Node walk test
+        run: bash scripts/test-node-walk.sh
       - name: CI ordering test
         run: bash scripts/test-ci-ordering.sh
       - name: Verify report test
@@ -130,6 +132,10 @@ jobs:
         run: bash scripts/test-json-keys.sh
       - name: Scaffold quality test
         run: bash scripts/test-scaffold-quality.sh
+      - name: Scaffold files are prettier-clean
+        run: bash scripts/test-scaffold-prettier.sh
+      - name: GitLab CI base variant test
+        run: bash scripts/test-gitlab-variant.sh
 
   # ---------------------------------------------------------------------------
   # Commit standards (PR only)

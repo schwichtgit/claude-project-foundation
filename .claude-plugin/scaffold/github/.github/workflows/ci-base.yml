@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
-          node-version: '22'
+          node-version: 22
       # Node linters come from the node root's lockfile ("node": {"root"}
       # in .cpf/policy.json, default the project root).
       - name: Install node linters
@@ -43,14 +43,18 @@ jobs:
             npm install --no-save --no-package-lock --prefix "$root" prettier@3 markdownlint-cli2 # cpf: unpinned fallback
           fi
       - name: cpf checks (ci boundary)
-        run: bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
+        run: |
+          bash .cpf/runtime/verify.sh --boundary ci \
+            --report cpf-verify-report.json
       - name: Pin compliance
         run: bash .cpf/runtime/pins.sh check
       # Per-gate table (verdict, time, files, tool source) on the run page.
       # Same job, same file: no cross-job artifact, so no ordering race.
       - name: cpf checks summary
         if: always()
-        run: bash .cpf/runtime/report.sh github cpf-verify-report.json >>"$GITHUB_STEP_SUMMARY"
+        run: |
+          bash .cpf/runtime/report.sh github cpf-verify-report.json \
+            >>"$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Commit standards (PR only): every commit and the PR title, which

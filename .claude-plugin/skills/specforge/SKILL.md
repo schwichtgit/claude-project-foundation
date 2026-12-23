@@ -169,6 +169,21 @@ copy when the project has no `.cpf/runtime/verify.sh`.
    `scaffold/<platform>/` under the plugin root to the target project
    root, where `<platform>` is the selected CI platform. Apply the
    same plugin-cache-prefix skip filter.
+   **GitLab base variant:** the GitLab scaffold has two CI bases and a
+   project gets exactly one. Run
+   `V="$(bash "$CPF/lib/cpf-gitlab-variant.sh" detect "$CLAUDE_PROJECT_DIR")"`:
+   `mise` when the project root has `mise.toml` or `.mise.toml`,
+   otherwise `default`. mise is optional; without a mise config nothing
+   below changes. Do not project
+   `$(bash "$CPF/lib/cpf-gitlab-variant.sh" other "$V")`. For `default`,
+   project `ci/gitlab/gitlab-ci-base.yml` and the `.gitlab-ci.yml`
+   template unchanged. For `mise`, project
+   `ci/gitlab/gitlab-ci-base.mise.yml`, and write `.gitlab-ci.yml` from
+   `bash "$CPF/lib/cpf-gitlab-variant.sh" host-ci "$CPF/scaffold/gitlab/.gitlab-ci.yml"`
+   instead of the template: the include names the mise base, and
+   `default: image:` is a `jdxcode/mise` image pinned by tag and
+   digest. Tell the user the mise config must provide node, jq,
+   shellcheck, and python (and uv when there is a `uv.lock`).
    After steps 6 and 7, seed the upgrade baseline for every
    overwrite-tier path in `upgrade-tiers.json` that was projected
    (`<src>` is `common` or the platform directory the file came from):
@@ -561,7 +576,9 @@ platform preference). Defaults to GitHub if no plan exists.
 
 - GitHub is the default CI platform.
 - GitLab and Jenkins ship full CI templates (`.gitlab-ci.yml` with
-  `ci/gitlab/gitlab-ci-base.yml`, and `Jenkinsfile`), projected by `init`.
+  `ci/gitlab/gitlab-ci-base.yml`, or `ci/gitlab/gitlab-ci-base.mise.yml`
+  in a project with a mise config, and `Jenkinsfile`), projected by
+  `init`.
   Their guides (`ci/gitlab/gitlab-ci-guide.md`, `ci/jenkins/`) are
   plugin-provided, not projected; resolve them with
   `bash "$CPF/lib/cpf-resolve-asset.sh" <relpath>`.
@@ -701,7 +718,8 @@ host).
 6. **CI platform re-selection:** Read `.specforge-ci-platform`. Ask the user
    if they want to change platforms: "Current CI: <platform>. Change?
    [Y to keep/gitlab/jenkins]". If the user selects a different platform,
-   project the new platform's scaffold files. Do NOT delete old platform
+   project the new platform's scaffold files (for `gitlab`, only one
+   CI base: apply the init step 7 variant rule). Do NOT delete old platform
    files; instead, list them with: "Previous <platform> CI files remain.
    Remove manually if no longer needed: <file list>".
 7. **Read tier definitions:** Read `upgrade-tiers.json` at the plugin
@@ -737,6 +755,30 @@ host).
      new version is written to `.cpf/pending/<path>` for a manual merge.
      On replace, run `bash "$MF" accept ...`.
      List every kept file in the summary with its `.cpf/pending/` path.
+
+   9a. **GitLab base variant (platform `gitlab` only).** Of
+   `ci/gitlab/gitlab-ci-base.yml` and `ci/gitlab/gitlab-ci-base.mise.yml`,
+   step 9 manages only the active one,
+   `A="$(bash "$CPF/lib/cpf-gitlab-variant.sh" active "$CLAUDE_PROJECT_DIR")"`
+   (the base the host `.gitlab-ci.yml` includes; else the one on disk;
+   else the `detect` result). The other is not installed, not treated as
+   a new file in step 14, and not reported as deprecated. A project
+   without a mise config stays on the default base. When `A` is
+   `default` and
+   `bash "$CPF/lib/cpf-gitlab-variant.sh" detect "$CLAUDE_PROJECT_DIR"`
+   prints `mise`, never switch silently. Show
+   `diff -u .gitlab-ci.yml <(bash "$CPF/lib/cpf-gitlab-variant.sh" host-ci .gitlab-ci.yml)`
+   and ask "This project has a mise config. Switch the GitLab CI base to
+   ci/gitlab/gitlab-ci-base.mise.yml? [y/N] (default no)". On no (or no
+   answer), change nothing. On yes, run `bash "$MF" apply` for the mise
+   base, write the `host-ci` output to `.gitlab-ci.yml` (the user
+   accepted that diff; `.gitlab-ci.yml` is otherwise skip tier), relay
+   any note `host-ci` prints on stderr (the host already sets
+   `default:`, whose image must then be a `jdxcode/mise` image), and
+   list `ci/gitlab/gitlab-ci-base.yml` in the summary as "no longer
+   included; remove after checking nothing else includes it". Do not
+   delete it.
+
 10. **Review tier:** For each file in the "review" list, handle upgrade
     review. The `Jenkinsfile` entry has a dedicated flow (step 10a);
     every other review-tier entry uses the generic flow (step 10b).
@@ -807,7 +849,8 @@ host).
 14. **New files:** Files present in the scaffold but not listed in any
     tier in `upgrade-tiers.json` (and not under a plugin-cache prefix)
     are handled like the overwrite tier (step 9): installed without
-    prompting when missing, never replacing local edits.
+    prompting when missing, never replacing local edits. The inactive
+    GitLab base (step 9a) is never a new file.
 15. **Deprecated files:** Files listed in `upgrade-tiers.json` but no
     longer present in the scaffold are logged as: "Deprecated: <file>
     (no longer in plugin, can be manually removed)". They are NOT
@@ -829,6 +872,27 @@ host).
     not call the checks runtime (`.cpf/runtime/`) until the user merges
     the new version from `.cpf/pending/` and re-runs
     `.cpf/scripts/install-hooks.sh`.
+    For GitLab, also say: the GitLab base is cpf-owned, so a Renovate
+    digest bump in it shows up as a local change. If the project uses
+    Renovate, recommend this packageRule, which freezes both bases (cpf
+    upgrades bump their pins):
+
+    ```json
+    {
+      "matchFileNames": [
+        "ci/gitlab/gitlab-ci-base.yml",
+        "ci/gitlab/gitlab-ci-base.mise.yml"
+      ],
+      "enabled": false
+    }
+    ```
+
+    If the host `.gitlab-ci.yml` sets or references `NODE_VERSION`, say
+    the default base no longer defines or reads it (its node image is
+    pinned by digest): a host job that uses `${NODE_VERSION}` must set
+    the variable itself, and a different node image goes in
+    `default: image:` in `.gitlab-ci.yml`.
+
 20. **Pin report:** Run `bash .cpf/runtime/pins.sh report` and show
     it: which linters are pinned and by what, which are not, and linter
     installs in the project's own CI files that bypass the pins. Relay

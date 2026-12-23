@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # CI ordering rules that prevent races and false greens:
 # - a required summary job that runs under always() fails on any result
 #   other than success or skipped (cancelled included);
@@ -41,20 +45,31 @@ for f in .github/workflows/ci.yml \
     fi
 done
 
-G=.claude-plugin/scaffold/gitlab/ci/gitlab/gitlab-ci-base.yml
+# Both GitLab bases: the default one and the mise variant.
 job_block() { awk -v j="$1:" '$0 == j {on=1; print; next} on && /^[a-z]/ {exit} on {print}' "$G"; }
-for job in checks commit-standards; do
-    if grep -q '^  interruptible: true' <<<"$(job_block "$job")"; then
-        pass "gitlab $job is interruptible"
+for G in .claude-plugin/scaffold/gitlab/ci/gitlab/gitlab-ci-base.yml \
+    .claude-plugin/scaffold/gitlab/ci/gitlab/gitlab-ci-base.mise.yml; do
+    n="${G##*/}"
+    if [[ ! -f "$G" ]]; then
+        fail "$n missing"
+        continue
+    fi
+    for job in checks commit-standards; do
+        if grep -q '^  interruptible: true' <<<"$(job_block "$job")"; then
+            pass "$n: $job is interruptible"
+        else
+            fail "$n: $job is not interruptible"
+        fi
+    done
+    block="$(job_block release)"
+    if [[ -z "$block" ]]; then
+        fail "$n: release job not found"
+    elif grep -q 'interruptible: true' <<<"$block"; then
+        fail "$n: release must not be interruptible"
     else
-        fail "gitlab $job is not interruptible"
+        pass "$n: release is not interruptible"
     fi
 done
-if grep -q 'interruptible: true' <<<"$(job_block release)"; then
-    fail "gitlab release must not be interruptible"
-else
-    pass "gitlab release is not interruptible"
-fi
 
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"

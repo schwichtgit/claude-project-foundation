@@ -4,6 +4,12 @@
 # Stages: lint -> test -> release
 # The `summary` job in the test stage is the single merge-gate check.
 # Require only `summary` in your protected-branch pipeline-success rules.
+#
+# Images are pinned by tag and digest (multi-arch index digest), so every
+# pipeline runs the same image. To use another image, set `default: image:`
+# in the host .gitlab-ci.yml; the host file's keys override this file's.
+# Projects with a mise.toml use ci/gitlab/gitlab-ci-base.mise.yml instead.
+# This file is cpf-owned: keep Renovate out of it (see the host file).
 # ---------------------------------------------------------------------------
 
 stages:
@@ -12,10 +18,13 @@ stages:
   - release
 
 variables:
-  NODE_VERSION: '22'
+  # The node version of the image below. Kept for host jobs that read it;
+  # changing it does not change the image (pinned by digest below).
+  NODE_VERSION: 22.24.0
 
 default:
-  image: node:${NODE_VERSION}-slim
+  # node 22.24.0-slim (Docker Hub library/node)
+  image: node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 # ===========================================================================
 # Lint stage: the cpf checks runtime (.cpf/runtime/), the same code the
@@ -33,14 +42,19 @@ checks:
   # redundant pipelines). The release job is never interruptible.
   interruptible: true
   before_script:
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends bash git jq curl xz-utils ca-certificates shellcheck >/dev/null # cpf: unpinned fallback
+    - |
+      apt-get update -qq &&
+        apt-get install -y -qq --no-install-recommends \
+          bash git jq curl xz-utils ca-certificates \
+          shellcheck >/dev/null # cpf: unpinned fallback
     - |
       root="$(jq -r '.node.root // "."' .cpf/policy.json 2>/dev/null || echo .)"
       if [ -f "$root/package-lock.json" ]; then
         npm ci --ignore-scripts --prefix "$root"
       else
         echo "No $root/package-lock.json: installing unpinned node linters"
-        npm install --no-save --no-package-lock --prefix "$root" prettier@3 markdownlint-cli2 # cpf: unpinned fallback
+        npm install --no-save --no-package-lock --prefix "$root" \
+          prettier@3 markdownlint-cli2 # cpf: unpinned fallback
       fi
   script:
     - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
@@ -48,7 +62,9 @@ checks:
   # Per-gate results in the MR test widget (JUnit) and the JSON record.
   # after_script runs whether script passed or failed, in this same job.
   after_script:
-    - bash .cpf/runtime/report.sh junit cpf-verify-report.json >cpf-verify-junit.xml || true
+    - |
+      bash .cpf/runtime/report.sh junit cpf-verify-report.json \
+        >cpf-verify-junit.xml || true
   artifacts:
     when: always
     expire_in: 30 days
@@ -66,7 +82,8 @@ commit-standards:
   # A newer pipeline for the same MR may cancel this one (auto-cancel
   # redundant pipelines). The release job is never interruptible.
   interruptible: true
-  image: alpine:latest
+  # alpine 3.25.1 (Docker Hub library/alpine)
+  image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   script:
     - apk add --no-cache bash git python3 >/dev/null
     - git fetch --quiet origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
@@ -75,7 +92,7 @@ commit-standards:
     - |
       rc=0
       bash .cpf/runtime/commit-check.sh --range "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}..HEAD" || rc=1
-      bash .cpf/runtime/commit-check.sh --title "$CI_MERGE_REQUEST_TITLE" || rc=1
+      bash .cpf/runtime/commit-check.sh --title "$CI_MERGE_REQUEST_TITLE" --gitlab-draft || rc=1
       exit "$rc"
   rules:
     - if: $CI_MERGE_REQUEST_IID
@@ -120,7 +137,8 @@ summary:
 # ---------------------------------------------------------------------------
 release:
   stage: release
-  image: alpine:latest
+  # alpine 3.25.1 (Docker Hub library/alpine)
+  image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   before_script:
     - apk add --no-cache jq
   script:

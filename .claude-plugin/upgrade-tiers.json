@@ -15,6 +15,7 @@
       ".cpf/scripts/doctor.sh",
       ".github/workflows/ci-base.yml",
       "ci/gitlab/gitlab-ci-base.yml",
+      "ci/gitlab/gitlab-ci-base.mise.yml",
       ".cpf/runtime/verify.sh",
       ".cpf/runtime/VERSION",
       ".cpf/runtime/lib/cpf-policy.sh",

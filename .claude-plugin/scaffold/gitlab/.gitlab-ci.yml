@@ -1,10 +1,37 @@
 # Host project GitLab CI configuration.
-# Plugin-owned jobs are in ci/gitlab/gitlab-ci-base.yml (overwrite tier).
+# Plugin-owned jobs are in ci/gitlab/gitlab-ci-base.yml (overwrite tier),
+# or ci/gitlab/gitlab-ci-base.mise.yml in a project with a mise.toml.
 # This file is skip tier -- specforge upgrade will not modify it.
 # Add project-specific jobs below the extension point marker.
+#
+# Images: the cpf base pins its images by tag and digest. To run its jobs
+# in another image, set `default: image:` in this file; keys here override
+# the included base. The mise base names no image: its jobs run in this
+# file's `default: image:`, which must be a jdxcode/mise *-debian image
+# pinned by tag and digest, e.g.
+#
+#   default:
+#     image: jdxcode/mise:2026.12.16-debian@sha256:dec4e9f65533b5d5c5ade66799c8fdb88cc338e781d28cef3322f345b6925e9a
+#
+# This file is project-owned, so Renovate may bump that digest here.
+#
+# Renovate: it follows `include: local:` into the cpf-owned base even when
+# the base is in ignorePaths, and opens digest bumps there that the next
+# cpf upgrade reports as local edits. Freeze the cpf-owned bases with this
+# packageRule in renovate.json (cpf upgrades bump their pins):
+#
+#   "packageRules": [
+#     {
+#       "matchFileNames": [
+#         "ci/gitlab/gitlab-ci-base.yml",
+#         "ci/gitlab/gitlab-ci-base.mise.yml"
+#       ],
+#       "enabled": false
+#     }
+#   ]
 
 include:
-  - local: '/ci/gitlab/gitlab-ci-base.yml'
+  - local: /ci/gitlab/gitlab-ci-base.yml
 
 # ===========================================================================
 # PROJECT-SPECIFIC JOBS -- add your jobs below this marker.

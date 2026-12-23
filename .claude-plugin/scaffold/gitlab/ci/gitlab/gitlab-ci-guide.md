@@ -2,10 +2,14 @@
 
 GitLab CI for a cpf project uses two files:
 
-| File                           | Upgrade tier | Owner                             |
-| ------------------------------ | ------------ | --------------------------------- |
-| `.gitlab-ci.yml`               | skip         | Project; upgrade never touches    |
-| `ci/gitlab/gitlab-ci-base.yml` | overwrite    | cpf; included by `.gitlab-ci.yml` |
+| File                                                                  | Upgrade tier | Owner                             |
+| --------------------------------------------------------------------- | ------------ | --------------------------------- |
+| `.gitlab-ci.yml`                                                      | skip         | Project; upgrade never touches    |
+| `ci/gitlab/gitlab-ci-base.yml` or `ci/gitlab/gitlab-ci-base.mise.yml` | overwrite    | cpf; included by `.gitlab-ci.yml` |
+
+A project gets one base. With a `mise.toml` or `.mise.toml` at the
+project root, init projects the mise base (see [mise](#mise)); every
+other project gets `ci/gitlab/gitlab-ci-base.yml`. mise is optional.
 
 Every check runs through the cpf checks runtime in `.cpf/runtime/`,
 the same code as the Claude Code Stop hook and the git pre-commit hook,
@@ -17,8 +21,13 @@ be found fails the job instead of being skipped.
 
 ## Pipeline
 
-Stages: `lint -> test -> release`. Default image:
-`node:${NODE_VERSION}-slim` (`NODE_VERSION` is `22`).
+Stages: `lint -> test -> release`. The default base pins its images by
+tag and multi-arch digest: `node:22.24.0-slim@sha256:...` for `checks`
+and `summary`, `alpine:3.25.1@sha256:...` for `commit-standards` and
+`release`. cpf upgrades bump these pins. To run the jobs in another
+image, set `default: image:` (or a job's `image:`) in `.gitlab-ci.yml`.
+The base no longer defines or reads `NODE_VERSION`; a host job that
+uses it must set it.
 
 | Job                | Stage   | Runs on                   | Does                                                                                                                       |
 | ------------------ | ------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -74,6 +83,53 @@ upgrade adds jobs to the base. To add a stage, redefine the full
 Projects that author their own Claude Code plugin can uncomment the
 `plugin-validation` example in `.gitlab-ci.yml`, and can extend
 `release` with a `release:` keyword to publish a GitLab release.
+
+## mise
+
+`ci/gitlab/gitlab-ci-base.mise.yml` runs the same jobs with the same
+rules, but takes every tool from the project's mise config. It names
+no image and installs nothing from apt, apk, or an unpinned npm. Each
+job runs `mise trust . && mise install` and
+`eval "$(mise env -s bash)"`; `checks` then runs
+`npm ci --ignore-scripts` in the node root when it has a
+`package-lock.json`, and `uv sync --frozen` when there is a `uv.lock`.
+
+- The jobs run in the host file's `default: image:`. Use a
+  `jdxcode/mise` `-debian` tag pinned by digest; the plain tag holds
+  only the mise binary. Init sets it:
+
+  ```yaml
+  default:
+    image: jdxcode/mise:2026.12.16-debian@sha256:dec4e9f65533b5d5c5ade66799c8fdb88cc338e781d28cef3322f345b6925e9a
+  ```
+
+- The mise config must provide node, jq, shellcheck, and python (and uv
+  when there is a `uv.lock`). The image has bash, git, and curl.
+- A project that adds a mise config later keeps its base. Upgrade asks
+  whether to switch, shows the `.gitlab-ci.yml` change, and on yes
+  projects the mise base; the old base stays until you remove it.
+
+## Renovate
+
+Renovate follows `include: local:` into the cpf-owned base, even when
+the base is in `ignorePaths`, and opens digest bumps against it. The
+next upgrade then reports the base as locally modified. Freeze both
+bases with a packageRule; cpf upgrades bump their pins, and Renovate
+still bumps the image in `.gitlab-ci.yml`:
+
+```json
+{
+  "packageRules": [
+    {
+      "matchFileNames": [
+        "ci/gitlab/gitlab-ci-base.yml",
+        "ci/gitlab/gitlab-ci-base.mise.yml"
+      ],
+      "enabled": false
+    }
+  ]
+}
+```
 
 ## Merge Request Settings
 

@@ -7,12 +7,22 @@
 #   commit-check.sh --message-file <file>   one commit message (commit-msg)
 #   commit-check.sh --range <base>..<head>  every non-merge commit (CI)
 #   commit-check.sh --title <title> [--pr <n>] [--title-length warn]
+#                   [--gitlab-draft]
 #                                           PR title, which becomes the
 #                                           squash-merge subject.
 #                                           --title-length warn reports an
 #                                           over-long title as a warning
 #                                           (for bot PRs whose titles the
-#                                           project cannot template)
+#                                           project cannot template).
+#                                           --gitlab-draft strips a GitLab
+#                                           draft prefix (Draft:, [Draft],
+#                                           (Draft), WIP:, [WIP]) first.
+#                                           GitLab only: a draft MR cannot
+#                                           be merged, so the prefix never
+#                                           reaches a commit. On GitHub a
+#                                           draft is a flag, and a Draft:
+#                                           title would become the squash
+#                                           subject, so it is checked as is.
 #   commit-check.sh --text-file <file>      PR description (prose rules)
 #
 # Rules:
@@ -138,6 +148,7 @@ MODE=""
 ARG=""
 PR_NUMBER=""
 TITLE_LENGTH="error"
+GITLAB_DRAFT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --message-file | --range | --title | --text-file)
@@ -148,6 +159,10 @@ while [[ $# -gt 0 ]]; do
         --pr)
             PR_NUMBER="${2:-}"
             shift 2
+            ;;
+        --gitlab-draft)
+            GITLAB_DRAFT=1
+            shift
             ;;
         --title-length)
             TITLE_LENGTH="${2:-}"
@@ -181,6 +196,14 @@ case "$MODE" in
         done < <(git rev-list --no-merges "$ARG")
         ;;
     --title)
+        # With --gitlab-draft: a GitLab draft MR title starts with Draft:,
+        # [Draft], or (Draft) (WIP: and [WIP] in older GitLab), in any
+        # case. GitLab drops the prefix when the MR is marked ready, so the
+        # rules apply to the rest. Only one prefix is stripped.
+        draft_re='^[[:space:]]*(([Dd][Rr][Aa][Ff][Tt]|[Ww][Ii][Pp]):|\[([Dd][Rr][Aa][Ff][Tt]|[Ww][Ii][Pp])\]|\([Dd][Rr][Aa][Ff][Tt]\))[[:space:]]*'
+        if [[ "$GITLAB_DRAFT" -eq 1 && "$ARG" =~ $draft_re ]]; then
+            ARG="${ARG:${#BASH_REMATCH[0]}}"
+        fi
         check_subject "$ARG" "PR title"
         max=72
         if [[ -n "$PR_NUMBER" ]]; then
@@ -201,7 +224,7 @@ case "$MODE" in
         check_prose "$(cat "$ARG")" "PR description"
         ;;
     *)
-        echo "Usage: commit-check.sh --message-file F | --range A..B | --title T [--pr N] [--title-length warn] | --text-file F" >&2
+        echo "Usage: commit-check.sh --message-file F | --range A..B | --title T [--pr N] [--title-length warn] [--gitlab-draft] | --text-file F" >&2
         exit 2
         ;;
 esac

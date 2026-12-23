@@ -1,0 +1,159 @@
+# ---------------------------------------------------------------------------
+# GitLab CI -- equivalent quality gates to the GitHub Actions CI workflow
+# (mise variant)
+# ---------------------------------------------------------------------------
+# Stages: lint -> test -> release
+# The `summary` job in the test stage is the single merge-gate check.
+# Require only `summary` in your protected-branch pipeline-success rules.
+#
+# cpf projects this file instead of ci/gitlab/gitlab-ci-base.yml when the
+# project has a mise.toml or .mise.toml. Every tool comes from the
+# project's mise config, so this file names no image and installs nothing
+# from apt, apk, or an unpinned npm. The jobs run in the host
+# .gitlab-ci.yml's `default: image:`, a jdxcode/mise *-debian image pinned
+# by tag and digest (bash, git, and curl are in it). The mise config must
+# provide node, jq, shellcheck, and python (and uv when there is a uv.lock).
+# This file is cpf-owned: keep Renovate out of it (see the host file).
+# ---------------------------------------------------------------------------
+
+stages:
+  - lint
+  - test
+  - release
+
+# One flat setup list, reused as a nested list (GitLab flattens one level):
+# install the mise tools and put them on PATH for the rest of the job.
+.cpf-mise:
+  before_script: &cpf_mise_setup
+    - mise trust . && mise install
+    - eval "$(mise env -s bash)"
+
+# ===========================================================================
+# Lint stage: the cpf checks runtime (.cpf/runtime/), the same code the
+# Claude Code hooks and git hooks run. Scope comes from .cpf/policy.json;
+# tool versions from the project's mise config and lockfiles
+# (package-lock.json, uv.lock). pins.sh reports tools that are not pinned
+# and, with "pins": {"severity": "error"} in the policy, fails the job.
+# Project-specific jobs belong in the host .gitlab-ci.yml, not in this file.
+# ===========================================================================
+
+checks:
+  stage: lint
+  # A newer pipeline for the same MR may cancel this one (auto-cancel
+  # redundant pipelines). The release job is never interruptible.
+  interruptible: true
+  before_script:
+    - *cpf_mise_setup
+    - |
+      root="$(jq -r '.node.root // "."' .cpf/policy.json 2>/dev/null || echo .)"
+      if [ -f "$root/package-lock.json" ]; then
+        npm ci --ignore-scripts --prefix "$root"
+      fi
+      if [ -f uv.lock ]; then
+        uv sync --frozen
+      fi
+  script:
+    - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
+    - bash .cpf/runtime/pins.sh check
+  # Per-gate results in the MR test widget (JUnit) and the JSON record.
+  # after_script runs whether script passed or failed, in this same job,
+  # but in a new shell: put the mise tools (jq) on PATH again.
+  after_script:
+    - |
+      eval "$(mise env -s bash)" || true
+      bash .cpf/runtime/report.sh junit cpf-verify-report.json \
+        >cpf-verify-junit.xml || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - cpf-verify-report.json
+    reports:
+      junit: cpf-verify-junit.xml
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+commit-standards:
+  stage: lint
+  # A newer pipeline for the same MR may cancel this one (auto-cancel
+  # redundant pipelines). The release job is never interruptible.
+  interruptible: true
+  # python (from the mise config) runs the emoji check.
+  before_script: *cpf_mise_setup
+  script:
+    - git fetch --quiet origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    # Run both checks so every problem is reported, then fail. GitLab
+    # uses the MR title as the squash commit message.
+    - |
+      rc=0
+      bash .cpf/runtime/commit-check.sh --range "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}..HEAD" || rc=1
+      bash .cpf/runtime/commit-check.sh --title "$CI_MERGE_REQUEST_TITLE" --gitlab-draft || rc=1
+      exit "$rc"
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+
+# ---------------------------------------------------------------------------
+# Plugin validation is NOT part of the scaffold base. Downstream projects
+# consume the cpf plugin from the Claude Code plugin cache and have no
+# plugin source of their own. Projects that author their own Claude Code
+# plugin can add a plugin-validation job to the host .gitlab-ci.yml (see
+# the commented example there).
+# ---------------------------------------------------------------------------
+
+# ===========================================================================
+# Test stage
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Summary -- single merge-gate check
+# ---------------------------------------------------------------------------
+# Require ONLY this job in protected-branch pipeline-success rules.
+# ---------------------------------------------------------------------------
+summary:
+  stage: test
+  needs:
+    - job: checks
+      optional: true
+    - job: commit-standards
+      optional: true
+  script:
+    - echo "All upstream lint jobs passed (or were not created)."
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# ===========================================================================
+# Release stage
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Validate tag version against plugin.json and create release
+# ---------------------------------------------------------------------------
+release:
+  stage: release
+  # jq comes from the mise config.
+  before_script: *cpf_mise_setup
+  script:
+    - TAG_VERSION="${CI_COMMIT_TAG#v}"
+    - |
+      # Only projects that author a Claude Code plugin have a plugin
+      # manifest to compare against; others skip the version check.
+      if [ ! -f .claude-plugin/plugin.json ]; then
+        echo "No plugin manifest: tag version check skipped."
+        exit 0
+      fi
+      PLUGIN_VERSION=$(jq -r '.version' .claude-plugin/plugin.json)
+      echo "Tag version:    $TAG_VERSION"
+      echo "Plugin version: $PLUGIN_VERSION"
+
+      if [ "$TAG_VERSION" != "$PLUGIN_VERSION" ]; then
+        echo "FAIL: Tag ($TAG_VERSION) != plugin.json ($PLUGIN_VERSION)"
+        exit 1
+      fi
+
+      echo "PASS: versions match"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
