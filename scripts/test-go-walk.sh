@@ -67,6 +67,21 @@ else
     echo "$OUT" | tail -12
 fi
 
+# A broken go.mod makes `go list` fail with no output. That is not a
+# tools-only module: go vet must run and fail.
+P2="$WORK/broken"
+mkdir -p "$P2/mod"
+printf 'this is not a go.mod\n' >"$P2/mod/go.mod"
+git -C "$P2" init -q -b feat
+git -C "$P2" add -A
+rc=0
+OUT="$(cd "$P2" && CLAUDE_PROJECT_DIR="$P2" bash "$VERIFY" --boundary agent 2>&1)" || rc=$?
+if [[ "$rc" -eq 2 ]] && ! grep -q 'SKIP: no Go packages' <<<"$OUT"; then
+    pass "a broken go.mod is not skipped as tools-only; go vet fails the run"
+else
+    fail "broken go.mod: exit $rc; $(grep -E 'SKIP|go vet' <<<"$OUT" | head -3)"
+fi
+
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]

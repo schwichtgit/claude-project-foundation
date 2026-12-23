@@ -638,8 +638,13 @@ run_legacy_walk_and_detect() {
 
             # A module with no packages (one that only pins tools in its
             # go.mod) makes `go vet ./...` fail with "matched no packages".
-            # There is nothing to vet or test, so skip it.
-            if [[ -z "$(cd "$dir" && go list ./... 2>/dev/null)" ]]; then
+            # There is nothing to vet or test, so skip it. Only a
+            # successful, empty `go list` means that: when go list itself
+            # fails (a broken go.mod, a failed download), go vet runs and
+            # reports the error.
+            local go_pkgs="" go_list_rc=0
+            go_pkgs="$(cd "$dir" && go list ./... 2>/dev/null)" || go_list_rc=$?
+            if [[ "$go_list_rc" -eq 0 && -z "$go_pkgs" ]]; then
                 echo "  SKIP: no Go packages in $rel_dir (tools-only module)"
             else
                 run_check --in "$dir" "go vet ($rel_dir)" go vet ./...
