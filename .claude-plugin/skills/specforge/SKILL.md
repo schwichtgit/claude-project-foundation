@@ -999,13 +999,20 @@ host).
 2. **Version check:** Read `.specforge-version` from the host project root.
    If the file does not exist, exit with error: "No specforge installation
    found. Run `/cpf:specforge init` first." (Do NOT fall back to init.)
-3. **Same-version skip:** Compare `.specforge-version` to the plugin version
+3. **Same version:** Compare `.specforge-version` to the plugin version
    from `plugin.json` (the command in init step 15). If they match, print
-   "Already at version X.Y.Z. Nothing to upgrade." and exit. With the
-   platform `gitlab` (`.specforge-ci-platform`), first determine the feature
-   level (step 9a) and handle the active CI base as in step 9: the GitLab
-   instance may have been upgraded since. On every platform, before you
-   exit, run the `kept` command of step 19 and relay its lines.
+   "Already at version X.Y.Z.", go only through what can still be open, and
+   exit:
+   - for `gitlab` (`.specforge-ci-platform`), the feature level (step 9a),
+     and the active CI base as in step 9: the GitLab instance may have been
+     upgraded since;
+   - the questions of step 10b and of step 12 (`on_missing_runner`) that
+     have no recorded answer; nothing else is asked again. Format what was
+     accepted (step 16);
+   - the `kept` command of step 19: relay its lines.
+
+   If none of these had anything, add "Nothing to upgrade."
+
 4. **Print version transition:** Print "Upgrading from <old> to <new>."
 5. **Migration guide (INFRA-029):** Iterate the `migrations` map in
    `upgrade-tiers.json`. For each target-version key that is
@@ -1268,7 +1275,9 @@ host).
       no to this version before.
     - `missing:`: the project has no such file; it may have been deleted on
       purpose. Ask once "Add <path>? [y/N] (default no)".
-    - a diff: show it and ask "Accept this change? [y/n]".
+    - a diff: show it and ask "Accept this change? [y/n]". Without an answer
+      change and record nothing, and list the file in the summary as
+      undecided: the next upgrade asks again, also at the same version.
 
     On yes, write the file. On no, and for `missing:` also without an answer,
     run the `decline` command: the question comes back only when cpf changes
@@ -1338,8 +1347,9 @@ host).
       CPF_MISSING_RUNNER_ANSWER=<fail|warn> bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-missing-runner.sh" "${CLAUDE_PROJECT_DIR}"
       ```
 
-      Without an answer from the user do not rerun it: the policy stays at
-      `warn`. Say so in the summary, with the missing tools.
+      The recommendation is for the user, not an answer: without one do not
+      rerun it, and the policy stays at `warn`. Say so in the summary, with
+      the missing tools; the next upgrade asks again.
 
 13. **Generate platform configs from policy:** Regenerate the
     policy-derived lint configs. Without a policy because of `skip` it says
@@ -1348,7 +1358,8 @@ host).
     and `.cpf/shellcheck-excludes.txt` only for tools with a section in
     the policy's `hooks`, only when their entries change, and manages only
     the `ignores:` list of `.markdownlint-cli2.yaml`. Show what would
-    change, and ask before writing when it changes a file:
+    change, and ask before writing when it changes a file that exists; a new
+    file needs no question:
 
     ```bash
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-generate-configs.sh" --project-dir "${CLAUDE_PROJECT_DIR}" --diff
@@ -1383,14 +1394,15 @@ host).
     are handled like the overwrite tier (step 9): installed without
     prompting when missing, never replacing local edits. The inactive
     GitLab base (step 9a) is never a new file.
-15. **Deprecated files:** Files listed in `upgrade-tiers.json` but no
-    longer present in the scaffold are logged as: "Deprecated: <file>
-    (no longer in plugin, can be manually removed)". They are NOT
-    deleted from the host project.
+15. **Deprecated files:** Files of the project that are listed in
+    `upgrade-tiers.json` but no longer present in the scaffold are logged
+    as: "Deprecated: <file> (no longer in plugin, can be manually removed)".
+    They are NOT deleted from the host project.
 16. **Prettier style, executable files:** When the `find` command of init
     step 6.2 prints `own` or `defaults`, format the files this run
     accepted or added outside the overwrite tier, as in init step 12.
-    Run `chmod +x` on every copied `.sh` file that is not executable.
+    The commands of step 9 set the executable bit themselves; run
+    `chmod +x` only on another copied file whose scaffold copy has it.
 17. **Re-run install-hooks.sh** to copy the current
     `.cpf/scripts/hooks/` sources into `.git/hooks/` (it chains hooks
     other tools installed instead of overwriting them, and records the
@@ -1434,9 +1446,10 @@ host).
     It names each cpf file that is still on an older version and its merge
     target. The record behind it, `.cpf/kept-files.txt`, belongs in the
     project's repository. If a kept file
-    is `pre-commit`, `commit-msg`, or a CI base file, say that it does
-    not call the checks runtime (`.cpf/runtime/`) until the user merges
-    the new version from `.cpf/pending/` and re-runs
+    is `pre-commit`, `commit-msg`, or a CI base file, say that the old
+    version goes on running (one from alpha.13 or older does not call the
+    checks runtime in `.cpf/runtime/` at all) until the user merges the new
+    version from `.cpf/pending/` and re-runs
     `.cpf/scripts/install-hooks.sh`.
     For GitLab, also say: the GitLab base is cpf-owned, so a Renovate
     digest bump in it shows up as a local change. If the project uses

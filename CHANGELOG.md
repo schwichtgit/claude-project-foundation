@@ -41,9 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     those that hold linters. Pin files that change during a sync leave the
     toolchain stale. A stopped `ensure` stops its install, and a lock left
     by a dead process never blocks.
-  - Automatic syncs run only when every commit that is not on the default
-    branch was made in this repository, by its reflogs, or was synced here
-    before. For any other branch, or with uncommitted changes, cpf prints
+  - Automatic syncs run only when every commit that is not on the remote's
+    default branch was made in this repository, by its reflogs, or was
+    synced here before, and the same holds for a checkout around this one.
+    For any other branch, or with uncommitted changes, cpf prints
     one line with the reason and `pins.sh ensure`, and runs nothing of the
     checkout. The hooks run a project's `.cpf/runtime/` only when it matches
     the copy `install-hooks.sh` recorded.
@@ -464,6 +465,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Reported by a CPF downstream project.
 - New and upgraded projects failed their first commit and CI when their
   shellcheck was not the version cpf is developed with.
+- Questions that nobody answered during an upgrade come up again at the next
+  one, also at the same version.
 - An upgrade from alpha.10 to alpha.14 that kept an edited `pre-commit`
   could not be committed.
 - The policy migration stopped halfway with the bash of macOS (3.2), and the
