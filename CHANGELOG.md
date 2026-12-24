@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.cpf/runtime/lib/cpf-secrets.sh`: one set of secret rules for the
   pre-commit and `protect-files` hooks. New: JSON keys
   (`"password": "..."`), current AWS, GitHub, GitLab, Slack, OpenAI and
-  Anthropic token formats, and PEM and PGP private keys.
+  Anthropic token formats, PEM and PGP private keys, and more names
+  (`SECRET_KEY`, `apiKey`, `passwd`, typed declarations). The credential
+  rule judges the value: words, labels, message keys, URLs and paths pass.
 - Pinned toolchain per worktree and branch. cpf checks in milliseconds
   whether the installed tools match the project's pins; Stop and commit
   fail with the one command to run when they do not.
@@ -33,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     SubagentStart hooks), in the background inside Claude Code. A branch
     switch, pull or rebase that changes the pins is reported;
     `toolchain.sync_on_switch` makes it sync.
+  - `ensure` keeps a uv project's extras and dependency groups and installs
+    those that hold linters. Pin files that change during a sync leave the
+    toolchain stale. A stopped `ensure` stops its install, and a lock left
+    by a dead process never blocks.
   - Automatic syncs never run unreviewed code: only pin content that was
     installed here before, and only when the install cannot run code from
     the checkout or the commit is on the default branch or was synced by
@@ -113,9 +119,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tracked files, as the commit hook does for staged ones. Existing findings
   will fail. Narrow them with an `eslint`, `ruff`, `black`, `go` or `yaml`
   section in the policy.
-- Stop lints the files that differ from HEAD (ESLint, ruff, black, gofmt,
-  go vet, YAML) with every orchestrator, so it no longer passes what the
-  commit or CI rejects.
+- Linters run from one place, with the policy's files, excludes and
+  severity, at Stop, commit and CI and with every orchestrator. Stop lints
+  the files that differ from HEAD instead of the whole project.
+- When a linter's configuration, its part of `.cpf/policy.json` or its
+  pinned version differs from HEAD, Stop and commit check all of its files,
+  as CI does. Findings in unchanged files show up locally then, and such a
+  commit takes longer. Deleting a Go file vets all packages.
+- A linter's severity comes from its own section; the severity of
+  `verify-quality` is the default without one. In existing projects
+  `shellcheck` set to `warning` now warns where it failed, and set to
+  `error` it now fails where it only warned.
+- ruff, black, mypy and pytest run through uv only when `uv.lock` lists
+  them, never from `PATH`. Services with only a `requirements.txt`, and
+  projects whose linter is installed in a parent project, are linted at
+  commit and CI too, so new findings can appear.
+- mypy, pytest and cargo run in the service's directory, so its own
+  configuration applies. ESLint configs in a directory without a
+  `package.json` are used.
+- Policy globs accept `{a,b}`; they matched nothing before. A range or an
+  unclosed brace is refused.
 - The built-in walk names nested projects whose tests it does not run, and
   fails per `on_missing_runner`. Use the `task` or `custom` orchestrator to
   include them. So does a Python project that has tests but no pytest;
@@ -130,6 +153,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (npm, pnpm, yarn or bun) from its lockfile, without lifecycle scripts. A
   pnpm, yarn or bun project must declare the linters; Yarn 2 or later
   needs `packageManager` or `yarnPath`.
+- GitLab: cpf picks the CI base by the version of the project's GitLab.
+  - 16.10 or later gets the `current` level, where a newer push also
+    cancels the running checks of a merge request. Every other version from
+    14.0 gets the `safe` level, with the same checks.
+  - The version comes from `.cpf/gitlab.json`, from `glab` when it is signed
+    in for the project's GitLab, or from the user. When it is not known, the
+    level is `safe`. The `summary` job notes when a project could move up.
+- GitLab: checks that have started on the default branch are not
+  cancelled. The cpf jobs ignore the host's
+  default `before_script` and `after_script`, and in the default base its
+  `image`: set `checks: image:` instead.
 - With a `uv.lock`, the GitHub, Jenkins and default GitLab templates run
   `uv sync --frozen`. A project whose dependencies do not build in CI
   fails there.
@@ -154,9 +188,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remove the hook from the policy. An installed but unpinned copy still
   only warns.
 - `hooks.verify-quality.on_missing_runner` accepts `fail`, the default when
-  the key is absent and the value in new projects. Existing projects keep
-  the `warn` in their policy; change it to have unresolved Python tools
-  fail.
+  the key is absent and the value in new projects. alpha.14 wrote `warn`
+  into every policy: upgrade shows which tools are missing and offers to
+  change it. Without an answer it stays.
 - The GitLab base pins every image by tag and digest instead of
   `node:22-slim` and `alpine:latest`. `NODE_VERSION` stays as a variable
   for host jobs but no longer selects the image.
@@ -175,6 +209,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `--force-if-includes` are allowed. `--mirror` and remote deletion of
     main, master, trunk or develop are blocked too.
   - A missing or broken `jq` no longer turns the guard off.
+  - A download piped into a shell inside `( )`, `{ }`, `if` or a loop,
+    `cd / && sh -c '...'`, `find` deleting from a system directory or home,
+    brace and wildcard forms of `rm` targets, and `git rebase --exec` are
+    caught.
+  - A command that ends inside an open quote or group is judged line by
+    line.
   - It is a safety net against accidents, not a sandbox; the limits are
     in the file header.
 - `protect-files` blocks secret-file names (`.env`, keys, certificates,
@@ -226,6 +266,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A shellcheck version in `.tool-versions` must be `X.Y.Z`. A path in it
+  could run a program from the checkout, also in an automatic sync of a
+  branch nobody had reviewed.
+- Automatic toolchain syncs refuse pin files that point at other files of
+  the checkout and committed or symlinked `node_modules` and `.venv`, and
+  run no linter or `PATH` entry from the checkout.
 - The pre-commit secret scan skipped files with a space or a non-ASCII
   character in their name, and renamed files. It covers them now, and a
   file it cannot read blocks the commit.
@@ -259,6 +305,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool output with special characters could break the GitHub job summary or
   the JUnit report.
 - Hooks waited forever when they were started with stdin closed.
+- uv projects without ruff or pytest failed at Stop and CI.
+- black's own excludes and `hooks.black.exclude` were ignored at commit and
+  CI.
+- Stop ran the tests of git-ignored directories, `vendor/` and fixtures.
+- Broken YAML listed in `.prettierignore` passed without PyYAML.
+- A background process that a test left running held the gate.
+- `install-hooks.sh` stopped at a hook that is a symlink to the cpf source.
+  It replaces the link with a copy.
 - On macOS with the system bash (3.2), committing a correctly formatted
   file always failed.
 - Commits are checked as staged: unstaged edits and untracked files no
@@ -282,10 +336,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `jq` or `python3` that exists but does not run no longer switches a
   hook off silently.
 - `git merge` and `git pull` with git's own message ("Merge branch ...")
-  were rejected by the commit-msg hook, although CI accepts them. They
-  pass now, only while a merge is in progress. In the other direction, a
-  commit with any body line starting with "Merge " escaped every rule in
-  CI's `--range` check; only the subject counts now.
+  were rejected by the commit-msg hook. They pass now, only while a merge
+  is in progress. CI's `--range` check exempts only real merge commits with
+  such a subject; before, any body line starting with "Merge " was enough,
+  and an ordinary commit titled "Merge branch ..." passed.
+- On macOS with Apple's tools, pre-commit rejected every binary or
+  non-UTF-8 file, and commit and PR checks took minutes on long or
+  non-Latin texts.
+- Package names (`enhanced-resolve`, `polished`), paths and code spans no
+  longer count as marketing adjectives.
+- The guard hooks block when no new process can be started; the call was
+  allowed.
 - A fresh `/cpf:specforge init` wrote a `.cpf/policy.json` that failed the
   project's own prettier gate. The orchestrator choice is now set with
   `lib/cpf-set-orchestrator.sh`, which keeps the file's layout.
@@ -353,8 +414,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the migration as applied. Without `CPF_MIGRATE_ANSWER`, or with an
   unrecognized answer, it prints the question and exits 4 unmarked;
   upgrade relays the question. It recommends `infer` when the project
-  has lint configs, since `defaults` would replace their excludes.
+  has lint configs, since `defaults` does not carry over their excludes.
   Reported by a CPF downstream project.
+- The policy migration stopped halfway with the bash of macOS (3.2), and the
+  policy it wrote failed the project's own prettier gate.
+- The commands of `/cpf:specforge` relied on environment variables that
+  Claude's shell calls do not have. They carry the full paths now, and the
+  helpers refuse an empty project directory.
+- Init and upgrade keep a project's own ignore lists and prettier config,
+  and show what changes before writing.
+- Upgrade reports a directory or symlink in the way of a file, restores a
+  lost executable bit, and leaves a project's own `scripts/doctor.sh`
+  alone.
+- GitHub: a manual run checks the branch's commits instead of passing
+  without a check; `merge_group` is supported; a `packageManager` field
+  without a root lockfile no longer fails the job.
+- CI installs the uv extras and dependency groups that hold linters or
+  pytest, and handles bun with `ignore-scripts=true`, non-ASCII `uv.lock`
+  paths, and `devEngines` without a lockfile.
 - Upgrade reviews CI files only for the project's CI platform. A GitHub
   project was offered a Jenkinsfile. Reported by a CPF downstream
   project.
@@ -389,6 +466,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   local mise patch in `.cpf/runtime/`, get the new upstream files in
   `.cpf/pending/`: take them and drop the local patch.
 - `.cpf/.gitignore` and `.cpf/runtime/pins.sh` arrive as new files.
+- GitLab: upgrade may ask for the version of your instance (Help page).
+  Commit `.cpf/gitlab.json`, and move an image meant for cpf's checks from
+  `default:` to `checks: image:`.
+- GitHub with a merge queue: add `merge_group:` under `on:` in `ci.yml`.
+- If upgrade lists ignore entries that the policy lacks, add them to the
+  policy or confirm dropping them.
+- Automatic toolchain syncs start again after one `pins.sh ensure` by hand.
 - `.cpf/scripts/install-hooks.sh` writes `.git/hooks`, which every
   worktree of the repository shares. Run it after the upgrade is merged,
   or other worktrees' branches get hooks that need `.cpf/runtime/`.

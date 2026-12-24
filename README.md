@@ -73,8 +73,13 @@ What runs:
   by `.cpf/policy.json`.
 - **Language lint:** eslint, ruff, gofmt/go vet, YAML; files that differ
   from `HEAD` at Stop, staged files on commit, all tracked files in CI.
+  A changed linter config, policy section or pinned version checks all
+  files of that linter at Stop and commit too. CI can still be the first
+  to report a change that breaks a file nobody touched, or a changed
+  config whose name does not contain the linter's.
 - **Agent project checks:** the policy's orchestrator: a built-in walk
-  per language, `task lint` / `task test`, or a custom command.
+  that runs tests and type checks per language, `task lint` /
+  `task test`, or a custom command.
 - **Commit rules:** conventional commits; no emoji, AI-isms, or
   Co-Authored-By trailers.
 
@@ -90,6 +95,7 @@ files, format files on save, and point out a pending upgrade.
 | Path                                                                         | Owner     | Purpose                                                        |
 | ---------------------------------------------------------------------------- | --------- | -------------------------------------------------------------- |
 | `.cpf/policy.json`                                                           | project   | per-tool include/exclude/severity; verify-quality orchestrator |
+| `.cpf/gitlab.json` (GitLab only)                                             | project   | GitLab version or level; which CI base version it gets         |
 | `.cpf/runtime/`                                                              | cpf       | the checks runtime                                             |
 | `.cpf/scripts/`                                                              | cpf       | git hooks, `install-hooks.sh`, `doctor.sh`                     |
 | `.prettierignore`, `.markdownlint-cli2.yaml`, `.cpf/shellcheck-excludes.txt` | generated | from the policy (markdownlint: only `ignores:`)                |
