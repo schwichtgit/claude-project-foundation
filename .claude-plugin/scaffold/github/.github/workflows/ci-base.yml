@@ -25,7 +25,7 @@ jobs:
   # Static checks: prettier, markdownlint, shellcheck (policy-scoped)
   # ---------------------------------------------------------------------------
   checks:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The project's node version file (node root first), else the node of
@@ -236,7 +236,7 @@ jobs:
   # the title of a pull request, which becomes the squash-merge subject
   # ---------------------------------------------------------------------------
   commit-standards:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -297,7 +297,7 @@ jobs:
   summary:
     if: always()
     needs: [checks, commit-standards]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       # Only success passes. This job runs under always(), so accepting
       # `cancelled` or `skipped` would turn the required summary green for

@@ -921,7 +921,7 @@ dups="$(grep -hoE '[A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9.]+' "${WORKFLOWS[@]}" |
     | sed -E 's#^github/codeql-action/[a-z]+#github/codeql-action#' | sort -u | cut -d@ -f1 | sort | uniq -d)"
 if [[ -z "$dups" ]]; then pass "each action has one pin"; else fail "actions pinned to different commits: $dups"; fi
 for f in "${GH}"/{ci-base,release,codeql}.yml "$GH_COMMITS"; do
-    bad="$(yget "$f" 'Object.values(d.jobs).map((j) => j["runs-on"]).filter((r) => r && r !== "ubuntu-24.04").join()')"
+    bad="$(yget "$f" 'Object.values(d.jobs).map((j) => j["runs-on"]).filter((r) => r && r !== "ubuntu-26.04").join()')"
     if [[ -z "$bad" ]]; then pass "${f##*/}: pinned runner image"; else fail "${f##*/}: runner $bad"; fi
 done
 for f in "$GH/ci.yml" "$OWN_CI"; do
