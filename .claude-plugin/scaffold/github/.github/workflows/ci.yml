@@ -8,6 +8,11 @@ on:
     # `edited` re-runs CI when the PR title changes; the title becomes
     # the squash-merge subject and commit-standards checks it.
     types: [opened, synchronize, reopened, edited]
+  # Only used with a merge queue, which waits for the required check
+  # (`base / summary`) on a branch of its own.
+  merge_group:
+  # A manual run on a branch checks its commits against the default
+  # branch; it cannot see a pull request's title.
   workflow_dispatch:
 
 permissions:

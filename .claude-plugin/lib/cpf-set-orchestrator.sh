@@ -13,6 +13,10 @@
 
 set -euo pipefail
 
+# shellcheck source=cpf-policy-format.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/cpf-policy-format.sh"
+
 usage() {
     echo "usage: cpf-set-orchestrator.sh <policy.json> none|task|custom [<command>]" >&2
     exit 2
@@ -32,7 +36,7 @@ esac
 TMP="$(mktemp "$FILE.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
 
-WANT="$(jq -S --arg v "$VALUE" --arg c "$COMMAND" '
+WANT="$(jq --arg v "$VALUE" --arg c "$COMMAND" '
     .hooks["verify-quality"].orchestrator = $v
     | if $v == "custom" then .hooks["verify-quality"].custom_command = $c
       else del(.hooks["verify-quality"].custom_command) end' "$FILE")"
@@ -58,10 +62,10 @@ VALUE="$VALUE" CMD_JSON="$CMD_JSON" awk '
     { print }
 ' "$FILE" >"$TMP"
 
-# A policy laid out differently (hand edited, no such key): take the plain
-# rewrite, which is correct but may need the project formatter.
-if [[ "$(jq -S . "$TMP" 2>/dev/null || true)" != "$WANT" ]]; then
-    jq . <<<"$WANT" >"$TMP"
+# A policy laid out differently (hand edited, no such key) is written anew
+# in the layout of the bundled prettier config.
+if [[ "$(jq -S . "$TMP" 2>/dev/null || true)" != "$(jq -S . <<<"$WANT")" ]]; then
+    cpf_policy_format <<<"$WANT" >"$TMP"
     echo "cpf-set-orchestrator: $FILE was rewritten; run the project's formatter on it" >&2
 fi
 cat "$TMP" >"$FILE"

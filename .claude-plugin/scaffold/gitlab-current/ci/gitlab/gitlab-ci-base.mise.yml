@@ -1,0 +1,293 @@
+# ---------------------------------------------------------------------------
+# GitLab CI -- equivalent quality gates to the GitHub Actions CI workflow
+# (mise variant)
+# ---------------------------------------------------------------------------
+# Stages: lint -> test -> release
+# The `summary` job in the test stage is the single merge-gate check.
+# Require only `summary` in your protected-branch pipeline-success rules.
+#
+# cpf projects this file instead of ci/gitlab/gitlab-ci-base.yml when the
+# project has a mise config (mise.toml or another name). Every tool comes from the
+# project's mise config, so this file names no image and installs nothing
+# from apt, apk, or an unpinned npm. The jobs run in the host
+# .gitlab-ci.yml's `default: image:`, a jdxcode/mise *-debian image pinned
+# by tag and digest (bash, git, and curl are in it). The mise config must
+# provide node, jq, and shellcheck, uv when there is a uv.lock, and the
+# toolchain of every other language the checks cover (go, for example).
+# This file is cpf-owned: keep Renovate out of it (see the host file).
+#
+# Feature level: current (GitLab 16.10 or later)
+# cpf ships this file at two levels, safe and current (GitLab 16.10 or
+# later), and picks one by the project's GitLab version (.cpf/gitlab.json).
+# ---------------------------------------------------------------------------
+
+stages:
+  - lint
+  - test
+  - release
+
+# One flat setup list, reused as a nested list (GitLab flattens one level):
+# install the mise tools and put them on PATH for the rest of the job.
+.cpf-mise:
+  before_script: &cpf_mise_setup
+    - mise trust . && mise install
+    - eval "$(mise env -s bash)"
+
+# ===========================================================================
+# Lint stage: the cpf checks runtime (.cpf/runtime/), the same code the
+# Claude Code hooks and git hooks run. Scope comes from .cpf/policy.json;
+# tool versions from the project's mise config and lockfiles
+# (package-lock.json, uv.lock). pins.sh reports tools that are not pinned
+# and, with "pins": {"severity": "error"} in the policy, fails the job.
+# Project-specific jobs belong in the host .gitlab-ci.yml, not in this file.
+# ===========================================================================
+
+checks:
+  stage: lint
+  # On the default branch, checks that have started run to the end. In MRs
+  # a newer pipeline may cancel them (auto-cancel redundant pipelines), at
+  # the current level only: rules:interruptible needs GitLab 16.10.
+  interruptible: false
+  before_script:
+    - *cpf_mise_setup
+    # Node linters come from the project's lockfile, installed with its own
+    # package manager: npm, pnpm, yarn, or bun, at the version package.json
+    # declares ("packageManager"), without lifecycle scripts. The lockfile
+    # is in the node root ("node": {"root"} in .cpf/policy.json, default
+    # the project root) or, for a workspace, in the project root.
+    # There is no unpinned fallback here: without a lockfile, the mise
+    # config provides the linters.
+    # Every CI template has this same script.
+    - |
+      root="$(jq -r '.node.root // "."' .cpf/policy.json 2>/dev/null || echo .)"
+      mise=""
+      if command -v mise >/dev/null 2>&1; then
+        mise="$(CPF_PROJECT_ROOT=. bash -c '. .cpf/runtime/lib/cpf-mise.sh && cpf_mise_configs' 2>/dev/null || true)"
+      fi
+      if [ -n "$mise" ]; then
+        # The node that mise pins, ahead of any other on PATH.
+        mise_env="$(mise env -s bash)"
+        eval "$mise_env"
+      fi
+      dir="$root"
+      lock=""
+      for d in "$root" .; do
+        for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+          if [ -z "$lock" ] && [ -f "$d/$f" ]; then
+            dir="$d"
+            lock="$f"
+          fi
+        done
+      done
+      # pm: the command; pkg: its npm package; major: when the project
+      # declares no version.
+      pm=""
+      case "$lock" in
+        package-lock.json | npm-shrinkwrap.json)
+          npm ci --ignore-scripts --prefix "$dir"
+          ;;
+        pnpm-lock.yaml)
+          pm=pnpm pkg=pnpm major=10
+          # Lockfile 5.x was written by pnpm 7 or older, 6.x by pnpm 8.
+          case "$(sed -n "s/^lockfileVersion: *//p" "$dir/$lock" | tr -d "'")" in
+            5.*) major=7 ;;
+            6.*) major=8 ;;
+          esac
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+        yarn.lock)
+          if grep -q '^__metadata:' "$dir/$lock"; then
+            # Yarn 2 or later. The runtime needs node_modules, not PnP.
+            pm=yarn pkg=@yarnpkg/cli-dist major=4
+            export YARN_NODE_LINKER=node-modules YARN_ENABLE_SCRIPTS=false
+            set -- install --immutable
+          else
+            pm=yarn pkg=yarn major=1
+            set -- install --frozen-lockfile --ignore-scripts
+          fi
+          ;;
+        bun.lock | bun.lockb)
+          pm=bun pkg=bun major=1
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+      esac
+      if [ -n "$pm" ]; then
+        # The version package.json declares, else the one on PATH (from mise,
+        # for example), else the newest that reads the lockfile.
+        want="$(jq -r --arg pm "$pm" '
+          [(.packageManager // "" | strings | select(startswith($pm + "@"))
+              | split("@")[1] | split("+")[0]),
+            (.devEngines.packageManager // empty | if type == "array" then .[] else . end
+              | select(.name == $pm) | .version // empty)][0] // empty
+        ' "$dir/package.json" 2>/dev/null || true)"
+        have="$(cd "$dir" && "$pm" --version 2>/dev/null || true)"
+        case "$pkg:$have" in
+          @yarnpkg/cli-dist:1.*) have="" ;; # yarn 1 cannot read this lockfile
+        esac
+        # Yarn rewrites the lockfile format between minor versions: no guess.
+        if [ "$pkg:$want$have" = @yarnpkg/cli-dist: ] && ! grep -qs '^yarnPath:' "$dir/.yarnrc.yml"; then
+          echo "$dir/package.json must name the yarn version (packageManager: yarn@X.Y.Z)" >&2
+          exit 1
+        fi
+        bin="$pm"
+        if [ -n "$want" ] || [ -z "$have" ]; then
+          if [ -z "$want" ]; then
+            echo "$dir/package.json declares no packageManager: using $pm $major (unpinned)"
+            want="$major"
+          fi
+          # Installed outside the project: npm refuses to run in one whose
+          # devEngines names another package manager.
+          # Its .npmrc may switch install scripts off, but bun needs its own.
+          tools="$(mktemp -d)"
+          cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
+          (cd "$tools" && npm install --ignore-scripts=false --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+          bin="$tools/node_modules/.bin/$pm"
+        fi
+        (cd "$dir" && "$bin" "$@")
+      fi
+    # Python tools (ruff, black, mypy) come from the project's uv
+    # environments; uv from the mise config.
+    - |
+      git -c core.quotePath=false ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+        dir="$(dirname "$f")"
+        # The extras and groups that hold a tool cpf runs, chosen by the
+        # runtime as for a local sync (pins.sh ensure).
+        flags="$(bash -c '. .cpf/runtime/lib/cpf-toolchain.sh && cpf_toolchain_uv_flags "$1"' _ "$dir" 2>/dev/null || true)"
+        # shellcheck disable=SC2086  # one word per flag
+        uv sync --frozen $flags --project "$dir" </dev/null
+      done
+  script:
+    - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
+    - bash .cpf/runtime/pins.sh check
+  # Per-gate results in the MR test widget (JUnit) and the JSON record.
+  # after_script runs whether script passed or failed, in this same job,
+  # but in a new shell: put the mise tools (jq) on PATH again.
+  after_script:
+    - |
+      eval "$(mise env -s bash)" || true
+      bash .cpf/runtime/report.sh junit cpf-verify-report.json \
+        >cpf-verify-junit.xml || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - cpf-verify-report.json
+    reports:
+      junit: cpf-verify-junit.xml
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+      interruptible: true
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+commit-standards:
+  stage: lint
+  # A newer pipeline for the same MR may cancel this one (auto-cancel
+  # redundant pipelines). It runs only for MRs.
+  interruptible: true
+  # The whole history: GitLab clones 20 commits by default, and commits
+  # beyond the clone's edge would not be checked.
+  variables:
+    GIT_DEPTH: 0
+  before_script: *cpf_mise_setup
+  # Not the host file's default after_script, written for its own jobs.
+  after_script: []
+  script:
+    - |
+      target="$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+      git fetch --quiet origin "+refs/heads/$target:refs/remotes/origin/$target"
+    # Run both checks so every problem is reported, then fail. GitLab
+    # uses the MR title as the squash commit message.
+    - |
+      rc=0
+      bash .cpf/runtime/commit-check.sh --range "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}..HEAD" || rc=1
+      bash .cpf/runtime/commit-check.sh --title "$CI_MERGE_REQUEST_TITLE" --gitlab-draft || rc=1
+      exit "$rc"
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+
+# ---------------------------------------------------------------------------
+# Plugin validation is NOT part of the scaffold base. Downstream projects
+# consume the cpf plugin from the Claude Code plugin cache and have no
+# plugin source of their own. Projects that author their own Claude Code
+# plugin can add a plugin-validation job to the host .gitlab-ci.yml (see
+# the commented example there).
+# ---------------------------------------------------------------------------
+
+# ===========================================================================
+# Test stage
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Summary -- single merge-gate check
+# ---------------------------------------------------------------------------
+# Require ONLY this job in protected-branch pipeline-success rules.
+# ---------------------------------------------------------------------------
+summary:
+  stage: test
+  needs:
+    - job: checks
+      optional: true
+    - job: commit-standards
+      optional: true
+  interruptible: false
+  before_script: []
+  after_script: []
+  script:
+    - echo "All upstream lint jobs passed (or were not created)."
+    # A line in the log, never a failure: could this project use another
+    # feature level, or is the GitLab version it records out of date?
+    # A level that the project set itself is its own business.
+    - |
+      level=current
+      major="${CI_SERVER_VERSION_MAJOR:-0}"
+      minor="${CI_SERVER_VERSION_MINOR:-0}"
+      record=.cpf/gitlab.json
+      chosen="$(sed -n 's/.*"level": *"\([a-z]*\)".*/\1/p' "$record" 2>/dev/null || true)"
+      known="$(sed -n 's/.*"version": *"\([0-9]*\)[.].*/\1/p' "$record" 2>/dev/null || true)"
+      if [ -n "$chosen" ]; then
+        :
+      elif [ "$level" = safe ] && { [ "$major" -gt 16 ] || { [ "$major" -eq 16 ] && [ "$minor" -ge 10 ]; }; } 2>/dev/null; then
+        echo "cpf: note: this GitLab ($CI_SERVER_VERSION) supports cpf's current CI level; this project uses the safe one. Run /cpf:specforge upgrade and name this version."
+      elif [ -n "$known" ] && [ "$known" != "$major" ]; then
+        echo "cpf: note: $record is out of date: this GitLab is $CI_SERVER_VERSION. Run /cpf:specforge upgrade and name this version."
+      fi
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# ===========================================================================
+# Release stage
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Validate tag version against plugin.json and create release
+# ---------------------------------------------------------------------------
+release:
+  stage: release
+  interruptible: false
+  # jq comes from the mise config.
+  before_script: *cpf_mise_setup
+  after_script: []
+  script:
+    - TAG_VERSION="${CI_COMMIT_TAG#v}"
+    - |
+      # Only projects that author a Claude Code plugin have a plugin
+      # manifest to compare against; others skip the version check.
+      if [ ! -f .claude-plugin/plugin.json ]; then
+        echo "No plugin manifest: tag version check skipped."
+        exit 0
+      fi
+      PLUGIN_VERSION=$(jq -r '.version' .claude-plugin/plugin.json)
+      echo "Tag version:    $TAG_VERSION"
+      echo "Plugin version: $PLUGIN_VERSION"
+
+      if [ "$TAG_VERSION" != "$PLUGIN_VERSION" ]; then
+        echo "FAIL: Tag ($TAG_VERSION) != plugin.json ($PLUGIN_VERSION)"
+        exit 1
+      fi
+
+      echo "PASS: versions match"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/

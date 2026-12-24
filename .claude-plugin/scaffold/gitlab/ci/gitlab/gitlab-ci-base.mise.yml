@@ -15,6 +15,10 @@
 # provide node, jq, and shellcheck, uv when there is a uv.lock, and the
 # toolchain of every other language the checks cover (go, for example).
 # This file is cpf-owned: keep Renovate out of it (see the host file).
+#
+# Feature level: safe (GitLab 14.0 or later)
+# cpf ships this file at two levels, safe and current (GitLab 16.10 or
+# later), and picks one by the project's GitLab version (.cpf/gitlab.json).
 # ---------------------------------------------------------------------------
 
 stages:
@@ -40,9 +44,10 @@ stages:
 
 checks:
   stage: lint
-  # A newer pipeline for the same MR may cancel this one (auto-cancel
-  # redundant pipelines). The release job is never interruptible.
-  interruptible: true
+  # On the default branch, checks that have started run to the end. In MRs
+  # a newer pipeline may cancel them (auto-cancel redundant pipelines), at
+  # the current level only: rules:interruptible needs GitLab 16.10.
+  interruptible: false
   before_script:
     - *cpf_mise_setup
     # Node linters come from the project's lockfile, installed with its own
@@ -132,9 +137,10 @@ checks:
           fi
           # Installed outside the project: npm refuses to run in one whose
           # devEngines names another package manager.
+          # Its .npmrc may switch install scripts off, but bun needs its own.
           tools="$(mktemp -d)"
           cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
-          (cd "$tools" && npm install --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+          (cd "$tools" && npm install --ignore-scripts=false --no-audit --no-fund --prefix "$tools" "$pkg@$want")
           bin="$tools/node_modules/.bin/$pm"
         fi
         (cd "$dir" && "$bin" "$@")
@@ -142,8 +148,13 @@ checks:
     # Python tools (ruff, black, mypy) come from the project's uv
     # environments; uv from the mise config.
     - |
-      git ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
-        uv sync --frozen --project "$(dirname "$f")" </dev/null
+      git -c core.quotePath=false ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+        dir="$(dirname "$f")"
+        # The extras and groups that hold a tool cpf runs, chosen by the
+        # runtime as for a local sync (pins.sh ensure).
+        flags="$(bash -c '. .cpf/runtime/lib/cpf-toolchain.sh && cpf_toolchain_uv_flags "$1"' _ "$dir" 2>/dev/null || true)"
+        # shellcheck disable=SC2086  # one word per flag
+        uv sync --frozen $flags --project "$dir" </dev/null
       done
   script:
     - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
@@ -165,19 +176,22 @@ checks:
       junit: cpf-verify-junit.xml
   rules:
     - if: $CI_MERGE_REQUEST_IID
+      # cpf:current interruptible: true
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
 
 commit-standards:
   stage: lint
   # A newer pipeline for the same MR may cancel this one (auto-cancel
-  # redundant pipelines). The release job is never interruptible.
+  # redundant pipelines). It runs only for MRs.
   interruptible: true
   # The whole history: GitLab clones 20 commits by default, and commits
   # beyond the clone's edge would not be checked.
   variables:
     GIT_DEPTH: 0
   before_script: *cpf_mise_setup
+  # Not the host file's default after_script, written for its own jobs.
+  after_script: []
   script:
     - |
       target="$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
@@ -216,8 +230,28 @@ summary:
       optional: true
     - job: commit-standards
       optional: true
+  interruptible: false
+  before_script: []
+  after_script: []
   script:
     - echo "All upstream lint jobs passed (or were not created)."
+    # A line in the log, never a failure: could this project use another
+    # feature level, or is the GitLab version it records out of date?
+    # A level that the project set itself is its own business.
+    - |
+      level=safe
+      major="${CI_SERVER_VERSION_MAJOR:-0}"
+      minor="${CI_SERVER_VERSION_MINOR:-0}"
+      record=.cpf/gitlab.json
+      chosen="$(sed -n 's/.*"level": *"\([a-z]*\)".*/\1/p' "$record" 2>/dev/null || true)"
+      known="$(sed -n 's/.*"version": *"\([0-9]*\)[.].*/\1/p' "$record" 2>/dev/null || true)"
+      if [ -n "$chosen" ]; then
+        :
+      elif [ "$level" = safe ] && { [ "$major" -gt 16 ] || { [ "$major" -eq 16 ] && [ "$minor" -ge 10 ]; }; } 2>/dev/null; then
+        echo "cpf: note: this GitLab ($CI_SERVER_VERSION) supports cpf's current CI level; this project uses the safe one. Run /cpf:specforge upgrade and name this version."
+      elif [ -n "$known" ] && [ "$known" != "$major" ]; then
+        echo "cpf: note: $record is out of date: this GitLab is $CI_SERVER_VERSION. Run /cpf:specforge upgrade and name this version."
+      fi
   rules:
     - if: $CI_MERGE_REQUEST_IID
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -232,8 +266,10 @@ summary:
 # ---------------------------------------------------------------------------
 release:
   stage: release
+  interruptible: false
   # jq comes from the mise config.
   before_script: *cpf_mise_setup
+  after_script: []
   script:
     - TAG_VERSION="${CI_COMMIT_TAG#v}"
     - |

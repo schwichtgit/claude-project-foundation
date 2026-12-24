@@ -17,7 +17,8 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 #   1  clean GitHub host
 #   2  GitHub host with local patches (pre-commit, verify.sh) -> pending
 #   3  GitLab hosts: default base; mise config with the switch declined
-#      and accepted
+#      and accepted; GitLab 14.x and a current version, from one to the
+#      other, with and without local edits
 #   4  plugin-only project (no .cpf/) on the bundled runtime
 #   5  git hooks reinstalled next to foreign post-checkout/post-merge
 #   6  a second upgrade changes nothing (run on hosts 1, 2, 3, 5)
@@ -29,6 +30,7 @@ REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 CPF="$REPO_ROOT/.claude-plugin"
 MF="$CPF/lib/cpf-managed-file.sh"
 VARIANT="$CPF/lib/cpf-gitlab-variant.sh"
+LEVEL="$CPF/lib/cpf-gitlab-level.sh"
 TIERS="$CPF/upgrade-tiers.json"
 BUNDLED_VERIFY="$CPF/scaffold/common/.cpf/runtime/verify.sh"
 FROM_TAG="v0.1.0-alpha.14"
@@ -129,10 +131,14 @@ in_any_tier() { # <tiers> <rel>
     return 1
 }
 
-# Scaffold source of <rel> for <platform> in plugin tree <cpf>.
+# Scaffold source of <rel> for <platform> in plugin tree <cpf>. The GitLab
+# CI bases come from the directory of the feature level (GL_LEVEL, set by
+# run_upgrade; each scenario has its own).
+GL_LEVEL=safe
 src_of() { # <cpf> <platform> <rel>
-    local d
-    for d in common "$2"; do
+    local d dirs="common $2"
+    [[ "$2" == gitlab && "$GL_LEVEL" == current ]] && dirs="gitlab-current $dirs"
+    for d in $dirs; do
         if [[ -f "$1/scaffold/$d/$3" ]]; then
             printf '%s\n' "$1/scaffold/$d/$3"
             return 0
@@ -203,10 +209,14 @@ link_node() { ln -s "$REPO_ROOT/node_modules" "$1/node_modules"; }
 # run_upgrade <host> <platform> <log> <review: accept|decline> <mise switch: yes|no>
 # SKILL.md steps 1-4 (self-detection, version checks) and 19-21 (summary,
 # reports) are conversation only; step 17 (install-hooks) runs in
-# scenario 5. The rest, in order:
+# scenario 5. The rest, in order. Two more answers come from variables:
+#   GL_ANSWER  the GitLab version the user names; empty: no answer
+#   MR_ANSWER  on_missing_runner: fail or warn; empty: no answer
+GL_ANSWER=""
+MR_ANSWER=warn
 run_upgrade() {
     local host="$1" platform="$2" log="$3" review="$4" switch="$5"
-    local ver suffix path new legacy state skip_base="" active="" rel d
+    local ver suffix path new legacy state skip_base="" active="" rel d rc
     : >"$log"
     # Step 5: migration guides not yet recorded as applied.
     while IFS= read -r ver; do
@@ -222,6 +232,13 @@ run_upgrade() {
         active="$(bash "$VARIANT" active "$host")"
         skip_base="$(bash "$VARIANT" other "$active")"
         echo "gitlab active $active" >>"$log"
+        rc=0
+        GL_LEVEL="$(bash "$LEVEL" detect "$host" 2>>"$log")" || rc=$?
+        echo "gitlab level $GL_LEVEL exit $rc" >>"$log"
+        if [[ "$rc" -eq 4 && -n "$GL_ANSWER" ]]; then
+            GL_LEVEL="$(bash "$LEVEL" record "$host" "$GL_ANSWER" 2>>"$log")"
+            echo "gitlab level $GL_LEVEL answered" >>"$log"
+        fi
     fi
     # Step 9: overwrite tier; conflicts take the default answer, keep.
     while IFS= read -r path; do
@@ -234,7 +251,7 @@ run_upgrade() {
         case "$state" in
             missing | current | clean) bash "$MF" apply "$host" "$path" "$new" >>"$log" ;;
             unchanged) ;;
-            modified | unknown) bash "$MF" keep "$host" "$path" "$new" >>"$log" ;;
+            modified | unknown | symlink | blocked) bash "$MF" keep "$host" "$path" "$new" >>"$log" ;;
         esac
     done < <(jq -r '.tiers.overwrite[]' "$TIERS")
     # Step 9a: the switch to the mise base is offered, never applied
@@ -245,7 +262,7 @@ run_upgrade() {
         diff -u "$host/.gitlab-ci.yml" "$log.host-ci" >"$log.switch.diff"
         if [[ "$switch" == yes ]]; then
             bash "$MF" apply "$host" ci/gitlab/gitlab-ci-base.mise.yml \
-                "$CPF/scaffold/gitlab/ci/gitlab/gitlab-ci-base.mise.yml" >>"$log"
+                "$(src_of "$CPF" gitlab ci/gitlab/gitlab-ci-base.mise.yml)" >>"$log"
             cp "$log.host-ci" "$host/.gitlab-ci.yml.cpf-tmp"
             mv "$host/.gitlab-ci.yml.cpf-tmp" "$host/.gitlab-ci.yml"
             echo "gitlab switched" >>"$log"
@@ -262,9 +279,16 @@ run_upgrade() {
             cp "$new" "$host/$path"
         fi
     done < <(jq -r '.tiers.review[]' "$TIERS")
-    # Step 12: customizable tier, seeded only when missing.
+    # Step 12: customizable tier, added only when missing.
     [[ -f "$host/.cpf/policy.json" ]] \
-        || cp "$CPF/scaffold/common/.cpf/policy.json" "$host/.cpf/policy.json"
+        || bash "$CPF/lib/cpf-policy-infer.sh" "$host" "$host/.cpf/policy.json" >>"$log" 2>&1
+    if [[ "$(bash "$CPF/lib/cpf-prettier-config.sh" find "$host")" == none ]]; then
+        cp "$CPF/scaffold/common/.prettierrc.json" "$host/.prettierrc.json"
+    fi
+    rc=0
+    CPF_MISSING_RUNNER_ANSWER="$MR_ANSWER" bash "$CPF/lib/cpf-missing-runner.sh" "$host" \
+        >>"$log" 2>&1 </dev/null || rc=$?
+    echo "missing-runner exit $rc" >>"$log"
     # Step 13: configs from the policy, then the coverage report.
     bash "$CPF/lib/cpf-generate-configs.sh" --project-dir "$host" >>"$log" 2>&1 \
         || echo "generator rc=$?" >>"$log"
@@ -422,6 +446,7 @@ make_host s1 github
 H1="$WORKDIR/hosts/s1"
 link_node "$H1"
 L1="$WORKDIR/logs/s1.log"
+MR_ANSWER=""
 run_upgrade "$H1" github "$L1" accept no
 sed 's/^/  /' "$L1" | grep -E '^  (status|review|new|deprecated|migration|generator|coverage)' \
     | grep -vE ' current$' || true
@@ -455,6 +480,14 @@ if git -C "$H1" diff --quiet HEAD -- .github/workflows/ci.yml .cpf/policy.json C
 else
     fail "s1: project-owned files changed"
     git -C "$H1" diff --stat HEAD | indent
+fi
+if grep -qxF 'missing-runner exit 4' "$L1" && grep -qF 'left at "warn" (no answer)' "$L1" \
+    && [[ "$(jq -r '.hooks["verify-quality"].on_missing_runner' "$H1/.cpf/policy.json")" == warn ]] \
+    && ! grep -q on_missing_runner "$H1/.specforge-migrations-applied"; then
+    pass "s1: on_missing_runner stays \"warn\" without an answer, says so, and is asked again"
+else
+    fail "s1: unanswered on_missing_runner question"
+    grep missing-runner "$L1" | indent
 fi
 # Accepted review-tier diffs: the host now equals the scaffold.
 bad=""
@@ -551,6 +584,7 @@ cp "$H2/.cpf/runtime/verify.sh" "$WORKDIR/s2.verify.local"
 commit_all "$H2" "fix: local secret-scan and mise patches"
 
 L2="$WORKDIR/logs/s2.log"
+MR_ANSWER=fail
 run_upgrade "$H2" github "$L2" decline no
 KEPT=(.cpf/scripts/hooks/pre-commit .cpf/runtime/verify.sh)
 if grep -qxF 'status .cpf/scripts/hooks/pre-commit modified' "$L2" \
@@ -577,7 +611,14 @@ else
     (cd "$H2/.cpf/pending" && find . -type f) | indent
 fi
 assert_overwrite_current s2 "$H2" github "" "${KEPT[@]}"
-assert_writes s2 "$H2"
+if [[ "$(git -C "$H2" diff HEAD -- .cpf/policy.json | grep -E '^[-+] ' | tr -s ' ')" \
+    == $'- "on_missing_runner": "warn",\n+ "on_missing_runner": "fail",' ]]; then
+    pass "s2: answered fail: that one value of the policy changed"
+else
+    fail "s2: policy after the answer fail"
+    git -C "$H2" diff HEAD -- .cpf/policy.json | indent
+fi
+assert_writes s2 "$H2" .cpf/policy.json
 assert_idempotent s2 "$H2" github decline no "${KEPT[@]}"
 
 if [[ "$HAVE_NODE" -eq 1 ]]; then
@@ -645,6 +686,13 @@ if cmp -s "$H3A/.gitlab-ci.yml" "$A14_GITLAB_CI"; then
 else
     fail "s3a: host .gitlab-ci.yml changed"
 fi
+if grep -qxF 'gitlab level safe exit 4' "$L3A" && grep -q '^# Feature level: safe ' "$H3A/$DEFAULT_BASE" \
+    && [[ ! -e "$H3A/.cpf/gitlab.json" ]]; then
+    pass "s3a: GitLab version not known and no answer: safe level, nothing recorded"
+else
+    fail "s3a: feature level without an answer"
+    grep 'gitlab level' "$L3A" | indent
+fi
 assert_overwrite_current s3a "$H3A" gitlab "$MISE_BASE"
 assert_writes s3a "$H3A" .gitlab/merge_request_templates/Default.md .prettierrc.json
 assert_idempotent s3a "$H3A" gitlab accept no
@@ -707,6 +755,66 @@ if ! grep -q 'gitlab switch' "$WORKDIR/logs/s3b-yes.again.log"; then
 else
     fail "s3b: switch offered again after switching"
 fi
+
+# 3c: GitLab 14.x, later upgraded; clean base, and one with local edits.
+for kind in clean edited; do
+    n="s3c-$kind"
+    make_host "$n" gitlab
+    H="$WORKDIR/hosts/$n"
+    if [[ "$kind" == edited ]]; then
+        printf '\n# ours\n' >>"$H/$DEFAULT_BASE"
+        commit_all "$H" "ci: local edit"
+    fi
+    cp "$H/$DEFAULT_BASE" "$WORKDIR/$n.base"
+    GL_ANSWER=14.10.5
+    run_upgrade "$H" gitlab "$WORKDIR/logs/$n.log" decline no
+    GL_ANSWER=""
+    check_level() { # <label> <scaffold dir>
+        local new="$CPF/scaffold/$2/$DEFAULT_BASE" ok=0
+        if [[ "$kind" == clean ]]; then
+            if cmp -s "$H/$DEFAULT_BASE" "$new" && [[ ! -e "$H/.cpf/pending" ]]; then ok=1; fi
+        elif cmp -s "$H/$DEFAULT_BASE" "$WORKDIR/$n.base" && cmp -s "$H/.cpf/pending/$DEFAULT_BASE" "$new"; then
+            ok=1
+        fi
+        if [[ "$ok" -eq 1 ]]; then pass "$n: $1"; else fail "$n: $1"; fi
+    }
+    if [[ "$kind" == clean ]]; then where="installed"; kept=(); else where="pending, local edits kept"; kept=("$DEFAULT_BASE"); fi
+    check_level "alpha.14 to 14.10: the safe base is $where" gitlab
+    if [[ "$(jq -r .version "$H/.cpf/gitlab.json")" == 14.10.5 ]]; then
+        pass "$n: the version is recorded"
+    else
+        fail "$n: version not recorded"
+    fi
+    assert_overwrite_current "$n" "$H" gitlab "$MISE_BASE" ${kept[@]+"${kept[@]}"}
+    assert_writes "$n" "$H" .cpf/gitlab.json
+    assert_idempotent "$n" "$H" gitlab decline no ${kept[@]+"${kept[@]}"}
+    if grep -qxF 'gitlab level safe exit 0' "$WORKDIR/logs/$n.again.log"; then
+        pass "$n: the second upgrade does not ask for the version"
+    else
+        fail "$n: second upgrade: $(grep 'gitlab level' "$WORKDIR/logs/$n.again.log")"
+    fi
+    # The instance is upgraded and the user names the new version.
+    bash "$LEVEL" record "$H" 17.5.2 >/dev/null 2>&1
+    run_upgrade "$H" gitlab "$WORKDIR/logs/$n.17.log" decline no
+    check_level "14.10 to 17.5: the current base is $where" gitlab-current
+    assert_idempotent "$n" "$H" gitlab decline no ${kept[@]+"${kept[@]}"}
+done
+
+# 3d: a current GitLab and a mise config, switch accepted.
+make_host s3d gitlab mise
+H3D="$WORKDIR/hosts/s3d"
+GL_ANSWER=17.5
+run_upgrade "$H3D" gitlab "$WORKDIR/logs/s3d.log" decline yes
+GL_ANSWER=""
+if cmp -s "$H3D/$MISE_BASE" "$CPF/scaffold/gitlab-current/$MISE_BASE" \
+    && cmp -s "$H3D/.gitlab-ci.yml" "$WORKDIR/s3b.expected-ci"; then
+    pass "s3d: alpha.14 to 17.5 with mise: the current mise base, same .gitlab-ci.yml as at the safe level"
+else
+    fail "s3d: current level with mise"
+    grep gitlab "$WORKDIR/logs/s3d.log" | indent
+fi
+assert_writes s3d "$H3D" .gitlab-ci.yml .cpf/gitlab.json
+assert_idempotent s3d "$H3D" gitlab decline yes
 
 }
 
@@ -903,7 +1011,9 @@ else
     fail "plugin tree changed during the run"
     diff "$WORKDIR/plugin.before" "$WORKDIR/plugin.after" | indent
 fi
-if [[ -z "$(find "$HOME" -mindepth 1 -print -quit)" ]]; then
+# macOS python3 (/usr/bin) keeps its bytecode there.
+rm -rf "$HOME/Library/Caches/com.apple.python"
+if [[ -z "$(find "$HOME" -mindepth 1 -type f -print -quit)" ]]; then
     pass "nothing written under \$HOME"
 else
     fail "files written under \$HOME"

@@ -32,8 +32,18 @@
 #       kept, with a note on stderr. A file that cannot be switched safely
 #       is refused: exit 1, the reason on stderr, nothing on stdout. Never
 #       writes a file.
+#   cpf-gitlab-variant.sh diff <host_file>
+#       the change host-ci would make to a host .gitlab-ci.yml, as a
+#       unified diff; refuses like host-ci
+#   cpf-gitlab-variant.sh switch <host_file>
+#       write that change to the file; a refused file is not touched
 
 set -euo pipefail
+
+CPF_GV_LIB_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=cpf-project-dir.sh
+# shellcheck disable=SC1091
+source "$CPF_GV_LIB_DIR/cpf-project-dir.sh"
 
 DEFAULT_BASE="ci/gitlab/gitlab-ci-base.yml"
 MISE_BASE="ci/gitlab/gitlab-ci-base.mise.yml"
@@ -43,7 +53,7 @@ MISE_BASE="ci/gitlab/gitlab-ci-base.mise.yml"
 MISE_IMAGE="jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e"
 
 usage() {
-    echo "usage: cpf-gitlab-variant.sh detect|active <project_dir> | base|other <default|mise> | host-ci <file>" >&2
+    echo "usage: cpf-gitlab-variant.sh detect|active <project_dir> | base|other <default|mise> | host-ci|diff|switch <file>" >&2
     exit 2
 }
 
@@ -187,9 +197,15 @@ host_ci() {
                     for (i = def + 1; i <= def_end; i++) {
                         if (!is_content(L[i])) continue
                         match(L[i], /^[ \t]*/)
-                        if (ind == "") ind = substr(L[i], 1, RLENGTH)
-                        if (RLENGTH != length(ind)) continue
                         child = substr(L[i], RLENGTH + 1)
+                        if (ind == "") {
+                            # A flow mapping on its own line, or a tag or
+                            # an anchor: "image:" cannot go before it.
+                            if (child !~ /^["\047]?[A-Za-z_<][^ \t"\047]*["\047]?[ \t]*:([ \t\r]|$)/)
+                                refuse("its default: does not have one key per line")
+                            ind = substr(L[i], 1, RLENGTH)
+                        }
+                        if (RLENGTH != length(ind)) continue
                         if (is_key(child, "image")) status = "default: image:"
                         if (child ~ /^<<[ \t]*:/) merged = 1
                     }
@@ -229,7 +245,28 @@ host_ci() {
     fi
 }
 
+# The new text first, then the file: a redirect into the file that host-ci
+# reads would empty it before it is read.
+switch_host() {
+    local text
+    text="$(host_ci "$1" && echo x)" || exit 1
+    if [[ -L "$1" ]]; then
+        echo "cpf-gitlab-variant.sh: $1 is a symlink; not written" >&2
+        exit 1
+    fi
+    printf '%s' "${text%x}" >"$1"
+}
+
+diff_host() {
+    local text
+    text="$(host_ci "$1" && echo x)" || exit 1
+    printf '%s' "${text%x}" | diff -u "$1" - || [[ $? -eq 1 ]]
+}
+
 [[ $# -eq 2 ]] || usage
+case "$1" in
+    detect | active) cpf_require_project_dir cpf-gitlab-variant.sh "$2" || exit 2 ;;
+esac
 case "$1" in
     detect) detect "$2" ;;
     active) active "$2" ;;
@@ -242,5 +279,7 @@ case "$1" in
         esac
         ;;
     host-ci) host_ci "$2" ;;
+    diff) diff_host "$2" ;;
+    switch) switch_host "$2" ;;
     *) usage ;;
 esac

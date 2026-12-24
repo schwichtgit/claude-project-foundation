@@ -51,15 +51,15 @@ CPF_MIG_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=cpf-policy.sh
 # shellcheck disable=SC1091
 source "$CPF_MIG_LIB_DIR/cpf-policy.sh"
-# shellcheck source=cpf-taskfile-detect.sh
-# shellcheck disable=SC1091
-source "$CPF_MIG_LIB_DIR/cpf-taskfile-detect.sh"
 # shellcheck source=cpf-resolve-asset.sh
 # shellcheck disable=SC1091
 source "$CPF_MIG_LIB_DIR/cpf-resolve-asset.sh"
 # shellcheck source=cpf-managed-file.sh
 # shellcheck disable=SC1091
 source "$CPF_MIG_LIB_DIR/cpf-managed-file.sh"
+# shellcheck source=cpf-project-dir.sh
+# shellcheck disable=SC1091
+source "$CPF_MIG_LIB_DIR/cpf-project-dir.sh"
 
 MIG_TARGET_VERSION_DEFAULT="0.1.0-alpha.12"
 
@@ -92,11 +92,9 @@ _mig_resolve_tiers_file() {
         printf '%s' "$explicit"
         return 0
     fi
-    local plugin_root="${CLAUDE_PLUGIN_ROOT:-}"
-    if [[ -z "$plugin_root" ]]; then
-        plugin_root="$(cd "$CPF_MIG_LIB_DIR/.." && pwd)"
-    fi
-    printf '%s/upgrade-tiers.json' "$plugin_root"
+    # The tiers file next to this script. CLAUDE_PLUGIN_ROOT is no help: it
+    # names the directory that holds .claude-plugin/.
+    printf '%s/upgrade-tiers.json' "$(cd "$CPF_MIG_LIB_DIR/.." && pwd)"
 }
 
 # Detect the cpf plugin source repo. Belt-and-suspenders: the skill
@@ -155,7 +153,9 @@ _mig_unmark_applied() {
     local tmp
     tmp="$(mktemp "${file}.XXXXXX")"
     grep -Fxv "$version" "$file" >"$tmp" || true
-    mv "$tmp" "$file"
+    # In place: a file moved here would keep mktemp's mode 0600.
+    cat "$tmp" >"$file"
+    rm -f "$tmp"
 }
 
 # --- policy seed -----------------------------------------------------------
@@ -178,7 +178,8 @@ _mig_read_answer() {
 # `infer` when the host has lint configs to infer from, else `defaults`.
 _mig_recommended_answer() {
     local project_dir="$1" f
-    for f in .prettierignore .markdownlint-cli2.yaml .cpf/shellcheck-excludes.txt; do
+    for f in .prettierignore .markdownlint-cli2.yaml .markdownlintignore \
+        .cpf/shellcheck-excludes.txt; do
         if [[ -f "$project_dir/$f" ]]; then
             printf 'infer'
             return 0
@@ -236,66 +237,36 @@ _mig_prompt_policy_seed() {
     esac
 }
 
-_mig_seed_defaults() {
-    local project_dir="$1"
+_mig_seed_defaults() { _mig_seed "$1" defaults --defaults; }
+
+_mig_seed_infer() { _mig_seed "$1" "inferred from host lint configs"; }
+
+# _mig_seed <project_dir> <label> [--defaults]: both answers go through
+# cpf-policy-infer.sh, which picks the orchestrator from the Taskfile and
+# writes the layout prettier wants.
+_mig_seed() {
+    local project_dir="$1" label="$2" orchestrator
     local policy_file="$project_dir/.cpf/policy.json"
-    local bundled
-    bundled="$(CLAUDE_PROJECT_DIR="$project_dir" cpf_resolve_asset \
-        "scaffold/common/.cpf/policy.json")" || {
-        echo "ERROR: bundled default policy not resolvable" >&2
-        return 3
-    }
-
-    mkdir -p "$(dirname "$policy_file")"
-    local stage
-    stage="$(mktemp "${policy_file}.XXXXXX")"
-
-    # If host has Taskfile with lint+test, swap verify-quality.orchestrator to "task".
-    # Otherwise keep the bundled default. The bundled default currently ships
-    # "task"; the swap below normalizes it to "none" when Taskfile is absent,
-    # so fresh hosts don't inherit a broken orchestrator pointer.
-    local orchestrator="none"
-    if has_taskfile_lint_test "$project_dir"; then
-        orchestrator="task"
-    fi
-    jq --arg orch "$orchestrator" \
-        '.hooks["verify-quality"].orchestrator = $orch' \
-        "$bundled" >"$stage"
-
-    if ! cpf_validate_policy "$stage"; then
-        rm -f "$stage"
-        echo "ERROR: bundled policy failed validation" >&2
+    shift 2
+    if ! cpf_path_in_project "$project_dir" .cpf/policy.json; then
+        echo "ERROR: $policy_file is not inside the project" >&2
         return 3
     fi
-    mv "$stage" "$policy_file"
-    echo "policy: wrote $policy_file (defaults; verify-quality.orchestrator=$orchestrator)"
-}
-
-_mig_seed_infer() {
-    local project_dir="$1"
-    local policy_file="$project_dir/.cpf/policy.json"
-    local infer_lib="$CPF_MIG_LIB_DIR/cpf-policy-infer.sh"
-    if [[ ! -x "$infer_lib" ]]; then
-        echo "ERROR: cpf-policy-infer.sh not executable at $infer_lib" >&2
-        return 3
-    fi
-    if ! bash "$infer_lib" "$project_dir" "$policy_file"; then
+    if ! "${BASH:-bash}" "$CPF_MIG_LIB_DIR/cpf-policy-infer.sh" "$project_dir" "$policy_file" "$@"; then
         echo "ERROR: cpf-policy-infer failed" >&2
         return 3
     fi
-    if ! cpf_validate_policy "$policy_file"; then
-        echo "ERROR: inferred policy failed validation" >&2
-        return 3
-    fi
-    echo "policy: wrote $policy_file (inferred from host lint configs)"
+    orchestrator="$(jq -r '.hooks["verify-quality"].orchestrator' "$policy_file")"
+    echo "policy: wrote $policy_file ($label; verify-quality.orchestrator=$orchestrator)"
 }
 
 # --- reorg notice ----------------------------------------------------------
 
 _mig_reorg_notice() {
     local project_dir="$1" tiers_file="$2" version="$3"
-    local -a paths
-    mapfile -t paths < <(jq -r --arg v "$version" \
+    local paths=() line
+    # No mapfile: macOS ships bash 3.2.
+    while IFS= read -r line; do paths+=("$line"); done < <(jq -r --arg v "$version" \
         '.migrations[$v].reorg_paths[]? // empty' "$tiers_file")
     if [[ ${#paths[@]} -eq 0 ]]; then
         return 0
@@ -444,6 +415,7 @@ cpf_migrate_alpha12() {
                 ;;
             --project-dir)
                 project_dir="${2:-}"
+                cpf_require_project_dir cpf-migrate-alpha12.sh "$project_dir" || return 2
                 shift 2
                 ;;
             --tiers-file)
@@ -469,10 +441,7 @@ cpf_migrate_alpha12() {
     project_dir="$(_mig_resolve_project_dir "$project_dir")"
     tiers_file="$(_mig_resolve_tiers_file "$tiers_file")"
 
-    if [[ ! -d "$project_dir" ]]; then
-        echo "ERROR: project directory not found: $project_dir" >&2
-        return 2
-    fi
+    cpf_require_project_dir cpf-migrate-alpha12.sh "$project_dir" || return 2
     if [[ ! -f "$tiers_file" ]]; then
         echo "ERROR: tiers file not found: $tiers_file" >&2
         return 2

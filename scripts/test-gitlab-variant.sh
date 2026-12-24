@@ -15,6 +15,8 @@ REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 V="$REPO_ROOT/.claude-plugin/lib/cpf-gitlab-variant.sh"
 HOST_TEMPLATE="$REPO_ROOT/.claude-plugin/scaffold/gitlab/.gitlab-ci.yml"
 SCAFFOLD_GITLAB="$REPO_ROOT/.claude-plugin/scaffold/gitlab"
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
 PASS=0
 FAIL=0
 pass() {
@@ -467,10 +469,50 @@ default:
 include:
   - local: /ci/gitlab/gitlab-ci-base.yml
 EOF
+refuse "default: with a flow mapping on the next line" "one key per line" <<'EOF'
+default:
+  { interruptible: true,
+    tags: [a] }
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "default: with a flow mapping that has an image" "one key per line" <<'EOF'
+default:
+  # ours
+  { interruptible: true, image: foo }
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "default: with an anchor on the next line" "one key per line" <<'EOF'
+default:
+  &d
+  tags: [a]
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
 refuse "a file that is indented as a whole" "no top-level include" <<'EOF'
   include:
     - local: /ci/gitlab/gitlab-ci-base.yml
 EOF
+
+echo ""
+echo "=== diff and switch ==="
+# Upgrade shows the one and writes the other; no redirect into the file
+# that is being read.
+cp "$TMP/existing.yml" "$TMP/sw.yml"
+bash "$V" diff "$TMP/sw.yml" >"$TMP/sw.diff"
+if cmp -s "$TMP/existing.yml" "$TMP/sw.yml" && grep -q '^+  - local: ci/gitlab/gitlab-ci-base.mise.yml$' "$TMP/sw.diff"; then
+    pass "diff shows the change and leaves the file"
+else
+    fail "diff: $(cat "$TMP/sw.diff")"
+fi
+bash "$V" switch "$TMP/sw.yml"
+if cmp -s "$TMP/existing.out" "$TMP/sw.yml"; then pass "switch writes what host-ci prints"; else fail "switch differs from host-ci"; fi
+printf 'test:\n  script: [make]\n' >"$TMP/no.yml"
+cp "$TMP/no.yml" "$TMP/no.orig"
+rc=0
+bash "$V" switch "$TMP/no.yml" 2>/dev/null || rc=$?
+if [[ "$rc" -eq 1 ]] && cmp -s "$TMP/no.yml" "$TMP/no.orig"; then pass "a refused file is not touched"; else fail "refused switch: rc $rc"; fi
 
 echo ""
 echo "=== active: the base a host uses today ==="
@@ -494,7 +536,8 @@ expect default "$(bash "$V" active "$H4")" "nothing on disk, no mise config"
 
 echo ""
 echo "=== one mise image pin everywhere it is written ==="
-PIN="$(grep -oE 'jdxcode/mise:[^[:space:]"]+' "$OUT" | head -n 1)"
+# Not grep | head: with pipefail, grep can die of SIGPIPE.
+PIN="$(sed -nE 's/^  image: (jdxcode\/mise:[^[:space:]]+)$/\1/p' "$OUT")"
 GUIDE="$SCAFFOLD_GITLAB/ci/gitlab/gitlab-ci-guide.md"
 for f in "$HOST_TEMPLATE" "$GUIDE"; do
     others="$(grep -oE 'jdxcode/mise:[^[:space:]"`]+' "$f" | grep -vxF "$PIN" || true)"
@@ -513,6 +556,13 @@ expect 2 "$rc" "unknown variant exits"
 rc=0
 bash "$V" detect >/dev/null 2>&1 || rc=$?
 expect 2 "$rc" "missing argument exits"
+for c in detect active; do
+    for d in "" "$TMP/none"; do
+        rc=0
+        out="$(bash "$V" "$c" "$d" 2>/dev/null)" || rc=$?
+        expect "2:" "$rc:$out" "$c with project directory '${d#"$TMP"/}' exits"
+    done
+done
 
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"

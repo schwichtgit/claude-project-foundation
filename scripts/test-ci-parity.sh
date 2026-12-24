@@ -151,6 +151,33 @@ for want in 'mise trust . && mise install' "eval \"\$(mise env -s bash)\"" \
     fail "gitlab-ci-base.mise.yml does not run: $want"
   fi
 done
+# A host file's default: is written for its own jobs. GitLab takes a
+# default only for a keyword the job does not have, so each cpf job names
+# before_script, after_script and interruptible, and in the default base
+# its image; [] is GitLab's way to have none.
+# awk reads to the end: with exit, code would die of SIGPIPE.
+job_keys() { code "$1" | awk -v j="$2:" '$0 == j {on=1; next} /^[a-z.]/ {on=0} on && /^  [a-z_]+:/ {sub(/:.*/, ""); sub(/^ +/, ""); print}'; }
+for f in "$GITLAB_BASE" "$GITLAB_MISE"; do
+  for job in checks commit-standards summary release; do
+    keys="$(job_keys "$f" "$job")"
+    missing=""
+    for k in before_script after_script interruptible image; do
+      [[ "$k" == image && "$f" == "$GITLAB_MISE" ]] && continue
+      grep -qx "$k" <<<"$keys" || missing+=" $k"
+    done
+    if [[ -n "$keys" && -z "$missing" ]]; then
+      pass "${f##*/}: $job inherits no script or image from the host's default:"
+    else
+      fail "${f##*/}: $job inherits from the host's default::$missing"
+    fi
+  done
+done
+if [[ "$(code "$GITLAB_BASE" | grep -c 'image: node:')" -eq 3 \
+    && "$(code "$GITLAB_BASE" | grep -o 'image: node:.*' | sort -u | wc -l)" -eq 1 ]]; then
+  pass "gitlab-ci-base.yml uses one node image (default, checks, summary)"
+else
+  fail "gitlab-ci-base.yml: node images differ"
+fi
 # Same jobs in both bases.
 jobs_of() { code "$1" | grep -E '^[a-z][a-z-]*:' | grep -vE '^(stages|variables|default|include):' | sort; }
 if [[ "$(jobs_of "$GITLAB_BASE")" == "$(jobs_of "$GITLAB_MISE")" ]]; then

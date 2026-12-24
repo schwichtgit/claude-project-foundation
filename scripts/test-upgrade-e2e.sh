@@ -107,7 +107,7 @@ upgrade() {
         echo "status $path $state" >>"$log"
         case "$state" in
             missing | current | clean | unchanged) bash "$MF" apply "$HOST" "$path" "$new" >>"$log" ;;
-            modified | unknown) bash "$MF" keep "$HOST" "$path" "$new" >>"$log" ;;
+            modified | unknown | symlink | blocked) bash "$MF" keep "$HOST" "$path" "$new" >>"$log" ;;
         esac
     done < <(jq -r '.tiers.overwrite[]' "$TIERS")
     # Step 12: customizable tier (seed only when missing).

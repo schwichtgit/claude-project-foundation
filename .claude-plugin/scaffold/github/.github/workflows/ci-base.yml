@@ -49,6 +49,9 @@ jobs:
         with:
           node-version: ${{ steps.node.outputs.version }}
           node-version-file: ${{ steps.node.outputs.file }}
+          # Not for the time it saves: with "packageManager": "npm@..." the
+          # action turns its cache on and fails without a root lockfile.
+          package-manager-cache: false
       # mise is optional: this step runs only when the project has a mise
       # config (the list in .cpf/runtime/lib/cpf-mise.sh). It installs the
       # tools the config pins, trusts the config for the job, and puts the
@@ -156,9 +159,10 @@ jobs:
               fi
               # Installed outside the project: npm refuses to run in one whose
               # devEngines names another package manager.
+              # Its .npmrc may switch install scripts off, but bun needs its own.
               tools="$(mktemp -d)"
               cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
-              (cd "$tools" && npm install --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+              (cd "$tools" && npm install --ignore-scripts=false --no-audit --no-fund --prefix "$tools" "$pkg@$want")
               bin="$tools/node_modules/.bin/$pm"
             fi
             (cd "$dir" && "$bin" "$@")
@@ -171,8 +175,13 @@ jobs:
               fi
             done
             if [ $# -gt 0 ]; then
-              echo "No lockfile in $root: installing unpinned node linters"
-              npm install --ignore-scripts --no-save --no-package-lock --prefix "$root" "$@" # cpf: unpinned fallback
+              echo "No lockfile in $root: installing unpinned node linters (commit a lockfile to pin them)"
+              # npm stops in a project whose devEngines names another manager.
+              force=""
+              if jq -e .devEngines.packageManager "$root/package.json" >/dev/null 2>&1; then
+                force=--force
+              fi
+              npm install $force --ignore-scripts --no-save --no-package-lock --prefix "$root" "$@" # cpf: unpinned fallback
             fi
           fi
       # Python tools (ruff, black, mypy) come from the project's uv
@@ -182,7 +191,7 @@ jobs:
       - name: Look for uv projects
         id: uv
         run: |
-          if [ -n "$(git ls-files uv.lock '*/uv.lock')" ]; then
+          if [ -n "$(git -c core.quotePath=false ls-files uv.lock '*/uv.lock')" ]; then
             echo "sync=true" >>"$GITHUB_OUTPUT"
             if ! mise which uv >/dev/null 2>&1; then
               echo "install=true" >>"$GITHUB_OUTPUT"
@@ -200,8 +209,13 @@ jobs:
       - name: Install the project's uv environments
         if: steps.uv.outputs.sync == 'true'
         run: |
-          git ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
-            uv sync --frozen --project "$(dirname "$f")" </dev/null
+          git -c core.quotePath=false ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+            dir="$(dirname "$f")"
+            # The extras and groups that hold a tool cpf runs, chosen by the
+            # runtime as for a local sync (pins.sh ensure).
+            flags="$(bash -c '. .cpf/runtime/lib/cpf-toolchain.sh && cpf_toolchain_uv_flags "$1"' _ "$dir" 2>/dev/null || true)"
+            # shellcheck disable=SC2086  # one word per flag
+            uv sync --frozen $flags --project "$dir" </dev/null
           done
       - name: cpf checks (ci boundary)
         run: |
@@ -218,8 +232,8 @@ jobs:
             >>"$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Commit standards (PR only): every commit and the PR title, which
-  # becomes the squash-merge subject
+  # Commit standards: every commit that is not on the default branch, and
+  # the title of a pull request, which becomes the squash-merge subject
   # ---------------------------------------------------------------------------
   commit-standards:
     runs-on: ubuntu-24.04
@@ -229,23 +243,46 @@ jobs:
           fetch-depth: 0
       - name: Validate commits and PR title
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          if [[ -z "$BASE" && -z "$HEAD" ]]; then
-            echo "Not a pull request context -- skipping commit validation."
-            exit 0
-          fi
-          # Run both checks so every problem is reported, then fail.
+          case "$EVENT" in
+            pull_request*) ;;
+            merge_group)
+              BASE="$QUEUE_BASE"
+              HEAD="$QUEUE_HEAD"
+              ;;
+            *)
+              if [[ "$EVENT" == schedule || "$REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+                echo "On the default branch: no commits to compare."
+                exit 0
+              fi
+              # A manual run, or a push to another branch. Its result
+              # also counts for a pull request from that branch, so it
+              # checks the commits a pull request would bring.
+              echo "No pull request: checking the commits that are not on $DEFAULT_BRANCH."
+              echo "The title of a pull request is checked only in the pull request's own run."
+              BASE="origin/$DEFAULT_BRANCH"
+              HEAD=HEAD
+              ;;
+          esac
+          # Run every check so every problem is reported, then fail.
           rc=0
           bash .cpf/runtime/commit-check.sh --range "$BASE..$HEAD" || rc=1
-          # Dependabot titles cannot be templated; their length only warns.
-          len=error
-          [[ "$AUTHOR" == "dependabot[bot]" ]] && len=warn
-          bash .cpf/runtime/commit-check.sh --title "$TITLE" --pr "$PR_NUMBER" --title-length "$len" || rc=1
+          if [[ "$EVENT" == pull_request* ]]; then
+            # Dependabot titles cannot be templated; their length only warns.
+            len=error
+            [[ "$AUTHOR" == "dependabot[bot]" ]] && len=warn
+            bash .cpf/runtime/commit-check.sh --title "$TITLE" --pr "$PR_NUMBER" --title-length "$len" || rc=1
+          fi
           exit "$rc"
 
   # ---------------------------------------------------------------------------

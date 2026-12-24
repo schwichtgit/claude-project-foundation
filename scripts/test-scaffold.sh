@@ -154,6 +154,12 @@ echo "=== GitLab scaffold files ==="
 
 assert_file_exists "gitlab/.gitlab-ci.yml" "$SCAFFOLD/gitlab/.gitlab-ci.yml"
 assert_file_exists "gitlab/ci/gitlab/gitlab-ci-guide.md" "$SCAFFOLD/gitlab/ci/gitlab/gitlab-ci-guide.md"
+# Both CI bases at both feature levels; gitlab-current holds nothing else,
+# since its files replace the ones of the same path.
+for file in gitlab-ci-base.yml gitlab-ci-base.mise.yml; do
+  assert_file_exists "gitlab/ci/gitlab/$file" "$SCAFFOLD/gitlab/ci/gitlab/$file"
+  assert_file_exists "gitlab-current/ci/gitlab/$file" "$SCAFFOLD/gitlab-current/ci/gitlab/$file"
+done
 
 # --- 8: Jenkins-specific files ---
 echo ""

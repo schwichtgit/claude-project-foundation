@@ -10,7 +10,10 @@ GitLab CI for a cpf project uses two files:
 A project gets one base. With a mise config (`mise.toml`, `.mise.toml`,
 or one under `mise/`, `.mise/`, or `.config/`), init projects the mise
 base (see [mise](#mise)); every other project gets
-`ci/gitlab/gitlab-ci-base.yml`. mise is optional.
+`ci/gitlab/gitlab-ci-base.yml`. mise is optional. Which version of the base
+it gets depends on its GitLab version (see
+[GitLab versions](#gitlab-versions)); GitLab 14.0 is the oldest one the
+base is made for.
 
 Every check runs through the cpf checks runtime in `.cpf/runtime/`,
 the same code as the Claude Code Stop hook and the git pre-commit hook,
@@ -20,13 +23,75 @@ project's lockfile (prettier, markdownlint-cli2) and `.tool-versions`
 (shellcheck). At the CI boundary a linter the policy needs but cannot
 be found fails the job instead of being skipped.
 
+## GitLab versions
+
+cpf ships each base at two feature levels, for the same path in the
+project. The header of the file names its level.
+
+| Level     | GitLab         | Difference                                                                                |
+| --------- | -------------- | ----------------------------------------------------------------------------------------- |
+| `safe`    | 14.0 or later  | Running `checks` of a merge request are never cancelled                                   |
+| `current` | 16.10 or later | A newer push cancels them (`rules:interruptible`); an older GitLab rejects the whole file |
+
+Jobs, checks, history depth, and the meaning of `summary` are the same at
+both levels, and neither lets running checks on the default branch be
+cancelled. Init and upgrade pick the level, in this order:
+
+1. `"level": "safe"` or `"level": "current"` in `.cpf/gitlab.json`, when
+   the project sets it.
+2. `gitlab.com` always gets `current`.
+3. `glab`, when it is installed and signed in for the host of the
+   project's git remote. cpf asks that host for its version and contacts
+   no other one.
+4. The version recorded in `.cpf/gitlab.json`.
+5. The user. The version is on the Help page of the instance
+   (`https://<host>/help`, signed in).
+
+Without an answer the level is `safe`. The version found is recorded:
+
+```json
+{
+  "version": "14.10.5",
+  "host": "gitlab.example.com"
+}
+```
+
+Commit this file. `"version": "unknown"` means that somebody was asked and
+did not know. Upgrade keeps the file, and updates the version when `glab`
+reports a newer one.
+
+After an upgrade of GitLab itself, the `summary` job prints a note, and
+never fails for it, when the project could use the `current` level or the
+recorded major version is not the one it runs on. Run
+`/cpf:specforge upgrade` then, also when cpf is up to date: it replaces the
+base like any other cpf-owned file, so local edits are kept and the new
+version goes to `.cpf/pending/`. Before moving a project to an older GitLab,
+set `"level": "safe"` and run upgrade first.
+
 ## Pipeline
 
 Stages: `lint -> test -> release`. The default base pins its images by
 tag and multi-arch digest: `node:22.24.0-slim@sha256:...` for `checks`
 and `summary`, `alpine:3.25.1@sha256:...` for `commit-standards` and
-`release`. cpf upgrades bump these pins. To run the jobs in another
-image, set `default: image:` (or a job's `image:`) in `.gitlab-ci.yml`.
+`release`. cpf upgrades bump these pins. To run a job in another image,
+set that job's `image:` in `.gitlab-ci.yml`, for example
+`checks: image:`.
+
+Your own `default:` settings do not break the cpf jobs: each names its
+`before_script`, `after_script`, and `interruptible`, and in the default
+base its `image`. Other keywords, such as `tags`, `retry`, `timeout`, and
+`services`, are inherited. In the mise base the jobs run in your
+`default: image:` on purpose.
+
+In merge requests `commit-standards` is `interruptible`, and at the
+`current` level `checks` is too: with auto-cancel redundant pipelines, a
+newer push stops them. At the `safe` level a merge request pipeline runs to
+the end once its `checks` job has started. On the default branch and for
+tags nothing is interruptible: checks that have started run to the end.
+GitLab can still cancel a default-branch pipeline whose jobs are all waiting
+for a runner; to rule that out, switch "Auto-cancel redundant pipelines" off
+in the project's CI/CD settings.
+
 The default base still defines `NODE_VERSION`, the node version of its
 image, for host jobs that read it. Changing it does not change the image.
 The mise base does not define it.
@@ -63,7 +128,11 @@ At the CI boundary the runtime also runs the commit hook's language
 lint over all tracked files: ESLint, ruff, black, gofmt and go vet, and
 YAML syntax. Python tools come from the project's uv
 environments: with a `uv.lock`, `checks` installs a pinned uv and runs
-`uv sync --frozen`.
+`uv sync --frozen` with each extra and dependency group that holds ruff,
+black, mypy, pytest, or shellcheck-py. When the lock declares conflicts
+between extras or groups, only the default groups are installed: name the
+ones with the tools in `[tool.uv] default-groups`. CI never runs
+`toolchain.sync_command` from the policy, which may run install scripts.
 
 The default base's image has node but no go. For a Go project, use the
 mise base with go in the mise config (recommended: the version is then
@@ -108,10 +177,11 @@ summary:
       optional: true
 ```
 
-An override replaces the whole `needs` list; re-check it after an
-upgrade adds jobs to the base. To add a stage, redefine the full
-`stages:` list in `.gitlab-ci.yml` (for example
-`lint, test, build, release`).
+Jobs in the same stage as `summary` can be in its `needs` since GitLab
+14.2; on 14.0 and 14.1 put them in an earlier stage. An override replaces
+the whole `needs` list; re-check it after an upgrade adds jobs to the base.
+To add a stage, redefine the full `stages:` list in `.gitlab-ci.yml` (for
+example `lint, test, build, release`).
 
 Projects that author their own Claude Code plugin can uncomment the
 `plugin-validation` example in `.gitlab-ci.yml`, and can extend

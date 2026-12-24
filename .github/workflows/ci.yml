@@ -8,6 +8,8 @@ on:
     # `edited` re-runs the checks when the PR title changes; the title
     # becomes the squash-merge subject.
     types: [opened, synchronize, reopened, edited]
+  # A merge queue waits for the required check on its own branch.
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -99,6 +101,8 @@ jobs:
         run: bash scripts/test-scaffold.sh
       - name: Upgrade tier and skill contract test
         run: bash scripts/test-upgrade.sh
+      - name: SKILL.md command test
+        run: bash scripts/test-skill-commands.sh
       - name: Managed overwrite-tier file test
         run: bash scripts/test-managed-file.sh
       - name: Pin compliance test
@@ -161,12 +165,16 @@ jobs:
         run: bash scripts/test-scaffold-prettier.sh
       - name: GitLab CI base variant test
         run: bash scripts/test-gitlab-variant.sh
+      - name: GitLab feature level test
+        run: bash scripts/test-gitlab-level.sh
+      - name: Missing runner question test
+        run: bash scripts/test-missing-runner.sh
 
   # ---------------------------------------------------------------------------
-  # Commit standards (PR only)
+  # Commit standards: every commit that is not on the default branch, and
+  # the title of a pull request, which becomes the squash-merge subject
   # ---------------------------------------------------------------------------
   commit-standards:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,19 +182,46 @@ jobs:
           fetch-depth: 0
       - name: Validate commits and PR title (cpf checks runtime)
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          # Run both checks so every problem is reported, then fail.
+          case "$EVENT" in
+            pull_request*) ;;
+            merge_group)
+              BASE="$QUEUE_BASE"
+              HEAD="$QUEUE_HEAD"
+              ;;
+            *)
+              if [[ "$EVENT" == schedule || "$REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+                echo "On the default branch: no commits to compare."
+                exit 0
+              fi
+              # A manual run, or a push to another branch. Its result
+              # also counts for a pull request from that branch, so it
+              # checks the commits a pull request would bring.
+              echo "No pull request: checking the commits that are not on $DEFAULT_BRANCH."
+              echo "The title of a pull request is checked only in the pull request's own run."
+              BASE="origin/$DEFAULT_BRANCH"
+              HEAD=HEAD
+              ;;
+          esac
+          # Run every check so every problem is reported, then fail.
           rc=0
           bash .cpf/runtime/commit-check.sh --range "$BASE..$HEAD" || rc=1
-          # Dependabot titles cannot be templated; their length only warns.
-          len=error
-          [[ "$AUTHOR" == "dependabot[bot]" ]] && len=warn
-          bash .cpf/runtime/commit-check.sh --title "$TITLE" --pr "$PR_NUMBER" --title-length "$len" || rc=1
+          if [[ "$EVENT" == pull_request* ]]; then
+            # Dependabot titles cannot be templated; their length only warns.
+            len=error
+            [[ "$AUTHOR" == "dependabot[bot]" ]] && len=warn
+            bash .cpf/runtime/commit-check.sh --title "$TITLE" --pr "$PR_NUMBER" --title-length "$len" || rc=1
+          fi
           exit "$rc"
 
   # ---------------------------------------------------------------------------
@@ -214,11 +249,11 @@ jobs:
     steps:
       # Only success passes. This job runs under always(), so accepting
       # `cancelled` or `skipped` would turn the required summary green for
-      # a check that never ran. The one exception is commit-standards,
-      # whose own condition skips it outside pull requests.
+      # a check that never ran. No job above has a condition of its own
+      # (commit-standards decides inside its step), so none is ever
+      # skipped legitimately.
       - name: Check results
         env:
-          EVENT: ${{ github.event_name }}
           LINT: ${{ needs.lint.result }}
           TESTS: ${{ needs.tests.result }}
           COMMITS: ${{ needs.commit-standards.result }}
@@ -229,9 +264,6 @@ jobs:
           echo "Commits:  $COMMITS"
           echo "Plugin:   $PLUGIN"
 
-          if [[ "$EVENT" != pull_request && "$COMMITS" == skipped ]]; then
-            COMMITS=success
-          fi
           for result in "$LINT" "$TESTS" "$COMMITS" "$PLUGIN"; do
             if [[ "$result" != success ]]; then
               echo "One or more checks did not pass (${result:-no result})."

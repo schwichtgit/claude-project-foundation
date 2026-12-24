@@ -14,6 +14,9 @@ SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
 MF="$REPO_ROOT/.claude-plugin/lib/cpf-managed-file.sh"
 REL=".github/workflows/ci-base.yml"
 
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
+
 PASSED=0
 FAILED=0
 TOTAL=0
@@ -178,8 +181,9 @@ unset CPF_MF_KNOWN
 echo ""
 echo "=== adopt: relocated file carries local edits to the new path ==="
 P="$(new_project relocated)"
+HOOK_HEADER="# Checks staged files for forbidden files, secrets, and lint issues."
 mkdir -p "$P/scripts/hooks"
-printf '#!/bin/bash\n# local fix: allow .env.sample\necho legacy\n' >"$P/scripts/hooks/pre-commit"
+printf '%s\n' '#!/bin/bash' "$HOOK_HEADER" '# local fix: allow .env.sample' 'echo legacy' >"$P/scripts/hooks/pre-commit"
 chmod +x "$P/scripts/hooks/pre-commit"
 NEWREL=".cpf/scripts/hooks/pre-commit"
 OUT="$(bash "$MF" adopt "$P" "$NEWREL" scripts/hooks/pre-commit)"
@@ -194,7 +198,7 @@ if [[ "$(bash "$MF" status "$P" "$NEWREL" "$WORKDIR/hook")" == "unknown" ]]; the
 else
     fail "adopted hook not reported unknown"
 fi
-printf 'different\n' >"$P/scripts/hooks/pre-commit"
+printf '%s\n' "$HOOK_HEADER" 'different' >"$P/scripts/hooks/pre-commit"
 OUT="$(bash "$MF" adopt "$P" "$NEWREL" scripts/hooks/pre-commit)"
 if grep -q "^leftover: scripts/hooks/pre-commit " <<<"$OUT"; then
     pass "a later adopt names the dead old copy"
@@ -205,6 +209,110 @@ if ! grep -q different "$P/$NEWREL"; then
     pass "adopt never overwrites an existing new-path file"
 else
     fail "adopt overwrote an existing new-path file"
+fi
+
+echo ""
+echo "=== adopt: a project's own file with the same name ==="
+P="$(new_project own-doctor)"
+mkdir -p "$P/scripts"
+printf '#!/bin/sh\necho my own doctor\n' >"$P/scripts/doctor.sh"
+OUT="$(bash "$MF" adopt "$P" .cpf/scripts/doctor.sh scripts/doctor.sh)"
+if [[ ! -e "$P/.cpf" ]] && grep -q '^own: scripts/doctor.sh ' <<<"$OUT"; then
+    pass "an unrelated scripts/doctor.sh is not adopted, and named as the project's own"
+else
+    fail "unrelated scripts/doctor.sh: $OUT"
+fi
+# Every release's copy, edited, is still recognized.
+seen=0
+while IFS= read -r t; do
+    for f in scripts/hooks/pre-commit scripts/hooks/commit-msg scripts/install-hooks.sh scripts/doctor.sh; do
+        git -C "$REPO_ROOT" show "$t:.claude-plugin/scaffold/common/$f" >"$WORKDIR/released.tmp" 2>/dev/null || continue
+        seen=$((seen + 1))
+        P="$(new_project "legacy-$seen")"
+        mkdir -p "$P/$(dirname "$f")"
+        { cat "$WORKDIR/released.tmp"; echo '# local edit'; } >"$P/$f"
+        OUT="$(bash "$MF" adopt "$P" ".cpf/$f" "$f")"
+        if ! grep -q '^adopted:' <<<"$OUT" || ! cmp -s "$P/$f" "$P/.cpf/$f"; then
+            fail "$t $f, edited: $OUT"
+        fi
+    done
+done < <(git -C "$REPO_ROOT" tag -l 'v*')
+if [[ "$seen" -gt 0 ]]; then
+    pass "edited copies of $seen released files are adopted"
+else
+    echo "SKIP: no release tags (git fetch --tags)"
+fi
+
+echo ""
+echo "=== a directory, a symlink, or a path out of the project ==="
+P="$(new_project in-the-way)"
+mkdir -p "$P/$REL"
+status_is "directory at the target" "$P" "$WORKDIR/v1.yml" blocked 2>/dev/null
+for c in apply accept; do
+    RC=0
+    bash "$MF" "$c" "$P" "$REL" "$WORKDIR/v1.yml" >"$WORKDIR/out" 2>&1 || RC=$?
+    if [[ "$RC" -eq 3 && -z "$(find "$P" -type f)" ]] && ! grep -q '^missing' "$WORKDIR/out"; then
+        pass "directory at the target: $c refuses (rc 3) and writes nothing"
+    else
+        fail "directory at the target: $c rc $RC, $(cat "$WORKDIR/out"), files: $(find "$P" -type f)"
+    fi
+done
+P="$(new_project linked)"
+mkdir -p "$P/.github/workflows" "$P/ours"
+cp "$WORKDIR/v1.yml" "$P/ours/ci.yml"
+ln -s ../../ours/ci.yml "$P/$REL"
+export CPF_MF_KNOWN="$WORKDIR/known.json"
+status_is "unedited file behind a symlink" "$P" "$WORKDIR/v2.yml" symlink
+RC=0
+bash "$MF" apply "$P" "$REL" "$WORKDIR/v2.yml" >/dev/null 2>&1 || RC=$?
+if [[ "$RC" -eq 3 && -L "$P/$REL" ]] && cmp -s "$P/ours/ci.yml" "$WORKDIR/v1.yml"; then
+    pass "symlink: apply refuses and leaves the link and its target"
+else
+    fail "symlink: apply rc $RC, link kept: $([[ -L "$P/$REL" ]] && echo yes || echo no)"
+fi
+bash "$MF" keep "$P" "$REL" "$WORKDIR/v2.yml" >/dev/null
+status_is "symlink after keep" "$P" "$WORKDIR/v2.yml" unchanged
+OUT="$(bash "$MF" accept "$P" "$REL" "$WORKDIR/v2.yml")"
+if [[ ! -L "$P/$REL" ]] && cmp -s "$P/$REL" "$WORKDIR/v2.yml" \
+    && cmp -s "$P/ours/ci.yml" "$WORKDIR/v1.yml" && grep -q 'was a symlink to ../../ours/ci.yml' <<<"$OUT"; then
+    pass "symlink: accept puts a file in its place, says so, and leaves the target"
+else
+    fail "symlink: accept: $OUT"
+fi
+unset CPF_MF_KNOWN
+mkdir -p "$WORKDIR/outside"
+P="$(new_project escapes)"
+ln -s "$WORKDIR/outside" "$P/.github"
+RC=0
+bash "$MF" apply "$P" "$REL" "$WORKDIR/v1.yml" >/dev/null 2>&1 || RC=$?
+bash "$MF" apply "$P" "../outside/x" "$WORKDIR/v1.yml" >/dev/null 2>&1 && RC=0
+bash "$MF" apply "" "$REL" "$WORKDIR/v1.yml" >/dev/null 2>&1 && RC=0
+if [[ "$RC" -eq 3 && -z "$(ls -A "$WORKDIR/outside")" ]]; then
+    pass "a parent symlink, .. or an empty project directory: nothing is written outside"
+else
+    fail "written outside the project (rc $RC): $(ls -A "$WORKDIR/outside")"
+fi
+
+echo ""
+echo "=== modes ==="
+P="$(new_project modes)"
+bash "$MF" apply "$P" .cpf/scripts/hooks/pre-commit "$WORKDIR/hook" >/dev/null
+chmod -x "$P/.cpf/scripts/hooks/pre-commit"
+OUT="$(bash "$MF" apply "$P" .cpf/scripts/hooks/pre-commit "$WORKDIR/hook")"
+if [[ -x "$P/.cpf/scripts/hooks/pre-commit" ]] && grep -q 'restored the executable bit' <<<"$OUT"; then
+    pass "a current file gets its lost executable bit back"
+else
+    fail "a current file stays without its executable bit: $OUT"
+fi
+# A plugin directory can be read-only or private; the project's copy is not.
+cp "$WORKDIR/v1.yml" "$WORKDIR/private.yml"
+chmod 0400 "$WORKDIR/private.yml"
+(umask 022 && bash "$MF" apply "$P" "$REL" "$WORKDIR/private.yml" >/dev/null)
+# shellcheck disable=SC2012  # one known name, mode only
+if [[ "$(ls -l "$P/$REL" | cut -c1-10)" == "-rw-r--r--" ]]; then
+    pass "an installed file has the mode of a new file"
+else
+    fail "installed file mode: $(ls -l "$P/$REL")"
 fi
 
 echo ""

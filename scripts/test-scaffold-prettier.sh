@@ -74,14 +74,14 @@ else
 fi
 
 # cpf-owned YAML: overwrite-tier entries, located in the scaffold, plus
-# every GitLab CI base variant.
+# every GitLab CI base variant at both feature levels.
 OWNED=()
 while IFS= read -r rel; do
     for src in common github gitlab jenkins; do
         [[ -f "$SCAFFOLD/$src/$rel" ]] && OWNED+=("$SCAFFOLD/$src/$rel")
     done
 done < <(jq -r '.tiers.overwrite[] | select(test("\\.ya?ml$"))' "$TIERS")
-for f in "$SCAFFOLD"/gitlab/ci/gitlab/gitlab-ci-base*.yml; do
+for f in "$SCAFFOLD"/gitlab{,-current}/ci/gitlab/gitlab-ci-base*.yml; do
     [[ -f "$f" ]] && OWNED+=("$f")
 done
 OWNED_SORTED=()

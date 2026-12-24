@@ -3,11 +3,12 @@
 #
 # Usage (sourced):
 #   source .claude-plugin/lib/cpf-resolve-asset.sh
-#   cpf_resolve_asset <plugin-relative-path>
+#   cpf_resolve_asset <plugin-relative-path> [<project_dir>]
 #
 # Behavior:
-#   1. If $CLAUDE_PROJECT_DIR/.cpf/overrides/<relpath> is a regular
-#      file, print its absolute path and return 0.
+#   1. If <project_dir>/.cpf/overrides/<relpath> is a regular file, print
+#      its absolute path and return 0. Without the argument the project is
+#      $CLAUDE_PROJECT_DIR, else the git root of the current directory.
 #   2. Else if $CLAUDE_PLUGIN_ROOT/<relpath> is a regular file, print
 #      its absolute path and return 0. (Future-layout lookup.)
 #   3. Else if $CLAUDE_PLUGIN_ROOT/scaffold/common/<relpath> is a
@@ -15,10 +16,11 @@
 #      bundled layout for plugin-cache assets.)
 #   4. Else emit an error on stderr and return 3.
 #
-#   Empty relpath returns 2 with a stderr error.
+#   Empty relpath, or a <project_dir> that is empty or no directory, returns
+#   2 with a stderr error.
 #
 # CLI form:
-#   cpf-resolve-asset.sh <plugin-relative-path>
+#   cpf-resolve-asset.sh <plugin-relative-path> [<project_dir>]
 #
 # See ADR-003 in .specify/specs/plan-hook-policy-orchestrator-scaffold.md.
 
@@ -30,7 +32,11 @@ cpf_resolve_asset() {
     fi
 
     local project_dir
-    project_dir="${CLAUDE_PROJECT_DIR:-}"
+    if [[ $# -ge 2 && ( -z "$2" || ! -d "$2" ) ]]; then
+        echo "ERROR: cpf_resolve_asset: project directory not found: '$2'" >&2
+        return 2
+    fi
+    project_dir="${2:-${CLAUDE_PROJECT_DIR:-}}"
     if [[ -z "$project_dir" ]]; then
         project_dir="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
     fi
@@ -70,14 +76,14 @@ cpf_resolve_asset() {
 }
 
 if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
-    if [[ $# -ne 1 ]]; then
+    if [[ $# -lt 1 || $# -gt 2 ]]; then
         cat >&2 <<'USAGE'
-Usage: cpf-resolve-asset.sh <plugin-relative-path>
+Usage: cpf-resolve-asset.sh <plugin-relative-path> [<project_dir>]
 
 Resolves a plugin-cache asset, preferring .cpf/overrides/<path>
 over $CLAUDE_PLUGIN_ROOT/<path>.
 USAGE
         exit 2
     fi
-    cpf_resolve_asset "$1"
+    cpf_resolve_asset "$@"
 fi

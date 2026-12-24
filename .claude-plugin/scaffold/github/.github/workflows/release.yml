@@ -153,9 +153,10 @@ jobs:
               fi
               # Installed outside the project: npm refuses to run in one whose
               # devEngines names another package manager.
+              # Its .npmrc may switch install scripts off, but bun needs its own.
               tools="$(mktemp -d)"
               cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
-              (cd "$tools" && npm install --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+              (cd "$tools" && npm install --ignore-scripts=false --no-audit --no-fund --prefix "$tools" "$pkg@$want")
               bin="$tools/node_modules/.bin/$pm"
             fi
             (cd "$dir" && "$bin" "$@")
@@ -168,8 +169,13 @@ jobs:
               fi
             done
             if [ $# -gt 0 ]; then
-              echo "No lockfile in $root: installing unpinned node linters"
-              npm install --ignore-scripts --no-save --no-package-lock --prefix "$root" "$@" # cpf: unpinned fallback
+              echo "No lockfile in $root: installing unpinned node linters (commit a lockfile to pin them)"
+              # npm stops in a project whose devEngines names another manager.
+              force=""
+              if jq -e .devEngines.packageManager "$root/package.json" >/dev/null 2>&1; then
+                force=--force
+              fi
+              npm install $force --ignore-scripts --no-save --no-package-lock --prefix "$root" "$@" # cpf: unpinned fallback
             fi
           fi
       # Python tools (ruff, black, mypy) come from the project's uv
@@ -179,7 +185,7 @@ jobs:
       - name: Look for uv projects
         id: uv
         run: |
-          if [ -n "$(git ls-files uv.lock '*/uv.lock')" ]; then
+          if [ -n "$(git -c core.quotePath=false ls-files uv.lock '*/uv.lock')" ]; then
             echo "sync=true" >>"$GITHUB_OUTPUT"
             if ! mise which uv >/dev/null 2>&1; then
               echo "install=true" >>"$GITHUB_OUTPUT"
@@ -198,8 +204,13 @@ jobs:
       - name: Install the project's uv environments
         if: steps.uv.outputs.sync == 'true'
         run: |
-          git ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
-            uv sync --frozen --project "$(dirname "$f")" </dev/null
+          git -c core.quotePath=false ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+            dir="$(dirname "$f")"
+            # The extras and groups that hold a tool cpf runs, chosen by the
+            # runtime as for a local sync (pins.sh ensure).
+            flags="$(bash -c '. .cpf/runtime/lib/cpf-toolchain.sh && cpf_toolchain_uv_flags "$1"' _ "$dir" 2>/dev/null || true)"
+            # shellcheck disable=SC2086  # one word per flag
+            uv sync --frozen $flags --project "$dir" </dev/null
           done
       - name: cpf checks (ci boundary)
         run: bash .cpf/runtime/verify.sh --boundary ci

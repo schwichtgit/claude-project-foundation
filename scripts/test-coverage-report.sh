@@ -13,6 +13,9 @@ REPO_ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
 REPORT="$REPO_ROOT/.claude-plugin/lib/cpf-coverage-report.sh"
 POLICY_SRC="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/policy.json"
 
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
+
 PASSED=0
 FAILED=0
 
@@ -65,6 +68,15 @@ if grep -q 'coverage: markdownlint covers every tracked file' <<<"$OUT"; then
     pass "markdownlint fully covered: one-line all-clear"
 else
     fail "markdownlint line: $OUT"
+fi
+mkdir -p "$H/größe"
+touch "$H/größe/ä b.scss"
+git -C "$H" add -A
+OUT="$(bash "$REPORT" "$H" 2>&1)"
+if grep -q 'scss 1' <<<"$OUT"; then
+    pass "a non-ASCII path is counted"
+else
+    fail "a non-ASCII path is left out: $OUT"
 fi
 rm -f "$H/.cpf/policy.json"
 if [[ "$(bash "$REPORT" "$H")" == "coverage: no .cpf/policy.json; nothing to compare" ]]; then

@@ -4,11 +4,11 @@
 # This file is skip tier -- specforge upgrade will not modify it.
 # Add project-specific jobs below the extension point marker.
 #
-# Images: the cpf base pins its images by tag and digest. To run its jobs
-# in another image, set `default: image:` in this file; keys here override
-# the included base. The mise base names no image: its jobs run in this
-# file's `default: image:`, which must be a jdxcode/mise *-debian image
-# pinned by tag and digest, e.g.
+# Images: the cpf base pins its images by tag and digest, in each job. To
+# run one of its jobs in another image, add that key here, for example
+# `checks: image:`; `default: image:` is for your own jobs. The mise base
+# names no image: its jobs run in this file's `default: image:`, which must
+# be a jdxcode/mise *-debian image pinned by tag and digest, e.g.
 #
 #   default:
 #     image: jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e

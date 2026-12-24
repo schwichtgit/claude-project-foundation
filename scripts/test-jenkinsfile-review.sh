@@ -251,14 +251,24 @@ else
     fail "shellcheck reported issues on helper"
 fi
 
-if npx --no-install prettier@3 --check "$HELPER" >/dev/null 2>&1; then
-    pass "prettier --check clean on helper"
-elif npx prettier@3 --check "$HELPER" >/dev/null 2>&1; then
-    pass "prettier --check clean on helper"
-else
-    # Prettier cannot parse .sh -- that is fine. Skip quietly.
-    pass "prettier check skipped (no parser for .sh)"
-fi
+echo ""
+echo "=== the CLI writes only next to an existing project ==="
+# An unset project directory makes the first argument "/Jenkinsfile".
+printf '%s\n' "$NEW_CONTENT" >"$WORKDIR/new.jf"
+mkdir -p "$WORKDIR/dir-target/Jenkinsfile"
+for host in "/Jenkinsfile" "$WORKDIR/none/Jenkinsfile" "$WORKDIR/dir-target/Jenkinsfile"; do
+    bad=""
+    for c in diff accept decline first-run; do
+        rc=0
+        /bin/bash "$HELPER" "$c" "$host" "$WORKDIR/cache-$c" "$WORKDIR/new.jf" >/dev/null 2>&1 || rc=$?
+        [[ "$rc" -eq 4 && ! -e "$WORKDIR/cache-$c" ]] || bad+=" $c:rc=$rc"
+    done
+    if [[ -z "$bad" && ! -e "$WORKDIR/none" && ! -e /Jenkinsfile ]]; then
+        pass "refused with exit 4, nothing written: ${host#"$WORKDIR"/}"
+    else
+        fail "${host#"$WORKDIR"/}:$bad"
+    fi
+done
 
 echo ""
 echo "$PASSED of $TOTAL tests passed"

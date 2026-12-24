@@ -46,7 +46,8 @@ instead of being skipped.
   config, must have go for a Go project; otherwise
   `hooks.verify-quality.on_missing_runner` in `.cpf/policy.json` decides
   (`fail` in new projects). With a `uv.lock` the Install stage runs
-  `uv sync --frozen`, with a pinned uv when the agent has none. YAML is
+  `uv sync --frozen` (with the extras and groups that hold a linter or
+  pytest), with a pinned uv when the agent has none. YAML is
   checked with PyYAML (in the project's `.venv`, or the agent's
   `python3`); without it, Prettier must cover the YAML files, as the
   default policy does.

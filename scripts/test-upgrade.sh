@@ -300,7 +300,7 @@ echo "=== Managed overwrite tier ==="
 
 TOTAL=$((TOTAL + 1))
 if grep -q 'cpf-managed-file.sh" apply' "$SKILL_FILE" \
-  && grep -q 'seed the upgrade baseline' "$SKILL_FILE"; then
+  && grep -q 'seeds the upgrade baseline' "$SKILL_FILE"; then
   echo "PASS: init seeds .cpf/upstream-cache via cpf-managed-file.sh apply"
   PASSED=$((PASSED + 1))
 else

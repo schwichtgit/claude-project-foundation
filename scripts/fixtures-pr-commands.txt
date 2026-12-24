@@ -295,3 +295,37 @@ git push && \
     --draft \
     -t "fix: a" \
     -b "A robust thing"
+=== 2 bad title after a quoted quote in an expansion
+x="${y//'"'/}"; gh pr create --title "Bad" --body "x"
+=== 0 good title after a quoted quote in an expansion
+x="${y//'"'/}"; gh pr create --title "fix: it" --body "x"
+=== 2 bad title after quoted quotes, two expansions
+x="${y#'"'}" z="${y%'"'}"
+gh pr create --title "Bad" --body "x"
+=== 0 good title after quoted quotes, two expansions
+x="${y#'"'}" z="${y%'"'}"
+gh pr create --title "fix: it" --body "x"
+=== 2 bad title after an apostrophe in a default
+x="${x:-it's}"; gh pr create --title "Bad" --body "x"
+=== 0 good title after an apostrophe in a default
+x="${x:-it's}"; gh pr create --title "fix: it" --body "x"
+=== 2 bad title after glued ]]&&
+[[ -f x ]]&&gh pr create --title "Bad" --body "x"
+=== 0 good title after glued ]]&&
+[[ -f x ]]&&gh pr create --title "fix: it" --body "x"
+=== 2 bad title after )]] glued
+[[ ( -f x )]]&& gh pr create --title "Bad" --body "x"
+=== 0 good title after )]] glued
+[[ ( -f x )]]&& gh pr create --title "fix: it" --body "x"
+=== 2 bad title after a regex with a space in a group
+[[ $x =~ (a b|c) ]] && gh pr create --title "Bad" --body "x"
+=== 0 good title after a regex with a space in a group
+[[ $x =~ (a b|c) ]] && gh pr create --title "fix: it" --body "x"
+=== 2 bad title after a brace in a default
+x=${y:-{a}; gh pr create --title "Bad" --body "x"
+=== 0 good title after a brace in a default
+x=${y:-{a}; gh pr create --title "fix: it" --body "x"
+=== 2 bad title after an apostrophe in backticks
+x=`echo don't`; gh pr create --title "Bad" --body "x"
+=== 0 good title after an apostrophe in backticks
+x=`echo don't`; gh pr create --title "fix: it" --body "x"

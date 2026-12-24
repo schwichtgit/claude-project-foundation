@@ -2,34 +2,38 @@
 # shellcheck shell=bash
 # cpf-policy-infer.sh -- synthesize .cpf/policy.json from host lint configs.
 #
-# Used by the alpha.12 migration guide (INFRA-029) as the `infer` answer to
-# the policy-seed prompt. Reads the host's existing `.prettierignore`,
-# `.markdownlint-cli2.yaml`, and (optional) `.cpf/shellcheck-excludes.txt`
-# and emits a policy whose exclude arrays, when fed through
-# cpf-generate-configs.sh, regenerate those files byte-equal for the
-# patterns the policy covers.
+# Used by init to seed the policy and by the alpha.12 migration guide
+# (INFRA-029). Reads the host's existing `.prettierignore`,
+# `.markdownlint-cli2.yaml` (else `.markdownlintignore`), and
+# `.cpf/shellcheck-excludes.txt` and emits a policy with the same exclude
+# lists, so that cpf-generate-configs.sh drops none of the entries. A list
+# that does not exist gets the bundled defaults; one that cannot be read
+# stops the helper. A project with its own prettier style also gets the
+# YAML files cpf owns excluded: they keep cpf's layout.
 #
 # The include arrays, orchestrator choices, severities, and the verify-
 # quality / format-changed / post-edit stanzas are copied from the bundled
 # scaffold default because they are not discoverable from the tool configs.
 # Taskfile auto-detection (has_taskfile_lint_test) seeds
 # verify-quality.orchestrator: task when the host's Taskfile exposes both
-# lint and test targets; else none. Ambiguous input (malformed YAML,
-# unreadable files) falls back to bundled defaults for that field and
-# emits a per-field diff summary on stderr.
+# lint and test targets; else none. A summary per field goes to stderr.
 #
 # Usage (sourced):
 #   source cpf-policy-infer.sh
-#   cpf_policy_infer <project_dir> <output_path>
+#   cpf_policy_infer <project_dir> <output_path> [--defaults]
 #
 # Usage (CLI):
-#   cpf-policy-infer.sh <project_dir> <output_path>
+#   cpf-policy-infer.sh <project_dir> <output_path> [--defaults]
+#
+# --defaults ignores the project's lists and takes the bundled ones. An
+# existing <output_path> is never replaced.
 #
 # Exit codes:
 #   0  policy synthesized and validated
 #   2  usage error (missing args, bad project dir)
 #   3  bundled default template not found
 #   4  resulting policy failed schema validation
+#   5  <output_path> exists, or an ignore list cannot be read
 #
 # Dependencies: jq, awk, grep. No Python or Node runtime.
 
@@ -42,81 +46,15 @@ source "$CPF_INFER_LIB_DIR/cpf-policy.sh"
 # shellcheck source=cpf-taskfile-detect.sh
 # shellcheck disable=SC1091
 source "$CPF_INFER_LIB_DIR/cpf-taskfile-detect.sh"
-
-# --- parsers ---------------------------------------------------------------
-
-# Strip comment and blank lines; emit one entry per line.
-_cpf_infer_parse_prettierignore() {
-    local file="$1"
-    [[ -f "$file" ]] || return 0
-    awk '
-        /^[[:space:]]*#/  { next }
-        /^[[:space:]]*$/  { next }
-        { sub(/[[:space:]]+$/, ""); print }
-    ' "$file"
-}
-
-# Extract entries from the top-level `ignores:` YAML key. Accepts the
-# shapes hosts write by hand as well as the generator's own output:
-#   block form, items indented or at column 0, interleaved comments;
-#   single-quoted ('a''b'), double-quoted ("a\"b"), or plain scalars
-#   (a trailing ` # comment` is stripped from plain scalars);
-#   single-line flow form: ignores: ['a', "b", c]
-# Uses awk with -v SQ="'" so the awk body contains no literal single
-# quotes (avoids shell quoting collisions).
-_cpf_infer_parse_markdownlint() {
-    local file="$1"
-    [[ -f "$file" ]] || return 0
-    awk -v SQ="'" '
-        function unquote(v,    q) {
-            sub(/^[[:space:]]+/, "", v)
-            q = substr(v, 1, 1)
-            if (q == SQ) {
-                v = substr(v, 2)
-                sub(SQ "[[:space:]]*(#.*)?$", "", v)
-                gsub(SQ SQ, SQ, v)
-            } else if (q == "\"") {
-                v = substr(v, 2)
-                sub(/"[[:space:]]*(#.*)?$/, "", v)
-                gsub(/\\"/, "\"", v)
-                gsub(/\\\\/, "\\", v)
-            } else {
-                sub(/[[:space:]]+#.*$/, "", v)
-                sub(/[[:space:]]+$/, "", v)
-            }
-            return v
-        }
-        /^ignores:[[:space:]]*(#.*)?$/ { in_ignores = 1; next }
-        /^ignores:[[:space:]]*\[/ {
-            line = $0
-            sub(/^ignores:[[:space:]]*\[/, "", line)
-            sub(/\][[:space:]]*(#.*)?$/, "", line)
-            n = split(line, parts, ",")
-            for (i = 1; i <= n; i++) {
-                v = unquote(parts[i])
-                if (v != "") print v
-            }
-            next
-        }
-        in_ignores && /^[^[:space:]#-]/ { in_ignores = 0 }
-        in_ignores && /^[[:space:]]*-[[:space:]]+/ {
-            v = $0
-            sub(/^[[:space:]]*-[[:space:]]+/, "", v)
-            v = unquote(v)
-            if (v != "") print v
-        }
-    ' "$file"
-}
-
-# Shellcheck excludes are one entry per line, no comments, no quoting.
-_cpf_infer_parse_shellcheck() {
-    local file="$1"
-    [[ -f "$file" ]] || return 0
-    awk '
-        /^[[:space:]]*$/ { next }
-        { sub(/[[:space:]]+$/, ""); print }
-    ' "$file"
-}
+# shellcheck source=cpf-ignore-lists.sh
+# shellcheck disable=SC1091
+source "$CPF_INFER_LIB_DIR/cpf-ignore-lists.sh"
+# shellcheck source=cpf-policy-format.sh
+# shellcheck disable=SC1091
+source "$CPF_INFER_LIB_DIR/cpf-policy-format.sh"
+# shellcheck source=cpf-prettier-config.sh
+# shellcheck disable=SC1091
+source "$CPF_INFER_LIB_DIR/cpf-prettier-config.sh"
 
 # --- defaults loader --------------------------------------------------------
 
@@ -149,50 +87,69 @@ _cpf_infer_lines_to_json_array() {
 
 cpf_policy_infer() {
     local project_dir="${1:-}"
-    local output_path="${2:-}"
-    if [[ -z "$project_dir" || -z "$output_path" ]]; then
-        echo "Usage: cpf_policy_infer <project_dir> <output_path>" >&2
+    local output_path="${2:-}" defaults=0
+    if [[ $# -lt 2 || $# -gt 3 || -z "$output_path" || "${3:---defaults}" != --defaults ]]; then
+        echo "Usage: cpf_policy_infer <project_dir> <output_path> [--defaults]" >&2
         return 2
     fi
-    if [[ ! -d "$project_dir" ]]; then
-        echo "ERROR: project directory not found: $project_dir" >&2
-        return 2
+    [[ $# -eq 3 ]] && defaults=1
+    cpf_require_project_dir cpf-policy-infer.sh "$project_dir" || return 2
+    if [[ -e "$output_path" || -L "$output_path" ]]; then
+        echo "ERROR: $output_path exists; it is never replaced" >&2
+        return 5
     fi
 
     local default_policy
     default_policy="$(_cpf_infer_default_policy)" || return 3
 
-    # --- prettier.exclude
-    local prettier_source="bundled defaults"
-    local prettier_json
-    if [[ -f "$project_dir/.prettierignore" ]]; then
-        prettier_source="$project_dir/.prettierignore"
-        prettier_json="$(_cpf_infer_parse_prettierignore "$prettier_source" \
-            | _cpf_infer_lines_to_json_array)"
-    else
-        prettier_json="$(jq -c '.hooks.prettier.exclude' "$default_policy")"
-    fi
-
-    # --- markdownlint.exclude
-    local markdown_source="bundled defaults"
-    local markdown_json
-    if [[ -f "$project_dir/.markdownlint-cli2.yaml" ]]; then
-        markdown_source="$project_dir/.markdownlint-cli2.yaml"
-        markdown_json="$(_cpf_infer_parse_markdownlint "$markdown_source" \
-            | _cpf_infer_lines_to_json_array)"
-    else
-        markdown_json="$(jq -c '.hooks.markdownlint.exclude' "$default_policy")"
-    fi
-
-    # --- shellcheck.exclude
+    # --- the three exclude lists: the project's own, else the bundled ones
+    local prettier_source="bundled defaults" markdown_source="bundled defaults"
     local shellcheck_source="bundled defaults"
-    local shellcheck_json
-    if [[ -f "$project_dir/.cpf/shellcheck-excludes.txt" ]]; then
-        shellcheck_source="$project_dir/.cpf/shellcheck-excludes.txt"
-        shellcheck_json="$(_cpf_infer_parse_shellcheck "$shellcheck_source" \
-            | _cpf_infer_lines_to_json_array)"
-    else
-        shellcheck_json="$(jq -c '.hooks.shellcheck.exclude' "$default_policy")"
+    local prettier_json markdown_json shellcheck_json lines own other
+    prettier_json="$(jq -c '.hooks.prettier.exclude' "$default_policy")"
+    markdown_json="$(jq -c '.hooks.markdownlint.exclude' "$default_policy")"
+    shellcheck_json="$(jq -c '.hooks.shellcheck.exclude' "$default_policy")"
+    if [[ "$defaults" -eq 0 ]]; then
+        if [[ -f "$project_dir/.prettierignore" ]]; then
+            prettier_source=".prettierignore"
+            prettier_json="$(cpf_ignore_lines "$project_dir/.prettierignore" \
+                | _cpf_infer_lines_to_json_array)"
+        fi
+        if [[ -f "$project_dir/.markdownlint-cli2.yaml" ]]; then
+            markdown_source=".markdownlint-cli2.yaml"
+            if ! lines="$(cpf_ignore_markdownlint "$project_dir/.markdownlint-cli2.yaml")"; then
+                echo "ERROR: cannot read ignores: in .markdownlint-cli2.yaml;" \
+                    "write it as a plain list, one \"- 'glob'\" per line" >&2
+                return 5
+            fi
+            markdown_json="$(_cpf_infer_lines_to_json_array <<<"$lines")"
+        elif other="$(cpf_other_markdownlint_config "$project_dir")"; then
+            markdown_source="bundled defaults ($other stays as it is; its own ignores still apply)"
+        elif [[ -f "$project_dir/.markdownlintignore" ]]; then
+            markdown_source=".markdownlintignore"
+            if ! lines="$(cpf_ignore_markdownlintignore "$project_dir/.markdownlintignore")"; then
+                echo "ERROR: .markdownlintignore has a negated entry (!), which" \
+                    "markdownlint-cli2 cannot express; remove it first" >&2
+                return 5
+            fi
+            markdown_json="$(_cpf_infer_lines_to_json_array <<<"$lines")"
+        fi
+        if [[ -f "$project_dir/.cpf/shellcheck-excludes.txt" ]]; then
+            shellcheck_source=".cpf/shellcheck-excludes.txt"
+            shellcheck_json="$(cpf_ignore_lines "$project_dir/.cpf/shellcheck-excludes.txt" \
+                | _cpf_infer_lines_to_json_array)"
+        fi
+    fi
+    # cpf's own YAML cannot follow another prettier style: reformatted, it
+    # would count as locally edited at the next upgrade. The baseline copies
+    # in .cpf/upstream-cache/ are the same files.
+    own="$(cpf_prettier_find "$project_dir")"
+    if [[ "$own" != none ]] && ! cmp -s "$project_dir/.prettierrc.json" \
+        "$CPF_INFER_LIB_DIR/../scaffold/common/.prettierrc.json"; then
+        prettier_source="$prettier_source, plus the YAML files cpf owns (the project has its own prettier style)"
+        prettier_json="$(jq -c --argjson have "$prettier_json" '
+            $have + ([(.tiers.overwrite[] | select(test("[.]ya?ml$"))), ".cpf/upstream-cache/**"] - $have)' \
+            "$CPF_INFER_LIB_DIR/../upgrade-tiers.json")"
     fi
 
     # --- verify-quality.orchestrator
@@ -220,7 +177,7 @@ cpf_policy_infer() {
         | .hooks.markdownlint.exclude = $markdown
         | .hooks.shellcheck.exclude = $shellcheck
         | .hooks["verify-quality"].orchestrator = $orch' \
-        "$default_policy" >"$stage_policy"
+        "$default_policy" | cpf_policy_format >"$stage_policy"
 
     # Validate before writing to host.
     if ! cpf_validate_policy "$stage_policy"; then
@@ -240,7 +197,7 @@ cpf_policy_infer() {
     } >&2
 
     mkdir -p "$(dirname "$output_path")"
-    mv "$stage_policy" "$output_path"
+    cat "$stage_policy" >"$output_path"
     return 0
 }
 

@@ -22,6 +22,9 @@ GH="$SCAFFOLD/github/.github/workflows"
 GH_COMMITS="$SCAFFOLD/github/ci/github/workflows/commit-standards.yml"
 GL="$SCAFFOLD/gitlab/ci/gitlab/gitlab-ci-base.yml"
 GL_MISE="$SCAFFOLD/gitlab/ci/gitlab/gitlab-ci-base.mise.yml"
+# The same two at the current feature level, generated from them:
+# test-gitlab-level.sh shows that only the MR rule and a note differ.
+GL_CURRENT="$SCAFFOLD/gitlab-current/ci/gitlab"
 JENKINS="$SCAFFOLD/jenkins/Jenkinsfile"
 RUNTIME="$SCAFFOLD/common/.cpf/runtime"
 OWN_CI="$REPO_ROOT/.github/workflows/ci.yml"
@@ -69,7 +72,8 @@ jenkins_sh() {
 }
 
 echo "=== every template parses ==="
-for f in "$GH"/*.yml "$GH_COMMITS" "$OWN_CI" "$OWN_RELEASE" "$GL" "$GL_MISE" "$SCAFFOLD/gitlab/.gitlab-ci.yml"; do
+for f in "$GH"/*.yml "$GH_COMMITS" "$OWN_CI" "$OWN_RELEASE" "$GL" "$GL_MISE" "$GL_CURRENT"/*.yml \
+    "$SCAFFOLD/gitlab/.gitlab-ci.yml"; do
     if [[ -n "$(yget "$f" 'Object.keys(d).length' 2>/dev/null)" ]]; then
         pass "${f#"$REPO_ROOT"/} parses"
     else
@@ -125,14 +129,29 @@ cat >"$STUBS/npm" <<'EOF'
 echo "npm $*" >>"$LOG"
 prefix=""
 last=""
+scripts=""
+force=""
 while [ $# -gt 0 ]; do
-    [ "$1" = --prefix ] && prefix="$2"
+    case "$1" in
+        --prefix) prefix="$2" ;;
+        --ignore-scripts=false) scripts=yes ;;
+        --force) force=yes ;;
+    esac
     last="$1"
     shift
 done
+# npm refuses a project whose devEngines names another package manager.
+if [ -z "$force" ] && other="$(jq -er '.devEngines.packageManager.name' "$prefix/package.json" 2>/dev/null)" && [ "$other" != npm ]; then
+    echo "npm error EBADDEVENGINES"
+    exit 1
+fi
 case "$last" in
     pnpm@* | yarn@* | bun@* | @yarnpkg/cli-dist@*)
         [ -f "$prefix/.npmrc" ] && echo "npmrc copied" >>"$LOG"
+        # bun's binary comes from its install script.
+        case "$last" in
+            bun@*) [ -z "$scripts" ] && grep -qs '^ignore-scripts=true' "$prefix/.npmrc" && { echo "bun without its binary" >>"$LOG"; } ;;
+        esac
         name="${last%@*}"
         [ "$name" = @yarnpkg/cli-dist ] && name=yarn
         mkdir -p "$prefix/node_modules/.bin"
@@ -166,7 +185,7 @@ install_log() {
         if [[ "$rc" -ne 0 ]]; then
             got="rc $rc: $out"
         else
-            got="$(sed -E "s#--prefix $WORK/[^ ]*#--prefix TOOLS#; s# --no-audit --no-fund##" "$WORK/log")"
+            got="$(sed -E "s#--prefix /[^ ]*#--prefix TOOLS#; s# --ignore-scripts=false##; s# --no-audit --no-fund##" "$WORK/log")"
         fi
         if [[ -n "$first" && "$got" != "$first" ]]; then
             echo "shells differ: [$first] [$got]"
@@ -238,6 +257,12 @@ new_fixture bun
 touch "$P/bun.lock"
 echo '{"packageManager": "bun@1.2.20"}' >"$P/package.json"
 expect "bun" "$(install_log | sed -n 2p)" "bun@1.2.20 in bun: install --frozen-lockfile --ignore-scripts linker="
+echo 'ignore-scripts=true' >"$P/.npmrc"
+if grep -q 'without its binary' <<<"$(install_log)"; then
+    fail "bun: ignore-scripts=true in the project's .npmrc leaves bun without its binary"
+else
+    pass "bun: installed with its install script, whatever the project's .npmrc says"
+fi
 # A package manager on PATH (mise, a prepared agent) is used when the
 # project declares no version.
 mkdir -p "$WORK/pnpm-bin"
@@ -264,6 +289,9 @@ expect "a failing install fails the step" "$(install_log "$WORK/bad-bin")" "rc 7
 new_fixture none
 expect "no lockfile at all: the unpinned fallback" "$(install_log)" \
     "npm install --ignore-scripts --no-save --no-package-lock --prefix . prettier@3 markdownlint-cli2"
+echo '{"devEngines": {"packageManager": {"name": "pnpm", "version": "9.12.3"}}}' >"$P/package.json"
+expect "no lockfile, devEngines names pnpm: the fallback still installs" "$(install_log)" \
+    "npm install --force --ignore-scripts --no-save --no-package-lock --prefix . prettier@3 markdownlint-cli2"
 
 echo ""
 echo "=== mise: only with a config, and its tools win ==="
@@ -457,6 +485,47 @@ mkdir "$P/svc"
 touch "$P/uv.lock" "$P/svc/uv.lock" "$P/not-uv.lock"
 git init -q "$P"
 git -C "$P" add -A
+new_fixture uv-names
+mkdir "$P/café" "$P/a b"
+touch "$P/café/uv.lock" "$P/a b/uv.lock"
+git init -q "$P"
+git -C "$P" add -A
+# uv_lock <file>: linters in a group and an extra, others beside them.
+uv_lock() {
+    cat >"$1" <<'EOF'
+version = 1
+
+[[package]]
+name = "app"
+source = { virtual = "." }
+
+[package.optional-dependencies]
+docs = [
+    { name = "sphinx" },
+]
+test = [
+    { name = "pytest" },
+]
+
+[package.dev-dependencies]
+lint = [
+    { name = "mypy" },
+    { name = "ruff" },
+]
+notebook = [
+    { name = "jupyter" },
+]
+EOF
+}
+new_fixture uv-groups
+mkdir "$P/svc"
+uv_lock "$P/uv.lock"
+{
+    echo 'conflicts = [[{ package = "app", extra = "docs" }, { package = "app", extra = "test" }]]'
+    cat "$P/uv.lock"
+} >"$P/svc/uv.lock"
+git init -q "$P"
+git -C "$P" add -A
 new_fixture nouv
 touch "$P/not-uv.lock"
 git init -q "$P"
@@ -466,6 +535,25 @@ for f in gitlab gitlab-mise jenkins ci-base release; do
     expect "$f: every uv project is synced from its lockfile" "$(uv_log "uv-$f" "$UVB" | sort)" \
         "uv sync --frozen --project .
 uv sync --frozen --project svc"
+    P="$WORK/fx/uv-names"
+    expect "$f: non-ASCII directory and one with a space" "$(uv_log "uv-$f" "$UVB" | LC_ALL=C sort)" \
+        "uv sync --frozen --project a b
+uv sync --frozen --project café"
+    P="$WORK/fx/uv-groups"
+    expect "$f: extras and groups with a linter are installed, none where the lock declares conflicts" \
+        "$(uv_log "uv-$f" "$UVB" | LC_ALL=C sort)" \
+        "uv sync --frozen --extra test --group lint --project .
+uv sync --frozen --project svc"
+    # The runtime chooses the flags: the same ones as for a local sync, and
+    # none with an older runtime the project has kept.
+    expect "$f: the flags of pins.sh ensure" "$(uv_log "uv-$f" "$UVB" | sed -n 's/^uv sync --frozen \(.*\) --project [.]$/\1/p')" \
+        "$(CPF_PROJECT_ROOT="$P" bash -c '. "$1/lib/cpf-tools.sh"; . "$1/lib/cpf-toolchain.sh"; cpf_toolchain_init; cpf_toolchain_step_cmd uv' _ "$P/.cpf/runtime" \
+            | sed 's/^uv sync --frozen --inexact //')"
+    mv "$P/.cpf/runtime/lib/cpf-toolchain.sh" "$WORK/toolchain.kept"
+    expect "$f: a runtime without the function still syncs" "$(uv_log "uv-$f" "$UVB" | LC_ALL=C sort)" \
+        "uv sync --frozen --project .
+uv sync --frozen --project svc"
+    mv "$WORK/toolchain.kept" "$P/.cpf/runtime/lib/cpf-toolchain.sh"
     P="$WORK/fx/nouv"
     expect "$f: no uv.lock, uv is neither run nor installed" "$(uv_log "uv-$f" "$JB:$UVB")" ""
 done
@@ -511,6 +599,10 @@ for i in $(seq 2 25); do git -C "$ORIGIN" commit -q --allow-empty -m "feat: step
 git -C "$ORIGIN" branch 'feat/good' main
 git -C "$ORIGIN" switch -q 'feat/good'
 git -C "$ORIGIN" commit -q --allow-empty -m "feat: good"
+git -C "$ORIGIN" switch -q -c feat/queue main
+git -C "$ORIGIN" commit -q --allow-empty -m "feat: add a thing whose title uses all of the sixty-five columns (#1234)"
+git -C "$ORIGIN" merge -q --no-ff -m "Merge pull request #12 from a/feat-good" feat/good
+git -C "$ORIGIN" switch -q feat/good
 for g in "$GL" "$GL_MISE"; do
     n="${g##*/}"
     expect "$n: commit-standards clones the full history" "$(yget "$g" 'd["commit-standards"].variables.GIT_DEPTH')" "0"
@@ -562,9 +654,10 @@ for spec in "$GH/ci-base.yml commit-standards" "$OWN_CI commit-standards" "$GH_C
         "$(yget "$f" "d.jobs['$j'].steps.find((s) => (s.uses || '').startsWith('actions/checkout@')).with['fetch-depth']")" "0"
     yget "$f" "d.jobs['$j']$COMMIT_STEP.run" >"$WORK/gh-commits.sh"
     long="$(printf 'build: bump a-long-dependency-name from 10.11.12 to 10.11.13 in the g%.0s' 1)"
-    gh_commits() { # <base> <head> <author> <title>
+    gh_commits() { # <base> <head> <author> <title> [event] [ref]
         RC=0
-        OUT="$(cd "$ORIGIN" && BASE="$1" HEAD="$2" AUTHOR="$3" TITLE="$4" PR_NUMBER=62 \
+        OUT="$(cd "${GH_CLONE:-$ORIGIN}" && EVENT="${5:-pull_request}" REF="${6:-}" DEFAULT_BRANCH=main \
+            QUEUE_BASE="${QUEUE_BASE:-}" QUEUE_HEAD="${QUEUE_HEAD:-}" BASE="$1" HEAD="$2" AUTHOR="$3" TITLE="$4" PR_NUMBER=62 \
             bash -e "$WORK/gh-commits.sh" 2>&1)" || RC=$?
     }
     gh_commits main feat/good someone "feat: x"
@@ -577,6 +670,41 @@ for spec in "$GH/ci-base.yml commit-standards" "$OWN_CI commit-standards" "$GH_C
     expect "$n: an over-long Dependabot title only warns" "$RC" 0
     gh_commits "" feat/good someone "feat: x"
     if [[ "$RC" -ne 0 ]]; then pass "$n: a head without a base fails"; else fail "$n: a head without a base passes"; fi
+    # The standalone workflow runs only for pull requests.
+    [[ "$f" != "$GH_COMMITS" ]] || continue
+    # Runs without a pull request, in the clone actions/checkout makes with
+    # fetch-depth 0: every branch as origin/<name>, a detached HEAD.
+    for b in good long; do
+        rm -rf "$WORK/clone"
+        git clone -q "file://$ORIGIN" "$WORK/clone"
+        git -C "$WORK/clone" checkout -q --detach "origin/feat/$b"
+        for ev in workflow_dispatch push; do
+            GH_CLONE="$WORK/clone" gh_commits "" "" "" "" "$ev" "refs/heads/feat/$b"
+            if [[ "$b" == good ]]; then
+                expect "$n: $ev on a branch with valid commits" "$RC" 0
+            elif [[ "$RC" -ne 0 ]] && grep -q 'conventional commit format' <<<"$OUT"; then
+                pass "$n: $ev on a branch with an invalid commit fails"
+            else
+                fail "$n: $ev on a branch with an invalid commit: rc $RC, $OUT"
+            fi
+        done
+    done
+    for ev in workflow_dispatch push schedule; do
+        GH_CLONE="$WORK/clone" gh_commits "" "" "" "" "$ev" refs/heads/main
+        expect "$n: $ev on the default branch has nothing to compare" "$RC" 0
+    done
+    git -C "$WORK/clone" update-ref -d refs/remotes/origin/main
+    GH_CLONE="$WORK/clone" gh_commits "" "" "" "" workflow_dispatch refs/heads/feat/good
+    if [[ "$RC" -ne 0 ]]; then pass "$n: a manual run that cannot compare fails"; else fail "$n: a manual run that cannot compare passes"; fi
+    # A merge group: squash commits with their PR number, no title.
+    QUEUE_BASE=main QUEUE_HEAD=feat/queue gh_commits "" "" "" "" merge_group refs/heads/gh-readonly-queue/main/pr-1
+    expect "$n: a merge group with squash and merge commits passes" "$RC" 0
+    QUEUE_BASE=main QUEUE_HEAD=feat/long gh_commits "" "" "" "" merge_group refs/heads/gh-readonly-queue/main/pr-1
+    if [[ "$RC" -ne 0 ]]; then pass "$n: a merge group with an invalid commit fails"; else fail "$n: a merge group with an invalid commit passes"; fi
+    # shellcheck disable=SC2016  # characters to delete
+    expect "$n: base and head come from the pull request or the merge group" \
+        "$(yget "$f" "((e) => [e.BASE, e.HEAD, e.QUEUE_BASE, e.QUEUE_HEAD].join())(d.jobs['$j']$COMMIT_STEP.env)" | tr -d '${} ')" \
+        "github.event.pull_request.base.sha,github.event.pull_request.head.sha,github.event.merge_group.base_sha,github.event.merge_group.head_sha"
 done
 
 echo ""
@@ -594,13 +722,17 @@ for r in skipped cancelled failure ""; do
     expect "ci-base: checks '$r'" "$(summary "$B" CHECKS="$r" COMMITS=success)" fail
     expect "ci-base: commit-standards '$r'" "$(summary "$B" CHECKS=success COMMITS="$r")" fail
 done
-# A job with its own if: may be skipped, but only when that if: is false.
 O=(LINT=success TESTS=success PLUGIN=success)
-expect "own ci.yml: PR, all success" "$(summary "$OWN_CI" EVENT=pull_request "${O[@]}" COMMITS=success)" pass
-expect "own ci.yml: PR, commit-standards skipped" "$(summary "$OWN_CI" EVENT=pull_request "${O[@]}" COMMITS=skipped)" fail
-expect "own ci.yml: push, commit-standards skipped" "$(summary "$OWN_CI" EVENT=push "${O[@]}" COMMITS=skipped)" pass
-expect "own ci.yml: push, commit-standards failure" "$(summary "$OWN_CI" EVENT=push "${O[@]}" COMMITS=failure)" fail
-expect "own ci.yml: push, tests skipped" "$(summary "$OWN_CI" EVENT=push "${O[@]}" TESTS=skipped COMMITS=skipped)" fail
+expect "own ci.yml: all success" "$(summary "$OWN_CI" "${O[@]}" COMMITS=success)" pass
+for r in skipped cancelled failure ""; do
+    # EVENT: an older version of the script let a push skip the commit check.
+    expect "own ci.yml: commit-standards '$r'" "$(summary "$OWN_CI" EVENT=workflow_dispatch "${O[@]}" COMMITS="$r")" fail
+    expect "own ci.yml: tests '$r'" "$(summary "$OWN_CI" "${O[@]}" TESTS="$r" COMMITS=success)" fail
+done
+for f in "$B" "$OWN_CI"; do
+    expect "${f#"$REPO_ROOT"/}: no job the summary needs has a condition" \
+        "$(yget "$f" 'd.jobs.summary.needs.filter((j) => d.jobs[j].if !== undefined).join()')" ""
+done
 for f in "$B" "$OWN_CI"; do
     expect "${f#"$REPO_ROOT"/}: summary needs every other job and always runs" \
         "$(yget "$f" 'JSON.stringify([Object.keys(d.jobs).filter((j) => j !== "summary").sort().join(), d.jobs.summary.if])')" \
@@ -652,6 +784,7 @@ for f in "${GH}"/{ci-base,release,codeql}.yml "$GH_COMMITS"; do
 done
 for f in "$GH/ci.yml" "$OWN_CI"; do
     n="${f#"$REPO_ROOT"/}"
+    expect "$n: runs for a merge queue" "$(yget "$f" '"merge_group" in d.on')" true
     # shellcheck disable=SC2016  # GitHub expressions, not shell
     expect "$n: a group per PR, and one per run for everything else" "$(yget "$f" 'd.concurrency.group')" \
         'ci-${{ github.event.pull_request.number || github.run_id }}'
@@ -685,7 +818,13 @@ node_version() {
     : >"$WORK/gh-out"
     (cd "$P" && GITHUB_OUTPUT="$WORK/gh-out" bash -e "$WORK/node.sh" >/dev/null) && cat "$WORK/gh-out"
 }
-NODE_PIN="$(sed -nE 's/^  image: node:([0-9.]+)-slim@.*/\1/p' "$GL")"
+NODE_PIN="$(sed -nE 's/^  image: node:([0-9.]+)-slim@.*/\1/p' "$GL" | sort -u)"
+# With "packageManager": "npm@..." setup-node caches by itself, and then
+# fails when the project root has no lockfile.
+for f in ci-base release; do
+    expect "$f.yml: setup-node's automatic cache is off" \
+        "$(yget "$GH/$f.yml" 'd.jobs.checks.steps.find((s) => (s.uses || "").startsWith("actions/setup-node@")).with["package-manager-cache"]')" false
+done
 new_fixture node
 expect "no version file: the node version of the GitLab image" "$(node_version)" "version=$NODE_PIN"
 echo "nodejs 20.11.1" >"$P/.tool-versions"

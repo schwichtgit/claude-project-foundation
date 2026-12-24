@@ -35,14 +35,15 @@ that has files in scope but is not installed fails the job.
 The Stop hook runs `.cpf/runtime/verify.sh --boundary agent`, which adds
 the `verify-quality` orchestrator set in `.cpf/policy.json`:
 
-| `orchestrator` | Runs                                                                                                              |
-| -------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `none`         | Built-in walk: ESLint, `tsc --noEmit`, `npm test`; Ruff, mypy, pytest; `cargo check`, Clippy; `go vet`, `go test` |
-| `task`         | `task lint` and `task test`                                                                                       |
-| `custom`       | `custom_command` via `sh -c`; `severity` decides block or warn                                                    |
+| `orchestrator` | Runs                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `none`         | Built-in walk, tests and type checks: `tsc --noEmit`, `npm test`; mypy, pytest; `cargo check`, Clippy, `cargo test`; `go test` |
+| `task`         | `task lint` and `task test`                                                                                                    |
+| `custom`       | `custom_command` via `sh -c`; `severity` decides block or warn                                                                 |
 
-With every orchestrator the hook then runs the commit gate's language lint
-on the files that differ from `HEAD`.
+The linters are not part of the walk. They run separately, from the same
+code at every boundary: with every orchestrator the hook runs the commit
+gate's language lint on the files that differ from `HEAD`.
 
 The built-in walk covers the project root and its direct subdirectories.
 Deeper projects with tests of their own that no walked workspace covers are
@@ -51,10 +52,10 @@ named and handled as `on_missing_runner` says; include them with `task` or
 
 A failure blocks the session from stopping until it is fixed. With
 `"test_failures": "warn"` in the `verify-quality` section a failing test
-run only warns. Tests that cannot run because their tool (pytest, cargo,
-go) is not installed fail too; `on_missing_runner` (`fail`, `warn`, `skip`)
-changes that. These
-checks do not run in CI unless the project's CI workflow adds them.
+run only warns. Tests that cannot run because their tool (npm, pytest,
+cargo, go) is not installed fail too; `on_missing_runner` (`fail`, `warn`,
+`skip`) changes that. Tests, type checks, and Clippy are not part of the CI
+boundary: they run in CI only when the project's CI workflow adds them.
 
 ## Project Responsibility
 
@@ -63,6 +64,7 @@ workflow:
 
 - **Type checking:** `tsc --noEmit`, `mypy` or `pyright`, `cargo check`,
   `go build ./...`
+- **Clippy** for Rust projects
 - **Full test suite** with zero failures
 - **Code coverage** against the threshold in the constitution
 - **Format checks** for languages cpf does not format-check:

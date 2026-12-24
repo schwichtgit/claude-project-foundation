@@ -7,7 +7,7 @@
     ".gitignore"
   ],
   "tiers": {
-    "customizable": [".cpf/policy.json"],
+    "customizable": [".cpf/policy.json", ".prettierrc.json"],
     "overwrite": [
       ".cpf/scripts/hooks/pre-commit",
       ".cpf/scripts/hooks/commit-msg",
@@ -44,7 +44,6 @@
       ".github/ISSUE_TEMPLATE/config.yml",
       ".github/ISSUE_TEMPLATE/feature_request.yml",
       "Jenkinsfile",
-      ".prettierrc.json",
       "ci/github/repo-settings.md",
       "ci/github/CODEOWNERS.template",
       "ci/github/dependabot.yml",
@@ -64,6 +63,7 @@
       "README.md",
       ".gitignore",
       "init.sh",
+      ".cpf/gitlab.json",
       ".cpf/overrides/",
       ".cpf/upstream-cache/",
       ".cpf/pending/"

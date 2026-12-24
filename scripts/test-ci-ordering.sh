@@ -10,7 +10,9 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 #   other than success, skipped and cancelled included
 #   (test-ci-templates.sh runs its script with every result);
 # - the GitHub CI entry workflows have a concurrency group;
-# - GitLab lint jobs are interruptible and the release job is not.
+# - GitLab lint jobs are never interruptible on the default branch; in MRs
+#   commit-standards is, and checks at the current feature level (the safe
+#   one cannot tell MRs apart); the release job never is.
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
@@ -47,22 +49,44 @@ for f in .github/workflows/ci.yml \
     fi
 done
 
-# Both GitLab bases: the default one and the mise variant.
+# Both GitLab bases, the default one and the mise variant, at both levels.
 job_block() { awk -v j="$1:" '$0 == j {on=1; print; next} on && /^[a-z]/ {exit} on {print}' "$G"; }
 for G in .claude-plugin/scaffold/gitlab/ci/gitlab/gitlab-ci-base.yml \
-    .claude-plugin/scaffold/gitlab/ci/gitlab/gitlab-ci-base.mise.yml; do
-    n="${G##*/}"
+    .claude-plugin/scaffold/gitlab/ci/gitlab/gitlab-ci-base.mise.yml \
+    .claude-plugin/scaffold/gitlab-current/ci/gitlab/gitlab-ci-base.yml \
+    .claude-plugin/scaffold/gitlab-current/ci/gitlab/gitlab-ci-base.mise.yml; do
+    n="${G#.claude-plugin/scaffold/}"
+    n="${n%%/*}/${n##*/}"
     if [[ ! -f "$G" ]]; then
         fail "$n missing"
         continue
     fi
-    for job in checks commit-standards; do
-        if grep -q '^  interruptible: true' <<<"$(job_block "$job")"; then
-            pass "$n: $job is interruptible"
+    if grep -q '^  interruptible: true' <<<"$(job_block commit-standards)"; then
+        pass "$n: commit-standards (MRs only) is interruptible"
+    else
+        fail "$n: commit-standards is not interruptible"
+    fi
+    # On the default branch every commit's checks run to the end. At the
+    # current level superseded MR checks may stop.
+    block="$(job_block checks)"
+    if [[ "$n" == gitlab/* ]]; then
+        if grep -q '^  interruptible: false' <<<"$block" && ! grep -qE '^[^#]*interruptible: true' <<<"$block"; then
+            pass "$n: checks is never interruptible"
         else
-            fail "$n: $job is not interruptible"
+            fail "$n: checks can be cancelled on the default branch"
         fi
-    done
+        block=""
+    fi
+    # shellcheck disable=SC2016  # GitLab variables
+    if [[ -z "$block" ]]; then
+        :
+    elif grep -q '^  interruptible: false' <<<"$block" \
+        && [[ "$(grep -B 1 '^      interruptible: true' <<<"$block" | head -n 1)" == '    - if: $CI_MERGE_REQUEST_IID' ]] \
+        && [[ "$(grep -c 'interruptible: true' <<<"$block")" -eq 1 ]]; then
+        pass "$n: checks is interruptible only in MR pipelines"
+    else
+        fail "$n: checks can be cancelled on the default branch, or not in MRs"
+    fi
     block="$(job_block release)"
     if [[ -z "$block" ]]; then
         fail "$n: release job not found"

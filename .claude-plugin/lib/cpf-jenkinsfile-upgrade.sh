@@ -20,6 +20,9 @@
 #   1 = baseline and new differ (unified diff on stdout)
 #   2 = neither cache nor host exists (no baseline; caller should first-run)
 #
+# The CLI exits 4 when the directory of <host> does not exist or a path is
+# a directory; nothing is written then.
+#
 # The baseline selection prefers the cache (`.cpf/upstream-cache/Jenkinsfile`)
 # so host uncommenting stays invisible (see ADR-008). If the cache is absent,
 # the host copy is used as a one-time fallback and the cache is seeded on the
@@ -98,6 +101,17 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
 Usage: cpf-jenkinsfile-upgrade.sh $cmd <host> <cache> <new>
 USAGE
                 exit 2
+            fi
+            # <host> comes from "<project>/Jenkinsfile": an empty or wrong
+            # project directory must not lead to a write elsewhere.
+            # shellcheck source=cpf-project-dir.sh
+            # shellcheck disable=SC1091
+            source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/cpf-project-dir.sh"
+            [[ "$1" == */* ]] || set -- "./$1" "$2" "$3"
+            cpf_require_project_dir cpf-jenkinsfile-upgrade.sh "${1%/*}" || exit 4
+            if [[ -d "$1" || -d "$2" || ! -f "$3" ]]; then
+                echo "cpf-jenkinsfile-upgrade.sh: a path is a directory, or <new> does not exist" >&2
+                exit 4
             fi
             case "$cmd" in
                 diff) cpf_jf_diff "$@" ;;

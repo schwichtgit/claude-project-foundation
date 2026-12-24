@@ -24,6 +24,9 @@ BUNDLED_POLICY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/policy.json"
 VERIFY_HOOK="$REPO_ROOT/.claude-plugin/hooks/verify-quality.sh"
 SCAFFOLD_PROMPT="$REPO_ROOT/.claude-plugin/scaffold/common/prompts/coding-prompt.md"
 
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
+
 PASSED=0
 FAILED=0
 TOTAL=0
@@ -60,7 +63,7 @@ run_migrate() {
     (
         cd "$fix"
         env -u CLAUDE_PROJECT_DIR \
-            bash "$MIGRATE" --project-dir "$fix" "$@"
+            /bin/bash "$MIGRATE" --project-dir "$fix" "$@"
     )
 }
 
@@ -144,6 +147,9 @@ scripts/hooks/pre-commit
 scripts/hooks/commit-msg
 EOF
 cp "$FIX_INFER/.prettierignore" "$FIX_INFER/.prettierignore.orig"
+# The prettier config cpf projected; without it the project would count as
+# one with a style of its own.
+cp "$REPO_ROOT/.claude-plugin/scaffold/common/.prettierrc.json" "$FIX_INFER/"
 CPF_MIGRATE_ANSWER=infer run_migrate "$FIX_INFER" >/dev/null 2>&1
 
 if [[ -f "$FIX_INFER/.cpf/policy.json" ]]; then
@@ -190,7 +196,7 @@ echo "=== no answer: exit 4, not marked applied, recommendation ==="
 
 FIX_NOANS="$(make_fixture no-answer)"
 NOANS_RC=0
-NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || NOANS_RC=$?
+NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER /bin/bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || NOANS_RC=$?
 if [[ "$NOANS_RC" -eq 4 ]] && grep -qF 'Rerun with CPF_MIGRATE_ANSWER' <<<"$NOANS_OUT"; then
     pass "no answer and no TTY: exit 4 with rerun instructions"
 else
@@ -207,7 +213,7 @@ else
     fail "expected defaults recommendation: $NOANS_OUT"
 fi
 printf 'dist/\n' >"$FIX_NOANS/.prettierignore"
-NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || true
+NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER /bin/bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || true
 if grep -qF '(recommended: infer)' <<<"$NOANS_OUT"; then
     pass "existing .prettierignore: recommends infer"
 else
@@ -412,6 +418,77 @@ if git -C "$REPO_ROOT" rev-parse -q --verify refs/tags/v0.1.0-alpha.10 >/dev/nul
 else
     echo "SKIP: tag v0.1.0-alpha.10 not available (git fetch --tags)"
 fi
+
+# --- the files the migration writes ---
+echo ""
+echo "=== the migrated project passes its own gate ==="
+HAVE_NODE=1
+[[ -x "$REPO_ROOT/node_modules/.bin/prettier" ]] || HAVE_NODE=0
+[[ "$HAVE_NODE" -eq 1 || -z "${CI:-}" ]] || cpf_test_skip "node_modules missing; run npm ci"
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+for answer in defaults infer; do
+    for tf in none task; do
+        FIX_W="$(make_fixture "written-$answer-$tf")"
+        cp "$REPO_ROOT/.claude-plugin/scaffold/common/.prettierrc.json" "$FIX_W/"
+        # Lists of the length prettier keeps on one line, and one entry over.
+        printf 'a/\nb.json\n' >"$FIX_W/.prettierignore"
+        printf 'ignores:\n  - "%s"\n  - b\n' "$(printf 'x%.0s' {1..70})" >"$FIX_W/.markdownlint-cli2.yaml"
+        [[ "$tf" == none ]] || printf 'tasks:\n  lint:\n    cmds: [x]\n  test:\n    cmds: [x]\n' >"$FIX_W/Taskfile.yml"
+        rc=0
+        (umask 022 && CPF_MIGRATE_ANSWER="$answer" run_migrate "$FIX_W") >"$FIX_W/out.log" 2>&1 || rc=$?
+        label="$answer, orchestrator $tf"
+        if [[ "$rc" -eq 0 ]] && grep -qxF 0.1.0-alpha.12 "$FIX_W/.specforge-migrations-applied"; then
+            pass "$label: exit 0, recorded"
+        else
+            fail "$label: rc $rc: $(tail -n 2 "$FIX_W/out.log")"
+        fi
+        got="$(jq -r '.hooks["verify-quality"].orchestrator' "$FIX_W/.cpf/policy.json")"
+        if [[ "$got" == "$tf" ]]; then pass "$label: set"; else fail "$label: got $got"; fi
+        if [[ "$(mode_of "$FIX_W/.cpf/policy.json")" == 644 ]]; then
+            pass "$label: policy.json has the mode of a new file"
+        else
+            fail "$label: policy.json has mode $(mode_of "$FIX_W/.cpf/policy.json")"
+        fi
+        run_migrate "$FIX_W" --rerun-migration 0.1.0-alpha.12 >/dev/null 2>&1
+        if [[ "$(mode_of "$FIX_W/.specforge-migrations-applied")" == 6[0-7][04] \
+            && "$(mode_of "$FIX_W/.specforge-migrations-applied")" != 600 ]]; then
+            pass "$label: a rerun keeps the mode of .specforge-migrations-applied"
+        else
+            fail "$label: .specforge-migrations-applied has mode $(mode_of "$FIX_W/.specforge-migrations-applied")"
+        fi
+        [[ "$HAVE_NODE" -eq 1 ]] || continue
+        if "$REPO_ROOT/node_modules/.bin/prettier" --config "$FIX_W/.prettierrc.json" \
+            --check "$FIX_W/.cpf/policy.json" >/dev/null 2>&1; then
+            pass "$label: policy.json is prettier-clean"
+        else
+            fail "$label: policy.json fails the project's prettier gate"
+        fi
+    done
+done
+
+echo ""
+echo "=== the plugin root variable, and a missing project directory ==="
+FIX_ROOT="$(make_fixture plugin-root)"
+for root in "$REPO_ROOT" "$REPO_ROOT/.claude-plugin" "$WORKDIR/none"; do
+    rm -f "$FIX_ROOT/.specforge-migrations-applied"
+    rc=0
+    CLAUDE_PLUGIN_ROOT="$root" CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_ROOT" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        pass "CLAUDE_PLUGIN_ROOT=${root#"$REPO_ROOT"} does not matter"
+    else
+        fail "CLAUDE_PLUGIN_ROOT=$root: rc $rc"
+    fi
+done
+FIX_CWD="$(make_fixture cwd-project)"
+for d in "" "$WORKDIR/none"; do
+    rc=0
+    (cd "$FIX_CWD" && CPF_MIGRATE_ANSWER=defaults /bin/bash "$MIGRATE" --project-dir "$d") >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 2 && -z "$(ls -A "$FIX_CWD")" ]]; then
+        pass "--project-dir '${d#"$WORKDIR"/}': exit 2, the current directory is not used instead"
+    else
+        fail "--project-dir '$d': rc $rc, $(ls -A "$FIX_CWD")"
+    fi
+done
 
 echo ""
 echo "$PASSED of $TOTAL tests passed"

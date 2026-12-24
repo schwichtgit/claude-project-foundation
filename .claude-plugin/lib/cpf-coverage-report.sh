@@ -57,7 +57,7 @@ report() { # <policy key> <exts>
         < <(cpf_policy_list "$tool" exclude)
 
     local missed=""
-    while IFS= read -r f; do
+    while IFS= read -r -d '' f; do
         [[ -n "$f" && -f "$PROJECT_DIR/$f" ]] || continue
         [[ "$f" == .cpf/runtime/* ]] && continue
         ext="${f##*.}"
@@ -69,7 +69,7 @@ report() { # <policy key> <exts>
             continue
         fi
         missed+="$f"$'\n'
-    done < <(git -C "$PROJECT_DIR" ls-files)
+    done < <(git -C "$PROJECT_DIR" ls-files -z)
 
     if [[ -z "$missed" ]]; then
         echo "coverage: $tool covers every tracked file it can check (or excludes it)"

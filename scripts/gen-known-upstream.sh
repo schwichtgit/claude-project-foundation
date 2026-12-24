@@ -19,7 +19,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 TIERS=".claude-plugin/upgrade-tiers.json"
 OUT=".claude-plugin/lib/cpf-known-upstream.json"
-SCAFFOLD_DIRS=(common github gitlab jenkins)
+SCAFFOLD_DIRS=(common github gitlab gitlab-current jenkins)
 
 sha256_stdin() {
     if command -v sha256sum >/dev/null 2>&1; then
