@@ -1018,7 +1018,7 @@ new_server() { # <name>: sets SERVER, THEIRS, MINE
 trusted() { # <dir>: sets GOT (yes or no) and WHY
     # shellcheck disable=SC2016
     WHY="$(cd "$1" && bash -c '. "$1/lib/cpf-trigger.sh"; cpf_trigger_env && cpf_trigger_checkout . || exit 9
-        cpf_trigger_trusted && _cpf_tr_outer_ok && echo yes || echo "$CPF_TR_WHY"' _ "$RUNTIME_SRC" 2>&1)"
+        cpf_trigger_decide && echo yes || echo "$CPF_TR_WHY"' _ "$RUNTIME_SRC" 2>&1)"
     if [[ "$WHY" == yes ]]; then GOT=yes; else GOT=no; fi
 }
 # on <branch> [start]: a fresh branch in MINE
@@ -1224,6 +1224,143 @@ trusted "$MINE/.claude/worktrees/w"
 expect "with a changed pyproject.toml above: not trusted" "$GOT" no
 rm "$MINE/pyproject.toml" "$MINE/notes.txt"
 quiet git -C "$MINE" checkout -- base.txt
+W="$MINE/.claude/worktrees/w"
+echo '{"name": "x", "dependencies": {"a": "1.0.0"}}' >"$MINE/package.json"
+trusted "$W"
+expect "a dependency being added to package.json above: trusted" "$GOT" yes
+printf '%s\n' '{"name": "x", "\u0077orkspaces": [".claude/worktrees/*"]}' >"$MINE/package.json"
+trusted "$W"
+expect "a workspace being added there: not trusted" "$GOT" no
+printf '{"name": "x", "y": "\377", "workspaces": [".claude/worktrees/*"]}\n' >"$MINE/package.json"
+trusted "$W"
+expect "also on a line that is not valid text: not trusted" "$GOT" no
+rm "$MINE/package.json"
+printf '[project]\nname = "x"\ndependencies = ["uvicorn"]\n' >"$MINE/pyproject.toml"
+trusted "$W"
+expect "uvicorn being added to pyproject.toml above: trusted" "$GOT" yes
+rm "$MINE/pyproject.toml"
+mkdir -p "$MINE/.claude/worktrees"
+echo x >"$MINE/.claude/uv.toml"
+trusted "$W"
+expect "a uv.toml in a directory between: not trusted" "$GOT" no
+rm "$MINE/.claude/uv.toml"
+echo x >"$MINE/.YARNRC"
+trusted "$W"
+expect "in another letter case: not trusted" "$GOT" no
+rm "$MINE/.YARNRC"
+trusted "$W"
+expect "(control: trusted again)" "$GOT" yes
+# A directory that a branch made look like a bare repository: git finds no
+# checkout from there. And a worktree inside .git.
+quiet git -C "$THEIRS" switch -C evil3 main
+put "$THEIRS" .claude/worktrees/HEAD "feat: e3" "ref: refs/heads/main"
+put "$THEIRS" .claude/worktrees/objects/k "feat: e3"
+put "$THEIRS" .claude/worktrees/refs/k "feat: e3"
+quiet git -C "$THEIRS" push origin evil3
+git -C "$MINE" fetch -q
+quiet git -C "$MINE" switch -C outer origin/evil3
+trusted "$W"
+expect "a foreign branch that hides itself from git -C: not trusted" "$GOT" no
+quiet git -C "$MINE" worktree add --detach "$MINE/.git/wt/w" origin/main
+trusted "$MINE/.git/wt/w"
+expect "a worktree inside .git of a foreign checkout: not trusted" "$GOT" no
+# The hooks decide with the same function.
+if [[ "$(grep -c 'cpf_trigger_trusted' "$REPO_ROOT/.claude-plugin/hooks/toolchain-session.sh")" -eq 0 ]] \
+    && grep -q '^cpf_trigger_decide' "$REPO_ROOT/.claude-plugin/hooks/toolchain-session.sh"; then
+    pass "the session hook uses the whole decision"
+else
+    fail "the session hook decides on its own"
+fi
+quiet git -C "$MINE" switch -C outer origin/main
+
+# A pushed branch named HEAD, fetched by name, goes through origin/HEAD.
+quiet git -C "$SERVER" update-ref refs/heads/HEAD "$(git -C "$THEIRS" rev-parse evil3)"
+git clone -q "$SERVER" "$WORK/hd" 2>/dev/null
+[[ "$(git -C "$WORK/hd" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null)" == refs/remotes/origin/main ]] \
+    || quiet git -C "$WORK/hd" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+quiet git -C "$WORK/hd" fetch origin +refs/heads/HEAD:refs/remotes/origin/HEAD --no-tags
+quiet git -C "$WORK/hd" checkout -q --detach "$(git -C "$THEIRS" rev-parse evil3)"
+trusted "$WORK/hd"
+expect "a branch named HEAD, fetched by name: not trusted" "$GOT" no
+quiet git -C "$SERVER" update-ref -d refs/heads/HEAD
+# A shallow fetch hides what an own commit stands on.
+quiet git -C "$MINE" switch -C sh origin/evil3
+put "$MINE" sh "feat: on top"
+is no "an own commit on a foreign one"
+quiet git -C "$MINE" push origin sh
+quiet git -C "$MINE" fetch --depth=1 origin sh
+is no "also when a shallow fetch hides the foreign one"
+git clone -q --depth 1 "file://$SERVER" "$WORK/shallow"
+quiet git -C "$WORK/shallow" switch -c f
+put "$WORK/shallow" own "feat: own"
+trusted "$WORK/shallow"
+expect "own work in a shallow clone: trusted" "$GOT" yes
+# An expired reflog: the start of a rebase is gone, its commit remains.
+new_server ex
+quiet git -C "$THEIRS" switch -C evil4 main
+put "$THEIRS" c "feat: e4" theirs
+quiet git -C "$THEIRS" push origin evil4
+quiet git -C "$THEIRS" switch main
+put "$THEIRS" c "feat: c" main
+quiet git -C "$THEIRS" push origin main
+git -C "$MINE" fetch -q
+quiet git -C "$MINE" switch -c x4 origin/evil4
+quiet git -C "$MINE" rebase origin/main
+echo both >"$MINE/c"
+git -C "$MINE" add c
+git_commit "$MINE" "feat: resolved"
+quiet env GIT_EDITOR=true git -C "$MINE" rebase --continue
+is no "a foreign commit rebased with a conflict"
+quiet git -C "$MINE" switch -c y4
+quiet git -C "$MINE" branch -D x4
+quiet git -C "$MINE" update-ref -d refs/remotes/origin/evil4
+quiet git -C "$MINE" reflog expire --expire-unreachable=now --all
+is no "also when the start of the rebase has expired"
+if grep -q 'rebase (start)' "$MINE/.git/logs/HEAD"; then fail "(the start did not expire: the case proves nothing)"; fi
+# The same without a visible gap: main was pulled just before, or the rebase
+# was made in a linked worktree, whose reflog then begins with the commit.
+expired() { # <dir of the checkout>: rebases evil5, resolves with git commit, expires
+    quiet git -C "$1" rebase "$ONTO"
+    echo both >"$1/c"
+    git -C "$1" add c
+    git_commit "$1" "feat: resolved"
+    quiet env GIT_EDITOR=true git -C "$1" rebase --continue
+    quiet git -C "$1" switch -c "kept-$2"
+    quiet git -C "$MINE" branch -D "pr-$2"
+    quiet git -C "$MINE" update-ref -d refs/remotes/origin/evil5
+    quiet git -C "$MINE" reflog expire --expire-unreachable=now --all
+    trusted "$1"
+    if grep -q 'rebase (start)' "$(git -C "$1" rev-parse --absolute-git-dir)/logs/HEAD"; then GOT="(start still there)"; fi
+}
+for how in pull worktree; do
+    new_server "ex-$how"
+    quiet git -C "$THEIRS" switch -C evil5 main
+    put "$THEIRS" c "feat: e5" theirs
+    quiet git -C "$THEIRS" push origin evil5
+    quiet git -C "$THEIRS" switch main
+    put "$THEIRS" c "feat: c" main
+    quiet git -C "$THEIRS" push origin main
+    if [[ "$how" == pull ]]; then
+        quiet git -C "$MINE" switch main
+        quiet git -C "$MINE" pull
+        ONTO=main
+        quiet git -C "$MINE" switch -c pr-pull origin/evil5
+        expired "$MINE" pull
+    else
+        git -C "$MINE" fetch -q
+        ONTO=origin/main
+        quiet git -C "$MINE" worktree add -b pr-worktree "$WORK/ex-linked" origin/evil5
+        expired "$WORK/ex-linked" worktree
+    fi
+    expect "an expired rebase without a gap in the reflog ($how): not trusted" "$GOT" no
+done
+# An own commit without a message leaves an entry of another form.
+on em
+GIT_CONFIG_GLOBAL=/dev/null quiet git -C "$MINE" commit --allow-empty --allow-empty-message -m "" --no-verify
+quiet git -C "$MINE" switch -C em2 origin/main
+put "$MINE" em "feat: em"
+is yes "own work after a commit without a message"
+
 # Another name for the only remote.
 git clone -q -o upstream "$SERVER" "$WORK/pr-up"
 quiet git -C "$WORK/pr-up" switch -c f
@@ -1256,6 +1393,16 @@ if [[ "$MINE/.git/HEAD" -ef "$MINE/.git/head" ]]; then
     quiet git -C "$WORK/cs-mine2" checkout -q --detach "$evil"
     trusted "$WORK/cs-mine2"
     expect "a real fetch of Main ($(git -C "$WORK/cs-mine2" rev-parse --short origin/main)): not trusted" "$GOT" no
+    # Main was there first, at a commit that main reached too.
+    git clone -q "$SERVER" "$WORK/cs-mine3" 2>/dev/null
+    quiet git -C "$WORK/cs-mine3" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    if [[ "$(git -C "$WORK/cs-mine3" for-each-ref --format='%(refname)' refs/remotes/origin | grep -cix refs/remotes/origin/main)" -eq 2 ]]; then
+        quiet git -C "$WORK/cs-mine3" checkout -q --detach "$evil"
+        trusted "$WORK/cs-mine3"
+        expect "Main and main both known: not trusted" "$GOT" no
+    else
+        fail "(the clone does not know both names: the case proves nothing)"
+    fi
     # The same by hand, for a git that reports it in another way.
     quiet git -C "$MINE" update-ref -m "fetch: storing head" refs/remotes/origin/Main "$evil" ""
     [[ "$(git -C "$MINE" rev-parse origin/main)" == "$evil" ]] \

@@ -112,7 +112,7 @@ fi
 # shellcheck disable=SC2034  # read by cpf-trigger.sh
 CPF_TR_FROM="$CWD"
 # Not in a subshell: it says whether HEAD is trusted.
-cpf_trigger_trusted && CPF_TR_TRUSTED=yes || CPF_TR_TRUSTED=no
+cpf_trigger_decide && CPF_TR_TRUSTED=yes || CPF_TR_TRUSTED=no
 OUT="$(cpf_trigger_project session "$PROJECT_ROOT" "$RECORD" "$CPF_PROJECT_SUFFIX" "$RUNTIME" 2>/dev/null)" || true
 
 # Does git still run cpf's hooks? A hook manager may have replaced them.

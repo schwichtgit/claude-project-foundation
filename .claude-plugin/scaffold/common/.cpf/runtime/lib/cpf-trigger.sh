@@ -30,7 +30,8 @@
 #
 # A checkout inside another one (.claude/worktrees/<name>): uv, yarn, pnpm and
 # others also read configuration from the directories above. So the outer
-# HEAD must be trusted too, and those files there must not be changed.
+# HEAD must be trusted too, and those files there must not be changed. Not
+# seen: files that the outer .gitignore hides.
 #
 # Made here: the reflogs in the shared git dir say so (HEAD of every
 # checkout, and the local branches). Pushing changes neither reflogs nor
@@ -133,21 +134,28 @@ cpf_trigger_checkout() { # <dir>
 
 # --- is HEAD trusted? -------------------------------------------------------
 
-# Is <ref> there, under exactly this name? Where file names ignore case, the
-# file of a fetched "Main" is the one git reads for "main". Either its name
-# shows that, or, when it wrote over the file of "main", the reflog: an entry
-# that creates the ref a second time (a fetch says "storing head" there, and
-# "fast-forward" or "forced-update" for a branch it knows).
-_cpf_tr_ref_ok() { # <ref>
+# Is <ref>, the default branch of <remote>, there and really that branch? A
+# push cannot choose it, but a fetch can write another branch into it:
+# - a branch named HEAD (or head) through the symbolic ref <remote>/HEAD, whose
+#   reflog then has an entry of a fetch;
+# - where file names ignore case, a branch "Main" into the file of "main".
+#   Either its name shows that, or both names are known, or the reflog has an
+#   entry that creates the ref a second time ("storing head"; for a branch it
+#   knows, a fetch says "fast-forward" or "forced-update").
+_cpf_tr_ref_ok() { # <ref> <remote>
+    local logs="$CPF_TR_COMMON/logs" names
     git show-ref --verify -q "$1" 2>/dev/null || return 1
+    ! grep -qiE ': (storing head|fast-forward|forced-update)$' "$logs/refs/remotes/$2/HEAD" 2>/dev/null || return 1
     [[ "$CPF_TR_COMMON/HEAD" -ef "$CPF_TR_COMMON/head" ]] || return 0
+    names="$(git for-each-ref --format='%(refname)' "refs/remotes/$2" 2>/dev/null)" || return 1
+    [[ "$(grep -cixF -- "$1" <<<"$names")" -eq 1 ]] || return 1
     if [[ -e "$CPF_TR_COMMON/$1" ]]; then
         grep -qxF -- "$CPF_TR_COMMON/$1" <<<"$(find "$CPF_TR_COMMON/refs" -type f 2>/dev/null)" || return 1
-        [[ -f "$CPF_TR_COMMON/logs/$1" ]] || return 1
+        [[ -f "$logs/$1" ]] || return 1
     fi
     # As it came with the clone.
-    [[ -f "$CPF_TR_COMMON/logs/$1" ]] || return 0
-    awk 'NR > 1 && (/^0+ / || /: storing head$/) { bad = 1 } END { exit bad }' "$CPF_TR_COMMON/logs/$1"
+    [[ -f "$logs/$1" ]] || return 0
+    awk '(NR > 1 && /^0+ /) || (!/^0+ / && /: storing head$/) { bad = 1 } END { exit bad }' "$logs/$1"
 }
 
 # What the reflogs prove, one line each:
@@ -158,19 +166,30 @@ _cpf_tr_ref_ok() { # <ref>
 _cpf_tr_proofs() {
     find "$CPF_TR_COMMON/logs/HEAD" "$CPF_TR_COMMON/logs/refs/heads" "$CPF_TR_COMMON"/worktrees/*/logs/HEAD \
         -type f -exec awk '
-        FNR == 1 { rebasing = 0; n = 0 }
+        # What commit entries prove is held back until it is clear that they
+        # were not made in a rebase whose start has expired.
+        function flush() { printf "%s", held; held = "" }
+        FNR == 1 { flush(); rebasing = 0; n = 0; gap = 0; last = "" }
         {
             tab = index($0, "\t")
             if (!tab) next
             msg = substr($0, tab + 1)
             nf = split(substr($0, 1, tab - 1), f, " ")
             old = f[1]; new = f[2]; time = f[nf - 1]
+            # Entries are missing here: what follows may belong to such a rebase.
+            if (last != "" && old != last) { gap = 1; rebasing = 0 }
+            last = new
             colon = index(msg, ": ")
             if (!colon) next
             act = substr(msg, 1, colon - 1); rest = substr(msg, colon + 2)
             step = ""
             if (act ~ /^(rebase|pull)( .*)? \([a-z]+\)$/) { step = act; sub(/^.*\(/, "", step); sub(/\)$/, "", step) }
         }
+        act == "checkout" || step == "start" { gap = 0; flush() }
+        # A step of a rebase without its start: the commits before it, too.
+        step != "" && step != "start" && !rebasing \
+            && !(step == "finish" && rest ~ /^refs\/heads\/[^ ]+ onto [0-9a-f]+$/) { held = "" }
+        gap && step == "" { next }
         step == "start" { rebasing = 1; n = 0; next }
         step == "abort" { rebasing = 0; next }
         step == "finish" {
@@ -191,9 +210,10 @@ _cpf_tr_proofs() {
                 || (act ~ /^(cherry-pick|revert)$/ && rest != "fast-forward")) copy[++n] = new
             next
         }
-        act == "commit (amend)" { print "amend", new, old; next }
-        act ~ /^commit( \((initial|merge|cherry-pick)\))?$/ { print "made", new; next }
-        act ~ /^(cherry-pick|revert)$/ && rest != "fast-forward" { print "made", new, time }' {} + 2>/dev/null
+        act == "commit (amend)" { held = held "amend " new " " old "\n"; next }
+        act ~ /^commit( \((initial|merge|cherry-pick)\))?$/ { held = held "made " new "\n"; next }
+        act ~ /^(cherry-pick|revert)$/ && rest != "fast-forward" { print "made", new, time }
+        END { flush() }' {} + 2>/dev/null
 }
 
 # Return 0 when CPF_TR_HEAD is trusted, else 1 with CPF_TR_WHY.
@@ -208,10 +228,10 @@ cpf_trigger_trusted() {
         def="$(git symbolic-ref -q "refs/remotes/$remote/HEAD" 2>/dev/null)" || def=""
         if [[ "$def" != "refs/remotes/$remote/"?* ]]; then
             hint=" (the default branch is not known here: git remote set-head $remote --auto)"
-        elif _cpf_tr_ref_ok "$def"; then
+        elif _cpf_tr_ref_ok "$def" "$remote"; then
             base+=("^$def")
         else
-            hint=" (${def#refs/remotes/} is missing, or a branch whose name differs only in case wrote over it)"
+            hint=" (${def#refs/remotes/} cannot be relied on: it is missing, or a fetch wrote another branch into it)"
         fi
     fi
     if [[ -f "$CPF_TR_COMMON/cpf-toolchain-synced" ]]; then
@@ -228,6 +248,10 @@ cpf_trigger_trusted() {
         return 1
     fi
     proofs="$(_cpf_tr_proofs)"
+    # git does not know the parents of a commit at the edge of a shallow
+    # clone, so nothing can be said about what it stands on.
+    [[ ! -f "$CPF_TR_COMMON/shallow" ]] || proofs="$(awk 'NR == FNR { edge[$1] = 1; next }
+        !($2 in edge)' "$CPF_TR_COMMON/shallow" - <<<"$proofs")"
     # The commits that were amended or rebased are not in the list: add their
     # history until nothing is missing.
     tips="$CPF_TR_HEAD"
@@ -310,37 +334,74 @@ _cpf_tr_keep() { # <commit>
     grep -qxF -- "$1" "$file" 2>/dev/null || printf '%s\n' "$1" >>"$file" 2>/dev/null || true
 }
 
-# What package managers read from the directories above a project.
-_CPF_TR_OUTER_FILES=(package.json .npmrc pnpm-workspace.yaml .pnpmfile.cjs .yarnrc .yarnrc.yml yarn.lock pnpm-lock.yaml
-    bunfig.toml pyproject.toml uv.toml uv.lock .python-version .python-versions .venv '.yarn/**' .corepack.env
-    'mise*.toml' '.mise*.toml' .tool-versions)
+# What package managers read from the directories above a project. In
+# package.json and pyproject.toml only a workspace matters, or a tool version:
+# adding a dependency there must not stop the worktrees below.
+_CPF_TR_OUTER_FILES=(.npmrc pnpm-workspace.yaml package.yaml package.json5 '.pnpmfile.*' '.yarnrc*' bunfig.toml uv.toml .python-version .python-versions
+    .venv '.venv/**' '.yarn/**' .corepack.env 'mise*.toml' '.mise*.toml' .tool-versions .gitignore)
+_cpf_tr_outer_changed() { # <top> <directory below it, with a / at the end>...
+    local top="$1" dir f out specs=()
+    shift
+    for dir in "$@"; do
+        for f in "${_CPF_TR_OUTER_FILES[@]}"; do specs+=(":(top,glob,icase)$dir$f"); done
+    done
+    out="$(git -C "$top" status --porcelain --untracked-files=all --ignore-submodules=all -- "${specs[@]}" 2>/dev/null)" || return 0
+    [[ -z "$out" ]] || return 0
+    for dir in "$@"; do
+        for f in package.json pyproject.toml; do
+            out="$(git -C "$top" status --porcelain --untracked-files=all -- ":(top,glob,icase)$dir$f" 2>/dev/null)" || return 0
+            [[ -n "$out" && -e "$top/$dir$f" ]] || continue
+            [[ -f "$top/$dir$f" && ! -L "$top/$dir$f" ]] || return 0
+            # A backslash can spell any of the names; in the C locale, for
+            # grep skips a line that is not valid text.
+            ! LC_ALL=C grep -qiE 'workspaces|packageManager|devEngines|"pnpm"|(^|[^a-z0-9_-])uv([^a-z0-9_-]|$)|[\\]' "$top/$dir$f" || return 0
+        done
+    done
+    return 1
+}
 
 # Return 0 when no other checkout is around this one, or each is trusted, else
-# 1 with CPF_TR_WHY.
+# 1 with CPF_TR_WHY. Every directory up to / is looked at: where git finds no
+# checkout (inside a .git, or in a directory a branch made look like a bare
+# repository), the next one up decides.
 _cpf_tr_outer_ok() {
-    local dir="$CPF_TR_TOP" top why head="$CPF_TR_HEAD" common="$CPF_TR_COMMON"
-    for _ in 1 2 3 4 5 6 7 8; do
-        dir="${dir%/*}"
-        [[ -n "$dir" ]] || return 0
-        top="$(git -C "$dir" rev-parse --path-format=absolute --show-toplevel 2>/dev/null)" || return 0
-        [[ -n "$top" ]] || return 0
+    local dir="$CPF_TR_TOP" top why head="$CPF_TR_HEAD" common="$CPF_TR_COMMON" between=() d rel
+    while dir="${dir%/*}" && [[ -n "$dir" ]]; do
+        between+=("$dir")
+        top="$(git -C "$dir" rev-parse --path-format=absolute --show-toplevel 2>/dev/null)" || top=""
+        [[ -n "$top" ]] || continue
+        # All directories from there to here, also those git refused.
+        while [[ "$dir" != "$top" && "$dir" == "$top"/* ]]; do
+            dir="${dir%/*}"
+            between+=("$dir")
+        done
+        rel=()
+        for d in "${between[@]}"; do
+            d="${d#"$top"}"
+            d="${d#/}"
+            rel+=("${d:+$d/}")
+        done
+        between=()
         why="$(
             cpf_trigger_checkout "$top" || { echo "git cannot read it"; exit 0; }
             # The same commit of the same repository has been decided.
             if [[ "$CPF_TR_HEAD" != "$head" || ! "$CPF_TR_COMMON" -ef "$common" ]]; then
                 cpf_trigger_trusted || { echo "$CPF_TR_WHY"; exit 0; }
             fi
-            out="$(git status --porcelain --untracked-files=all --ignore-submodules=all \
-                -- "${_CPF_TR_OUTER_FILES[@]/#/:(top,glob)}" 2>/dev/null)" || out="?"
-            [[ -z "$out" ]] || echo "it has uncommitted changes to files that package managers read"
+            ! _cpf_tr_outer_changed "$top" "${rel[@]}" \
+                || echo "it has uncommitted changes to files that package managers read"
         )"
         if [[ -n "$why" ]]; then
             CPF_TR_WHY="the checkout around this one ($top) is not trusted: $why"
             return 1
         fi
-        dir="$top"
     done
     return 0
+}
+
+# The decision, for every caller: may this checkout sync by itself?
+cpf_trigger_decide() {
+    cpf_trigger_trusted && _cpf_tr_outer_ok
 }
 
 # Does this checkout hold changes that no commit has? An error counts. The
@@ -427,7 +488,7 @@ cpf_trigger_project() { # <new|switch|session> <project root> <record> <suffix> 
     [[ -f "$5/pins.sh" && -f "$5/lib/cpf-toolchain.sh" ]] || return 0
     if [[ -z "$CPF_TR_TRUSTED" ]]; then
         CPF_TR_TRUSTED=yes
-        { cpf_trigger_trusted && _cpf_tr_outer_ok; } || CPF_TR_TRUSTED=no
+        cpf_trigger_decide || CPF_TR_TRUSTED=no
     fi
     if [[ "$CPF_TR_TRUSTED" == yes ]]; then
         if [[ -n "$3" ]] && ! _cpf_tr_runtime_ok "$root" "$3"; then
