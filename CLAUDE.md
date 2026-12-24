@@ -12,7 +12,8 @@ cpf is a Claude Code plugin with two parts:
 
 It is in maintenance and being sunset in favor of
 [spec-gates](https://github.com/schwichtgit/spec-gates): only critical
-and security fixes. No runtime dependencies beyond bash, git, and jq.
+and security fixes. 0.1.0-alpha.15 is the exception; it carries the
+toolchain, mise and GitLab work. No runtime dependencies beyond bash, git, and jq.
 
 ## Layout
 
@@ -25,7 +26,10 @@ and security fixes. No runtime dependencies beyond bash, git, and jq.
   - `scaffold/` (projected into host projects).
 - `.claude-plugin/scaffold/common/.cpf/runtime/` -- the checks runtime:
   - `verify.sh --boundary agent|git|ci [--staged]` runs every check;
-  - `commit-check.sh` holds the commit and PR rules.
+  - `commit-check.sh` holds the commit and PR rules;
+  - `pins.sh` reports pins and keeps each worktree's tools in sync
+    (`status`, `ensure`, `wait`, `check`, `report`);
+  - `lib/cpf-secrets.sh` holds the secret rules.
 
   Plugin hooks, the git hooks (`scaffold/common/.cpf/scripts/hooks/`),
   and every CI template only call it. **The runtime must never
@@ -54,6 +58,7 @@ npm ci                 # pinned prettier + markdownlint-cli2
 npm run lint           # pin/config drift checks, then runtime --boundary ci
 npm run format         # prettier/markdownlint fixes over policy file sets
 for t in scripts/test-*.sh; do bash "$t" || echo "FAIL $t"; done
+bash scripts/gen-gitlab-levels.sh    # after changing a GitLab base (scaffold/gitlab)
 bash scripts/gen-known-upstream.sh   # after changing a managed scaffold file
 ```
 
@@ -66,6 +71,7 @@ bash scripts/gen-known-upstream.sh   # after changing a managed scaffold file
     `validate-pr` (Bash);
   - PostToolUse: `post-edit`;
   - Stop: `format-changed`, then `verify-quality`;
+  - SessionStart, SubagentStart, CwdChanged: `toolchain-session`;
   - UserPromptSubmit: `check-upgrade`.
 - `verify-quality` and `validate-pr` run the project's
   `.cpf/runtime/` (the bundled copy if the project has none).

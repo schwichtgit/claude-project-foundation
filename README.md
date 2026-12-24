@@ -14,7 +14,8 @@ cpf is being sunset. Its successor is
 one-policy, every-boundary design.
 
 - Existing projects can stay on the latest cpf release; only critical
-  and security fixes land here.
+  and security fixes land here. 0.1.0-alpha.15 is the exception: it adds
+  the pinned toolchain for every worktree and mise and GitLab support.
 - New projects should start with spec-gates.
 
 ## Install
@@ -101,7 +102,7 @@ files, format files on save, and point out a pending upgrade.
 | `.prettierignore`, `.markdownlint-cli2.yaml`, `.cpf/shellcheck-excludes.txt` | generated | from the policy (markdownlint: only `ignores:`)                |
 | `.cpf/overrides/<path>`                                                      | project   | replaces a plugin-provided template or prompt                  |
 | `.cpf/upstream-cache/`, `.cpf/pending/`                                      | cpf       | upgrade baselines; upstream versions of files you edited       |
-| `.cpf/kept-files.txt`                                                        | cpf       | files you kept instead of a new version; commit it             |
+| `.cpf/kept-files.txt`                                                        | cpf       | files you kept, and suggestions you declined; commit it        |
 
 Put project-specific CI jobs in the host file (`ci.yml`,
 `.gitlab-ci.yml`, or the Jenkinsfile below its project marker), not in

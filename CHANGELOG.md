@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Anthropic token formats, PEM and PGP private keys, and more names
   (`SECRET_KEY`, `apiKey`, `passwd`, typed declarations). The credential
   rule judges the value: words, labels, message keys, URLs and paths pass,
-  and so do other names such as `tokenizer` or `secretName`.
+  and so do other names such as `tokenizer` or `secretName` and values such
+  as `test-token-12345`.
 - Pinned toolchain per worktree and branch. cpf checks in milliseconds
   whether the installed tools match the project's pins; Stop and commit
   fail with the one command to run when they do not.
@@ -40,11 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     those that hold linters. Pin files that change during a sync leave the
     toolchain stale. A stopped `ensure` stops its install, and a lock left
     by a dead process never blocks.
-  - Automatic syncs of a commit nobody has vetted run only when nothing in
-    the checkout is known to be able to run code, and then without install
-    scripts, builds or hooks. Yarn 2 or later and projects with a `prepare`
-    script need `pins.sh ensure`; pnpm, yarn 1 and bun projects need it
-    once. The hooks run a project's `.cpf/runtime/` only when it matches
+  - Automatic syncs run only when every commit that is not on the default
+    branch was made in this repository, by its reflogs, or was synced here
+    before. For any other branch, or with uncommitted changes, cpf prints
+    one line with the reason and `pins.sh ensure`, and runs nothing of the
+    checkout. The hooks run a project's `.cpf/runtime/` only when it matches
     the copy `install-hooks.sh` recorded.
 - Optional mise support. When the project root has `mise.toml` or
   `.mise.toml`, the tools it pins run as the mise copy in every check at
@@ -164,7 +165,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a top-level `image:` in the project's file. Upgrade offers to put
   the image into that file when jobs of the project relied on it.
 - A file you keep during an upgrade is listed by every upgrade and by doctor
-  until it is merged. The record is `.cpf/kept-files.txt`.
+  until it is merged. The record is `.cpf/kept-files.txt`. For the files
+  that upgrade only suggests, a "no" holds until their template changes.
+- cpf's own files in a project (`.cpf/runtime`, `scripts`, `upstream-cache`,
+  `pending`) are never linted or formatted. A script of your own belongs
+  outside these directories.
 - GitLab: cpf picks the CI base by the version of the project's GitLab.
   - 16.10 or later gets the `current` level, where a newer push also
     cancels the running checks of a merge request. Every other version from
@@ -227,8 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `cd / && sh -c '...'`, `find` deleting from a system directory or home,
     brace and wildcard forms of `rm` targets, and `git rebase --exec` are
     caught. So are commands that reach a shell through a printf format, a
-    group, `<( )`, `>( )`, an escaped heredoc, tmux, screen, systemd-run or
-    `npm exec -c`.
+    group, `<( )`, `>( )`, an escaped heredoc, tmux, screen, systemd-run,
+    `npx -c` or `npm exec -c`.
   - Quotes inside `"${...}"` are read as bash, zsh and POSIX shells each do.
   - A command that ends inside an open quote or group is judged line by
     line.
@@ -251,7 +256,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version. They run from the project root and format only files that the
   policy's include and exclude select: with the default policy no longer
   `.ts`, `.js`, `.css` or `.html`. Ignored files, symlinks,
-  `node_modules/` and files outside the project are left alone.
+  `node_modules/` and files outside the project are left alone. A policy
+  without an `include` for prettier turns it off.
 - `verify.sh` reports an unpinned linter as a warning at every boundary
   instead of a note. Warnings never block a stop, a commit, or CI.
 - A declared pin that is not honored is a broken pin, distinct from no
@@ -289,9 +295,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A shellcheck version in `.tool-versions` must be `X.Y.Z`. A path in it
   could run a program from the checkout, also in an automatic sync of a
   branch nobody had reviewed.
-- Automatic toolchain syncs refuse pin files that point at other files of
-  the checkout and committed or symlinked `node_modules` and `.venv`, and
-  run no linter or `PATH` entry from the checkout.
+- Automatic toolchain syncs decide with git alone whether a branch is
+  trusted, before any tool runs that could read or be part of the checkout.
 - The pre-commit secret scan skipped files with a space or a non-ASCII
   character in their name, and renamed files. It covers them now, and a
   file it cannot read blocks the commit.
@@ -337,6 +342,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hooks; doctor and the session start show it.
 - A project below the top of the repository stayed "stale" for good and
   could not commit. One repository can hold several cpf projects.
+- A plain hook that `install-hooks.sh` had chained in a committed hooks
+  directory stays active, and the script exits 3 when no hook runs.
+- The toolchain check is right for yarn 1 peer dependencies, npm packages
+  that are also optional, and yarn 4 without `node_modules`.
 - A dependency missing from the lockfile read as "current" (npm workspaces,
   pnpm), and any edit of `package.json` as stale (yarn, bun).
 - A partly staged commit downloaded Git LFS files. They are not linted any
@@ -453,6 +462,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upgrade relays the question. It recommends `infer` when the project
   has lint configs, since `defaults` does not carry over their excludes.
   Reported by a CPF downstream project.
+- New and upgraded projects failed their first commit and CI when their
+  shellcheck was not the version cpf is developed with.
+- An upgrade from alpha.10 to alpha.14 that kept an edited `pre-commit`
+  could not be committed.
 - The policy migration stopped halfway with the bash of macOS (3.2), and the
   policy it wrote failed the project's own prettier gate.
 - The commands of `/cpf:specforge` relied on environment variables that
@@ -528,7 +541,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub with a merge queue: add `merge_group:` under `on:` in `ci.yml`.
 - If upgrade lists ignore entries that the policy lacks, add them to the
   policy or confirm dropping them.
-- Automatic toolchain syncs start again after one `pins.sh ensure` by hand.
+- Automatic toolchain syncs need the hooks of this version: rerun
+  `install-hooks.sh`.
 - `.cpf/scripts/install-hooks.sh` writes `.git/hooks`, which every
   worktree of the repository shares. Run it after the upgrade is merged,
   or other worktrees' branches get hooks that need `.cpf/runtime/`.
