@@ -849,7 +849,7 @@ printf 'module x\n' >"$P/go.mod"
 printf 'package x\n' >"$P/x.go"
 git -C "$P" add -A
 verify ci
-want "Go files without go fail, never silent" 2 "gofmt not found" "go not found" "the job's image needs the tool" "mise"
+want "Go files without go fail, never silent" 2 "gofmt not found" "go not found" "what a mise config pins: add the tool there" "mise"
 
 echo ""
 echo "=== 13. more files than one command line holds ==="
@@ -1263,7 +1263,7 @@ whole_case "go.mod" "go" 'echo "go 1.21" >>app/go.mod' agent
 whole_case "a changed Go file" "" 'echo "// x" >>app/x.go'
 whole_case "a deleted Go file, and nothing else" "go" 'rm app/x.go' agent
 whole_case "a deleted config, and nothing else" "eslint" 'rm app/eslint.config.js; echo "[]" >eslint.config.js; git add -A; git rm -q -f app/x.md'
-whole_case "mise.toml" "go markdownlint prettier ruff shellcheck" 'echo "[tools]" >mise.toml'
+whole_case "mise.toml" "eslint go markdownlint prettier ruff shellcheck" 'echo "[tools]" >mise.toml'
 whole_case "policy: a section" "yaml" 'jq ".hooks.yaml.exclude = [\"z/**\"]" .cpf/policy.json >t && mv t .cpf/policy.json' agent
 whole_case "policy: the default severity" "eslint go markdownlint prettier ruff shellcheck yaml" \
     'jq ".hooks[\"verify-quality\"].severity = \"warning\"" .cpf/policy.json >t && mv t .cpf/policy.json'
@@ -1302,6 +1302,377 @@ git -C "$WORK/outer" add -A
 verify git --staged
 want "a config above the project counts, one beside it does not" 2 "../.shellcheckrc differs from HEAD: shellcheck" "a.sh"
 not_in_out "and nothing else is widened" "prettier checks"
+
+echo ""
+echo "=== third review: what is linted, and with which configuration ==="
+# 7: a commit check runs no Git LFS filter, and lints no LFS file.
+new_project lfs '{"prettier": {"include": ["**/*.md", "**/*.json"], "exclude": [".cpf/**"], "severity": "error"}, '"$OFF"'}'
+prettier_stub
+git -C "$P" config filter.lfs.clean cat
+git -C "$P" config filter.lfs.smudge "sh -c 'echo x >>\"$WORK/smudged\"; exit 1'"
+git -C "$P" config filter.lfs.required true
+printf '*.bin filter=lfs\ndata/*.json filter=lfs\n' >"$P/.gitattributes"
+mkdir "$P/data"
+echo pointer >"$P/big.bin"
+echo UNFORMATTED >"$P/data/a.json"
+git -C "$P" add -A
+git -C "$P" commit -q --no-verify -m "chore: lfs"
+echo fine >"$P/a.md"
+echo UNFORMATTED again >"$P/data/a.json"
+git -C "$P" add -A
+echo untracked >"$P/untracked.txt"
+verify git --staged
+want "a partly staged commit with LFS files is checked" 0 "Prettier (1 file(s))" "1 Git LFS file(s) are not checked"
+if [[ -e "$WORK/smudged" ]]; then fail "the LFS filter ran"; else pass "without running the LFS filter"; fi
+verify ci
+want "ci: an LFS file, which can be a pointer there, is not linted" 0 "2 Git LFS file(s) are not checked"
+
+# 10: links to directories.
+new_project links '{"verify-quality": {"severity": "error", "orchestrator": "none"}}'
+stub "$BIN/npm" <<<'exit 1'
+mkdir "$WORK/store"
+echo '{"scripts": {"test": "x"}}' >"$WORK/store/package.json"
+ln -s "$WORK/store" "$P/result"
+echo result >>"$P/.gitignore"
+verify agent
+want "a link that git ignores is not walked" 0
+ln -s "$WORK/store" "$P/other"
+verify agent
+want "nor one that leaves the repository" 0
+mkdir -p "$P/pkgs/real"
+echo '{"scripts": {"test": "x"}}' >"$P/pkgs/real/package.json"
+ln -s pkgs/real "$P/inside"
+verify agent
+want "a link to a directory of the repository is" 2 "FAIL: Tests (inside)"
+rm "$BIN/npm"
+
+# 11: diff.relative prints names without the project's directory.
+new_project relative "{$OFF}"
+mkdir -p "$WORK/relrepo/app"
+cp -R "$P/.cpf" "$WORK/relrepo/app/"
+P="$WORK/relrepo/app"
+git init -q -b feat "$WORK/relrepo"
+printf '%s' "$GOOD_SH" >"$P/a.sh"
+git -C "$WORK/relrepo" add -A
+git -C "$WORK/relrepo" commit -q -m "chore: base"
+git -C "$WORK/relrepo" config diff.relative true
+printf '%s' "$BAD_SH" >"$P/a.sh"
+git -C "$P" add -A
+verify git --staged
+want "diff.relative = true in a subproject hides no staged file" 2 "a.sh"
+
+# 13: prettier passes over a file without parsing it.
+stub "$WORK/nopy13/python3" <<<'exit 1'
+pragma_prettier() { # as prettier: requirePragma skips unless overridden
+    stub "$P/node_modules/.bin/prettier" <<'EOF'
+skip=2
+for a in "$@"; do case "$a" in --no-require-pragma | --no-check-ignore-pragma) skip=$((skip - 1)) ;; esac; done
+[[ "$skip" -eq 0 ]] || exit 0
+for f in "$@"; do
+    case "$f" in *.yml) ! grep -q BROKEN "$f" || { echo "$f: SyntaxError"; exit 2; } ;; esac
+done
+EOF
+}
+for conf in '.prettierrc {"requirePragma":true}' '.prettierrc.js module.exports={}' '.prettierrc "@org/shared"' \
+    'package.json {"prettier":"@org/shared"}' '.prettierrc.yaml checkIgnorePragma:true'; do
+    new_project "pragma" '{"prettier": {"include": ["**/*.yml"], "severity": "error"}, '"$OFF"'}'
+    pragma_prettier
+    printf '%s\n' "${conf#* }" >"$P/${conf%% *}"
+    echo 'a: BROKEN' >"$P/a.yml"
+    git -C "$P" add -A
+    TEST_PATH="$WORK/nopy13:$SYS_PATH" verify git --staged
+    want "broken YAML is found with $conf" 2 "FAIL: YAML syntax"
+    rm -rf "${P:?}"
+done
+
+# 14: a configuration above the repository.
+UP="$WORK/up"
+mkdir -p "$UP"
+new_project up/p '{"prettier": {"include": ["**/*.md"], "severity": "error"}, '"$OFF"'}'
+stub "$P/node_modules/.bin/prettier" <<'EOF'
+# The nearest .prettierrc decides, as in prettier: "bad" fails.
+conf=""
+files=()
+rc=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in --check) ;; --config) conf="$2"; shift ;; *) files+=("$1") ;; esac
+    shift
+done
+for f in "${files[@]}"; do
+    c="$conf"
+    d="$(cd "$(dirname "$f")" && pwd -P)"
+    while [[ -z "$c" && -n "$d" ]]; do
+        [[ ! -f "$d/.prettierrc" ]] || c="$d/.prettierrc"
+        d="${d%/*}"
+    done
+    [[ -z "$c" ]] || ! grep -q bad "$c" || { echo "$f"; rc=1; }
+done
+exit "$rc"
+EOF
+echo bad >"$UP/.prettierrc"
+mkdir "$P/own"
+echo x >"$P/a.md"
+echo x >"$P/own/b.md"
+echo '{}' >"$P/own/.prettierrc"
+git -C "$P" add -A
+three=""
+verify agent
+three+="$RC"
+verify git --staged
+three+="$RC"
+echo x >"$P/untracked.txt"
+verify git --staged
+three+="$RC"
+rm "$P/untracked.txt"
+verify ci
+three+="$RC"
+if [[ "$three" == 0000 ]]; then
+    pass "a .prettierrc above the repository counts at no boundary"
+else
+    fail "a .prettierrc above the repository: agent, git, git in a copy, ci gave $three" "$OUT"
+fi
+echo bad >"$P/own/.prettierrc"
+git -C "$P" add -A
+three=""
+verify agent
+three+="$RC"
+verify git --staged
+three+="$RC"
+verify ci
+three+="$RC"
+if [[ "$three" == 222 && "$OUT" == *"own/b.md"* && "$OUT" != *"| a.md"* ]]; then
+    pass "one inside it does, everywhere"
+else
+    fail "a .prettierrc inside: $three" "$OUT"
+fi
+# The real shellcheck, which also reads ~/.shellcheckrc (HOME is this
+# suite's).
+new_project up/sc "{$OFF}"
+printf '%s' "$BAD_SH" >"$P/a.sh"
+git -C "$P" add -A
+echo 'disable=SC2086' >"$UP/.shellcheckrc"
+three=""
+verify agent
+three+="$RC"
+verify git --staged
+three+="$RC"
+verify ci
+three+="$RC"
+rm "$UP/.shellcheckrc"
+echo 'disable=SC2086' >"$WORK/home/.shellcheckrc"
+verify ci
+three+="$RC"
+rm "$WORK/home/.shellcheckrc"
+if [[ "$three" == 2222 ]]; then
+    pass "a .shellcheckrc above the repository or in the home directory hides nothing"
+else
+    fail "a .shellcheckrc outside: $three" "$OUT"
+fi
+
+# 8: a service with settings of its own, and ruff at the root.
+ruff_stub() { # logs its subcommand; a file holding BAD fails
+    stub "$P/.venv/bin/ruff" <<'EOF'
+echo "$1" >>"${CPF_TEST_LOG:-/dev/null}"
+rc=0
+for f in "$@"; do
+    [[ ! -f "$f" ]] || ! grep -q BAD "$f" || { echo "$f: BAD"; rc=1; }
+done
+exit "$rc"
+EOF
+}
+new_project rootruff "{$OFF}"
+ruff_stub
+printf '[tool.ruff]\n' >"$P/pyproject.toml"
+mkdir -p "$P/packages/api"
+printf '[tool.ruff]\nextend = "../../pyproject.toml"\n' >"$P/packages/api/pyproject.toml"
+echo 'x = 1' >"$P/packages/api/a.py"
+git -C "$P" add -A
+verify git --staged
+want "a service with its own [tool.ruff] uses the ruff at the root" 0 "PASS: Ruff lint (packages/api)"
+rm "$P/.venv/bin/ruff"
+verify ci
+want "without a copy anywhere it is reported missing" 2 "Ruff lint (packages/api): ruff not found"
+printf '[tool.ruff]\n[tool.cpf.hooks]\nskip = ["ruff"]\n' >"$P/pyproject.toml"
+verify ci
+want "an opt-out at the root does not hide a service that uses ruff" 2 "Ruff lint (packages/api): ruff not found"
+
+# What helps depends on where the job runs.
+printf '[tool.ruff]\n' >"$P/pyproject.toml"
+for where in GITHUB_ACTIONS=true GITLAB_CI=true JENKINS_URL=x; do
+    RC=0
+    OUT="$(cd "$P" && env -u GITHUB_ACTIONS -u GITLAB_CI -u JENKINS_URL "$where" PATH="$SYS_PATH" CLAUDE_PROJECT_DIR="$P" \
+        "$BASH" .cpf/runtime/verify.sh --boundary ci 2>&1)" || RC=$?
+    case "$where" in
+        GITHUB*) want "GitHub: a lockfile or mise" 2 "what a mise config pins: add the tool there, or set hooks" ;;
+        GITLAB*) want "GitLab: also a step of one's own" 2 "step of your own before the checks (ci/gitlab/gitlab-ci-guide.md)" ;;
+        *) want "Jenkins: also a stage of one's own" 2 "stage of your own before Lint (ci/jenkins/jenkinsfile-guide.md)" ;;
+    esac
+done
+
+# 17: many services, one run of ruff.
+new_project services "{$OFF}"
+ruff_stub
+printf '[tool.ruff]\n' >"$P/pyproject.toml"
+for ((i = 1; i <= 12; i++)); do
+    mkdir -p "$P/s/$i"
+    printf '[project]\nname = "s%s"\n' "$i" >"$P/s/$i/pyproject.toml"
+    echo 'x = 1' >"$P/s/$i/a.py"
+done
+git -C "$P" add -A
+export CPF_TEST_LOG="$WORK/ruff.log"
+: >"$CPF_TEST_LOG"
+verify ci
+want "12 services below one ruff pass" 0 "PASS: Ruff lint (12 projects)" "PASS: Ruff format (12 projects)"
+runs="$(grep -c . "$CPF_TEST_LOG")"
+if [[ "$runs" -eq 2 ]]; then pass "in two runs of ruff, not 24"; else fail "ruff ran $runs times"; fi
+echo BAD >"$P/s/7/a.py"
+verify ci
+want "and a finding names its file" 2 "s/7/a.py: BAD"
+unset CPF_TEST_LOG
+
+# 17: matching the YAML files against prettier's takes one pass. CPU time,
+# which does not depend on what else the machine does.
+new_project yamlmany "{$OFF}"
+(
+    set +eu
+    _CPF_TMP="$WORK/many"
+    CPF_LINT_ROOT="$P"
+    mkdir "$_CPF_TMP"
+    awk 'BEGIN { for (i = 0; i < 30000; i++) printf "some/directory/with/files/number-%d.yml\n", i }' \
+        | tr '\n' '\0' >"$_CPF_TMP/files.prettier"
+    { printf 'only\nhere.yml\0'; cat "$_CPF_TMP/files.prettier"; } >"$_CPF_TMP/list"
+    eval "$(sed -n '/^_cpf_yaml_unparsed() {/,/^}/p' "$RUNTIME_SRC/verify.sh")"
+    # shellcheck disable=SC2329  # called by the function above
+    _cpf_prettier_may_skip() { return 1; }
+    ulimit -t 20
+    _cpf_yaml_unparsed "$_CPF_TMP/list" >"$_CPF_TMP/out"
+    : "$CPF_LINT_ROOT"
+) 2>/dev/null
+if [[ "$(LC_ALL=C tr '\n\0' '|\n' <"$WORK/many/out" 2>/dev/null)" == "only|here.yml" ]]; then
+    pass "30000 YAML files are matched in one pass"
+else
+    fail "30000 YAML files: not within the CPU time"
+fi
+
+# 17: TERM ends the run and what it started, without leftovers. The commands
+# never end by themselves.
+for how in command hook; do
+    new_project "term-$how" '{"verify-quality": {"severity": "error", "orchestrator": "custom", "custom_command": "sh loop.sh & sh loop.sh"}}'
+    # shellcheck disable=SC2016  # the text is the script
+    echo 'echo $$ >>pids; while :; do sleep 1; done' >"$P/loop.sh"
+    echo pids >>"$P/.gitignore"
+    mkdir -p "$WORK/termtmp"
+    if [[ "$how" == hook ]]; then
+        (cd "$P" && exec env TMPDIR="$WORK/termtmp" PATH="$SYS_PATH" CLAUDE_PROJECT_DIR="$P" \
+            "$BASH" "$STOP_HOOK" </dev/null >"$WORK/term.out" 2>&1) &
+    else
+        (cd "$P" && exec env TMPDIR="$WORK/termtmp" PATH="$SYS_PATH" CLAUDE_PROJECT_DIR="$P" \
+            "$BASH" .cpf/runtime/verify.sh --boundary agent </dev/null >"$WORK/term.out" 2>&1) &
+    fi
+    run=$!
+    for ((i = 0; i < 600; i++)); do
+        [[ "$(grep -c . "$P/pids" 2>/dev/null)" != 2 ]] || break
+        sleep 0.1
+    done
+    kill -TERM "$run"
+    # A guard for a runtime that does not react.
+    for ((i = 0; i < 300; i++)); do
+        kill -0 "$run" 2>/dev/null || break
+        sleep 0.1
+    done
+    left=""
+    if kill -0 "$run" 2>/dev/null; then left+="the run, "; fi
+    while read -r pid; do
+        if kill -0 "$pid" 2>/dev/null; then
+            left+="process $pid, "
+            kill -KILL "$pid"
+        fi
+    done <"$P/pids"
+    RC=0
+    wait "$run" || RC=$?
+    left+="$(ls -A "$WORK/termtmp")"
+    if [[ -z "$left" && "$RC" -eq 2 ]]; then
+        pass "TERM to the $how: all ends, nothing is left"
+    else
+        fail "TERM to the $how (exit $RC) left: $left" "$(cat "$WORK/term.out")"
+    fi
+    rm -rf "${WORK:?}/termtmp"
+done
+
+# 12: black's own include setting. A black that decides as black does.
+PY="$(_cpf_test_real_bin python3 || true)"
+if [[ -z "$PY" ]]; then
+    skip_part "black's include setting: no python3"
+else
+    new_project blackinc "{$OFF}"
+    mkdir -p "$P/.venv/lib/black" "$P/.venv/bin" "$P/src" "$P/tools"
+    cat >"$P/.venv/lib/black/files.py" <<'EOF'
+import os
+import re
+
+
+def find_pyproject_toml(start, stdin=None):
+    path = os.path.join(os.path.realpath(start[0]), "pyproject.toml")
+    return path if os.path.exists(path) else None
+
+
+def parse_pyproject_toml(path):
+    with open(path) as f:
+        text = f.read()
+    m = re.search(r"include = '''(.*?)'''", text, re.S) or re.search(r"include = '(.*?)'", text)
+    return {"include": m.group(1)} if m else {}
+EOF
+    cat >"$P/.venv/lib/black/__init__.py" <<'EOF'
+import os
+import re
+import sys
+
+
+def main():
+    from black.files import parse_pyproject_toml
+
+    args = [a for a in sys.argv[1:] if a != "--check"]
+    include = parse_pyproject_toml("pyproject.toml").get("include", r"(\.pyi?|\.ipynb)$")
+    if "--include" in args:
+        i = args.index("--include")
+        include = args[i + 1]
+        del args[i : i + 2]
+    if "\n" in include:
+        include = "(?x)" + include
+    files = [a for a in args if a != "."]
+    if "." in args:
+        for root, dirs, names in os.walk("."):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            found = (os.path.join(root, n)[2:] for n in names)
+            files += [f for f in found if re.search(include, "/" + f)]
+    bad = [f for f in files if "BAD" in open(f).read()]
+    print("\n".join("would reformat " + f for f in bad))
+    sys.exit(1 if bad else 0)
+EOF
+    # The interpreter runs without black's path: as a venv, it knows it.
+    stub "$P/.venv/bin/python" <<EOF
+PYTHONPATH="$P/.venv/lib" exec "$PY" "\$@"
+EOF
+    # A shebang that names no python: the one beside black is asked.
+    printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$PY" "$P/.venv/lib/run.py" >"$P/.venv/bin/black"
+    chmod +x "$P/.venv/bin/black"
+    printf 'import black\nblack.main()\n' >"$P/.venv/lib/run.py"
+    for inc in "'src/.*\\.pyi?\$'" "'''
+(
+  src/.*\\.pyi?\$  # sources
+)
+'''"; do
+        printf '[tool.black]\ninclude = %s\n' "$inc" >"$P/pyproject.toml"
+        echo ok >"$P/src/a.py"
+        echo BAD >"$P/tools/b.py"
+        git -C "$P" add -A
+        verify ci
+        want "a file outside black's include setting is not checked" 0 "PASS: Black (.)"
+        echo BAD >"$P/src/a.py"
+        verify ci
+        want "one inside it is" 2 "would reformat src/a.py"
+    done
+fi
 
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"

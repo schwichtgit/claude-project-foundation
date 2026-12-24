@@ -23,10 +23,17 @@ cpf_policy_file() {
         printf '%s\n' "$CPF_POLICY_FILE"
         return 0
     fi
-    local project_dir
-    project_dir="${CLAUDE_PROJECT_DIR:-}"
+    local project_dir top
+    project_dir="${CLAUDE_PROJECT_DIR:-${CPF_PROJECT_ROOT:-}}"
     if [[ -z "$project_dir" ]]; then
-        project_dir="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
+        # The rule of cpf_find_project (cpf-tools.sh), which has set
+        # CPF_PROJECT_ROOT in the runtime: this file also runs on its own.
+        top="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+        project_dir="$(pwd -P)"
+        while [[ ! -d "$project_dir/.cpf" && "$project_dir" == "$top"/* ]]; do
+            project_dir="${project_dir%/*}"
+        done
+        [[ -d "$project_dir/.cpf" ]] || project_dir="$top"
     fi
     printf '%s\n' "$project_dir/.cpf/policy.json"
 }

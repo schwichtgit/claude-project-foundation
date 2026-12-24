@@ -37,8 +37,12 @@ fi
 # shellcheck source=_runtime.sh
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
-# Check the checkout the session's shell is in (a worktree, if it is in one).
-PROJECT_ROOT="$(cpf_hook_project_root)"
+# shellcheck source=../scaffold/common/.cpf/runtime/lib/cpf-tools.sh
+# shellcheck disable=SC1091
+source "$CPF_BUNDLED_RUNTIME/lib/cpf-tools.sh"
+# The session's project, in the checkout the session's shell is in (a
+# worktree, if it is in one), else the project the shell is in.
+PROJECT_ROOT="$(cpf_find_project "$PWD" session)"
 RUNTIME="$(cpf_runtime_dir "$PROJECT_ROOT")"
 cpf_runtime_version_note "$PROJECT_ROOT"
 
@@ -47,7 +51,11 @@ if [[ ! -f "$RUNTIME/verify.sh" ]]; then
     exit 0
 fi
 
-CLAUDE_PROJECT_DIR="$PROJECT_ROOT" bash "$RUNTIME/verify.sh" --boundary agent
+# In the background, so that a signal to this hook ends the checks too.
+CLAUDE_PROJECT_DIR="$PROJECT_ROOT" bash "$RUNTIME/verify.sh" --boundary agent <&0 &
+CHECKS=$!
+trap 'kill -TERM "$CHECKS" 2>/dev/null; wait "$CHECKS"; exit 2' TERM INT HUP
+wait "$CHECKS"
 rc=$?
 case "$rc" in
     0) exit 0 ;;

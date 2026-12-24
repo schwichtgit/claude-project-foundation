@@ -77,6 +77,12 @@
 # when a project has no pin) are reported only when the linter they install
 # has no pin.
 #
+# The project: $CLAUDE_PROJECT_DIR, else the nearest directory with a .cpf/
+# from the current one up to the top of the repository, else that top.
+# status, ensure and wait, which people and Claude run in a shell, follow the
+# shell into another worktree or project (cpf_find_project in
+# lib/cpf-tools.sh, the rule of the plugin hooks too).
+#
 # Requires bash, jq, and awk. report and check never write to the project;
 # status writes only the stamp in the git dir, and ensure runs the sync.
 
@@ -96,15 +102,30 @@ case "$MODE" in
 esac
 [[ "${2:-}" == "--json" ]] && JSON=1
 
+CPF_RUNTIME_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=lib/cpf-tools.sh
+# shellcheck disable=SC1091
+source "$CPF_RUNTIME_DIR/lib/cpf-tools.sh"
+case "$MODE" in
+    status | ensure | wait) PROJECT_ROOT="$(cpf_find_project "$PWD" session "${BASH_SOURCE[0]%/*}")" ;;
+    # The callers of the others have decided.
+    *) PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(cpf_find_project "$PWD" "" "${BASH_SOURCE[0]%/*}")}" ;;
+esac
+[[ -z "${CLAUDE_PROJECT_DIR:-}" ]] || export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
+export CPF_PROJECT_ROOT="$PROJECT_ROOT"
+
 # Nobody asked for an automatic run, and the checkout may be an unreviewed
 # branch: no program comes from it. Relative PATH entries (./node_modules/
 # .bin, .) and those inside it go.
 PROJECT_EXEC=1
 if [[ "$MODE" == trigger || "$MODE" == _sync || " $* " == *" --auto "* || -n "${CPF_PINS_AUTO:-}" ]]; then
     _path=""
+    cpf_project_suffix "$PROJECT_ROOT"
+    _top="$PROJECT_ROOT"
+    [[ -z "$CPF_PROJECT_SUB" ]] || _top="$CPF_GIT_TOP"
     IFS=:
     for _p in $PATH; do
-        [[ "$_p" == /* && "$_p/" != "${CLAUDE_PROJECT_DIR:-$PWD}"/* ]] || continue
+        [[ "$_p" == /* && "$_p/" != "$PROJECT_ROOT"/* && "$_p/" != "$_top"/* ]] || continue
         _path="${_path:+$_path:}$_p"
     done
     unset IFS
@@ -116,13 +137,6 @@ if ! command -v jq >/dev/null 2>&1; then
     echo "pins.sh: jq not found" >&2
     exit 2
 fi
-
-PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
-export CPF_PROJECT_ROOT="$PROJECT_ROOT"
-CPF_RUNTIME_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-# shellcheck source=lib/cpf-tools.sh
-# shellcheck disable=SC1091
-source "$CPF_RUNTIME_DIR/lib/cpf-tools.sh"
 
 case "$MODE" in
     status | ensure | wait | trigger | _sync)

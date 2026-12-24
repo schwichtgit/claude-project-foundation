@@ -36,6 +36,7 @@
 #           lib/cpf-mise.sh) with its mise.lock, .tool-versions, and the
 #           local overrides mise applies (mise.local.toml, mise.<env>.toml,
 #           config.local.toml)
+#   npm, pnpm, yarn, bun: also the package.json of every workspace
 #   npm     package.json, package-lock.json, npm-shrinkwrap.json, .npmrc
 #           (node root and checkout root); marker
 #           node_modules/.package-lock.json (content hash)
@@ -45,12 +46,19 @@
 #           node_modules/.yarn-integrity (1) or .yarn/install-state.gz (2+)
 #   bun     package.json, bun.lock(b), bunfig.toml, .npmrc; marker the
 #           node_modules directory's mtime
-#   uv      uv.lock, pyproject.toml, .python-version(s), uv.toml; marker
-#           .venv/pyvenv.cfg (content hash plus mtime and size)
+#   uv      uv.lock, pyproject.toml (also of workspace members and local
+#           sources), .python-version(s), uv.toml; marker .venv/pyvenv.cfg
+#           (content hash plus mtime and size)
 # The pin files no step installs but the pin check acts on (.tool-versions,
 # .cpf/shellcheck-checksums) are in every stamp and fingerprint with a step
 # ("pins|src:..."): a change alone re-stamps, but it is new content for an
 # automatic sync.
+#
+# One repository can hold several projects (cpf_find_project in
+# cpf-tools.sh). Each has its own stamp, lock and log: for a project below
+# the top of the repository the names below continue with its path
+# ("cpf-toolchain@services%2Fapi.stamp"), and the path is part of its key
+# and fingerprint.
 #
 # Stamp: $(git rev-parse --git-dir)/cpf-toolchain.stamp, per worktree, JSON:
 #   {"schema": 2, "key": "<entries on one line>", "runtime_version": "...",
@@ -63,12 +71,18 @@
 #   npm     node_modules/.package-lock.json against package-lock.json (every
 #           installed entry matches version and integrity, every
 #           non-optional lock entry under node_modules/, links included, is
-#           installed) and package.json's dependency fields against the
-#           lock's root entry (jq, files only)
+#           installed) and the dependency fields of package.json and of the
+#           workspaces against the lock's entries for them (jq, files only)
 #   pnpm    node_modules/.pnpm/lock.yaml (what pnpm installed) equals
-#           pnpm-lock.yaml
-#   yarn,   no cheap accurate check: the marker rule (the install record
-#   bun     exists and is newer than the lockfile and package.json)
+#           pnpm-lock.yaml, and the manifests ask for what it holds
+#   yarn 1  node_modules/.yarn-integrity holds the entries of yarn.lock and
+#           what the manifests ask for
+#   yarn 2+, the install record is not older than the lockfile, and the
+#   bun     manifests ask for what the lockfile holds
+#   (bun.lockb cannot be read: node_modules is newer than it and than
+#   package.json)
+#   So an edit of package.json that leaves the dependencies alone is not
+#   stale, and a dependency that the lockfile lacks is.
 #   uv      the sync command with --check and a .venv (an older uv without
 #           --check: the marker exists and is newer than uv.lock and
 #           pyproject.toml)
@@ -89,8 +103,10 @@
 # `pins.sh ensure` that synced adds "<fingerprint> <HEAD>": the commit is
 # vetted, its install ran because the user asked. An adoption or re-stamp
 # from an explicit run (verify.sh, pins.sh status) adds the fingerprint
-# alone: that content is installed here, but at no known commit. Nothing a
-# trigger runs writes this file.
+# alone: that content is installed here, but at no known commit. An explicit
+# ensure also adds "<fingerprint> +noscripts" when no installed npm package
+# needs an install script (yarn 1, pnpm and bun do not say so in their
+# lockfiles). Nothing a trigger runs writes this file.
 #
 # Lock: $(git rev-parse --git-dir)/cpf-toolchain.lock, a directory:
 #   pid          the pins.sh process that holds it
@@ -103,6 +119,8 @@
 
 _CPF_TC_INIT=0
 CPF_TC_ROOT=""
+CPF_TC_SUB=""
+CPF_TC_SUFFIX=""
 CPF_TC_GIT_DIR=""
 CPF_TC_COMMON_DIR=""
 CPF_TC_NODE_ROOT="."
@@ -151,13 +169,18 @@ cpf_toolchain_init() {
     return 0
 }
 
-# The checkout's git dir and common dir. Read from the .git entry (a
-# directory, or a "gitdir:" file in a linked worktree) without running git
-# on the hot path; anything unusual asks git.
+# The checkout's git dir and common dir, and the project's place in it. Read
+# from the .git entry (a directory, or a "gitdir:" file in a linked worktree)
+# without running git on the hot path; anything unusual asks git.
 _cpf_tc_git_dirs() {
-    local dotgit="$CPF_TC_ROOT/.git" line gd common=""
+    local top="$CPF_TC_ROOT" dotgit line gd common=""
     CPF_TC_GIT_DIR=""
     CPF_TC_COMMON_DIR=""
+    cpf_project_suffix "$CPF_TC_ROOT"
+    CPF_TC_SUB="$CPF_PROJECT_SUB"
+    CPF_TC_SUFFIX="$CPF_PROJECT_SUFFIX"
+    [[ -z "$CPF_TC_SUB" ]] || top="$CPF_GIT_TOP"
+    dotgit="$top/.git"
     if [[ -d "$dotgit" && -f "$dotgit/HEAD" ]]; then
         CPF_TC_GIT_DIR="$dotgit"
         CPF_TC_COMMON_DIR="$dotgit"
@@ -167,7 +190,7 @@ _cpf_tc_git_dirs() {
         IFS= read -r line <"$dotgit" || true
         gd="${line#gitdir: }"
         if [[ "$line" == "gitdir: "* && -n "$gd" ]]; then
-            [[ "$gd" == /* ]] || gd="$CPF_TC_ROOT/$gd"
+            [[ "$gd" == /* ]] || gd="$top/$gd"
             if [[ -f "$gd/HEAD" ]]; then
                 if [[ -f "$gd/commondir" ]]; then
                     IFS= read -r common <"$gd/commondir" || true
@@ -369,6 +392,7 @@ _cpf_tc_step_sources() {
             # npm reads an npm-shrinkwrap.json before package-lock.json.
             printf '%s\n' "${np}package.json" "${np}package-lock.json" "${np}npm-shrinkwrap.json" "${np}.npmrc"
             [[ -z "$np" ]] || printf '%s\n' .npmrc
+            _cpf_tc_workspace_manifests "$np"
             ;;
         pnpm | yarn | bun)
             local lp
@@ -380,8 +404,12 @@ _cpf_tc_step_sources() {
                 yarn) printf '%s\n' "${lp}.yarnrc" "${lp}.yarnrc.yml" .yarnrc .yarnrc.yml ;;
                 bun) printf '%s\n' "${lp}bunfig.toml" ;;
             esac
+            _cpf_tc_workspace_manifests "$lp"
             ;;
-        uv) printf '%s\n' uv.lock pyproject.toml .python-version .python-versions uv.toml ;;
+        uv)
+            printf '%s\n' uv.lock pyproject.toml .python-version .python-versions uv.toml
+            _cpf_tc_uv_members
+            ;;
         pins) printf '%s\n' .tool-versions .cpf/shellcheck-checksums ;;
         custom)
             _cpf_tc_step_sources mise
@@ -394,6 +422,69 @@ _cpf_tc_step_sources() {
             printf '%s\n' go.sum Cargo.lock
             ;;
     esac
+}
+
+# The package.json files of the workspaces of the package in <prefix>
+# (checkout-relative, with its slash): package.json "workspaces" (npm, yarn,
+# bun) or pnpm-workspace.yaml. Without either, two file tests; with one, git
+# matches the globs. A negated glob is not applied: a file too many only costs
+# a check. Kept for the run.
+_CPF_TC_WS_KEY=""
+_CPF_TC_WS=""
+_cpf_tc_workspace_manifests() {
+    local lp="$1" dir="$CPF_TC_ROOT/$1" text="" pat specs=()
+    if [[ "$_CPF_TC_WS_KEY" != "$dir" ]]; then
+        _CPF_TC_WS_KEY="$dir"
+        _CPF_TC_WS=""
+        [[ -f "${dir}package.json" ]] && text="$(<"${dir}package.json")"
+        if [[ "$text" == *'"workspaces"'* || -f "${dir}pnpm-workspace.yaml" ]]; then
+            while IFS= read -r pat; do
+                pat="${pat#./}"
+                pat="${pat%/}"
+                [[ -n "$pat" && "$pat" != !* && "$pat" != /* && "$pat" != *..* ]] || continue
+                specs+=(":(glob)$pat/package.json")
+            done < <(_cpf_tc_workspace_globs "$dir")
+            if [[ "${#specs[@]}" -gt 0 ]]; then
+                _CPF_TC_WS="$(
+                    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
+                    git -C "${dir:-.}" -c core.quotePath=false ls-files --cached --others --exclude-standard \
+                        -- "${specs[@]}" 2>/dev/null | LC_ALL=C sort -u
+                )" || _CPF_TC_WS=""
+            fi
+        fi
+    fi
+    [[ -n "$_CPF_TC_WS" ]] || return 0
+    while IFS= read -r pat; do
+        case "/$pat" in */node_modules/*) continue ;; esac
+        printf '%s\n' "$lp$pat"
+    done <<<"$_CPF_TC_WS"
+}
+_cpf_tc_workspace_globs() { # <directory with its slash>
+    jq -r '.workspaces // empty | if type == "object" then .packages // [] else . end | .[]' \
+        "$1package.json" 2>/dev/null || true
+    [[ -f "$1pnpm-workspace.yaml" ]] || return 0
+    awk -v sq="'" '
+        /^packages:/ { on = 1; next }
+        /^[^ \t#-]/ { on = 0 }
+        on && /^[ \t]*-/ {
+            sub(/^[ \t]*-[ \t]*/, ""); sub(/[ \t]+#.*$/, ""); gsub("[\"" sq "\r]", ""); print
+        }' "$1pnpm-workspace.yaml"
+}
+
+# The pyproject.toml files of a uv workspace's members and local sources, as
+# uv.lock names them.
+_cpf_tc_uv_members() {
+    local text="" dir
+    [[ -f "$CPF_TC_ROOT/pyproject.toml" && -f "$CPF_TC_ROOT/uv.lock" ]] || return 0
+    text="$(<"$CPF_TC_ROOT/pyproject.toml")"
+    [[ "$text" == *workspace* || "$text" == *path* ]] || return 0
+    while IFS= read -r dir; do
+        [[ -n "$dir" && "$dir" != . && "$dir" != /* ]] || continue
+        printf '%s\n' "$dir/pyproject.toml"
+    done < <(awk '
+        /^source *= *\{ *(editable|virtual|directory) *= *"/ {
+            sub(/^[^"]*"/, ""); sub(/".*$/, ""); if (!seen[$0]++) print
+        }' "$CPF_TC_ROOT/uv.lock")
 }
 
 # Every input of the steps that apply (the git hooks diff these).
@@ -485,6 +576,10 @@ _cpf_tc_state() {
     [[ -f "$CPF_RUNTIME_DIR/VERSION" ]] && version="$(<"$CPF_RUNTIME_DIR/VERSION")"
     CPF_TC_ENTRIES+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'"runtime=$version"$'\n'
     CPF_TC_FP_TEXT+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'
+    if [[ -n "$CPF_TC_SUB" ]]; then
+        CPF_TC_ENTRIES+="project=$CPF_TC_SUFFIX"$'\n'
+        CPF_TC_FP_TEXT+="project=$CPF_TC_SUFFIX"$'\n'
+    fi
     # sync_command can be several lines; hash it, never list it raw.
     if [[ -n "$CPF_TC_SYNC_CMD" ]]; then
         h="$(git hash-object --stdin <<<"$CPF_TC_SYNC_CMD" 2>/dev/null)" || return 1
@@ -501,18 +596,23 @@ cpf_toolchain_fingerprint() {
 }
 
 cpf_toolchain_known_file() { printf '%s/cpf-toolchain-known\n' "$CPF_TC_COMMON_DIR"; }
-cpf_toolchain_stamp_file() { printf '%s/cpf-toolchain.stamp\n' "$CPF_TC_GIT_DIR"; }
-cpf_toolchain_lock_dir() { printf '%s/cpf-toolchain.lock\n' "$CPF_TC_GIT_DIR"; }
-cpf_toolchain_log_file() { printf '%s/cpf-toolchain.log\n' "$CPF_TC_GIT_DIR"; }
+cpf_toolchain_stamp_file() { printf '%s/cpf-toolchain%s.stamp\n' "$CPF_TC_GIT_DIR" "$CPF_TC_SUFFIX"; }
+cpf_toolchain_lock_dir() { printf '%s/cpf-toolchain%s.lock\n' "$CPF_TC_GIT_DIR" "$CPF_TC_SUFFIX"; }
+cpf_toolchain_log_file() { printf '%s/cpf-toolchain%s.log\n' "$CPF_TC_GIT_DIR" "$CPF_TC_SUFFIX"; }
 
 # The command a user or Claude runs to sync: the project's runtime path
-# when it is the one running, else this runtime's absolute path.
+# when it is the one running, else this runtime's absolute path. Run from
+# another directory it would find another project, or no file: then with a cd.
 cpf_toolchain_command() {
-    local p="$CPF_RUNTIME_DIR/pins.sh"
+    local p="$CPF_RUNTIME_DIR/pins.sh" cmd
     if [[ -f "$CPF_TC_ROOT/.cpf/runtime/pins.sh" && "$CPF_TC_ROOT/.cpf/runtime/pins.sh" -ef "$p" ]]; then
         p=".cpf/runtime/pins.sh"
     fi
-    printf 'bash %s %s\n' "$p" "${1:-ensure}"
+    cmd="bash $p ${1:-ensure}"
+    if [[ ! . -ef "$CPF_TC_ROOT" ]]; then
+        cmd="(cd $(printf '%q' "$CPF_TC_ROOT") && $cmd)"
+    fi
+    printf '%s\n' "$cmd"
 }
 
 # Is process <pid> alive (a zombie is not)? Sets CPF_TC_PROC to what tells
@@ -594,13 +694,14 @@ cpf_toolchain_locked() {
     return 1
 }
 
-# Is this fingerprint in the known-good set?
+# Is this fingerprint in the known-good set? (The second field is a commit,
+# or "+noscripts", which alone does not make it known.)
 _cpf_tc_is_known() {
     local known
     known="$(cpf_toolchain_known_file)"
     CPF_TC_KNOWN=0
     cpf_toolchain_fingerprint || return 0
-    if [[ -f "$known" ]] && grep -qE "^$CPF_TC_FINGERPRINT( |\$)" "$known"; then
+    if [[ -f "$known" ]] && grep -qE "^$CPF_TC_FINGERPRINT( [0-9a-f]|\$)" "$known"; then
         CPF_TC_KNOWN=1
     fi
     return 0
@@ -615,7 +716,7 @@ cpf_toolchain_add_known() {
     line="$CPF_TC_FINGERPRINT${commit:+ $commit}"
     if [[ -f "$known" ]]; then
         grep -qxF -- "$line" "$known" && return 0
-        if [[ -z "$commit" ]] && grep -qE "^$CPF_TC_FINGERPRINT( |\$)" "$known"; then
+        if [[ -z "$commit" ]] && grep -qE "^$CPF_TC_FINGERPRINT( [0-9a-f]|\$)" "$known"; then
             return 0
         fi
     fi
@@ -670,8 +771,35 @@ cpf_toolchain_write_stamp() {
 
 # --- accurate checks of the installed state -----------------------------------
 
+# The manifests of the package in <prefix> and its workspaces, relative to
+# it.
+_cpf_tc_manifests() { # <prefix>
+    local f
+    printf 'package.json\n'
+    while IFS= read -r f; do
+        [[ ! -f "$CPF_TC_ROOT/$f" ]] || printf '%s\n' "${f#"$1"}"
+    done < <(_cpf_tc_workspace_manifests "$1")
+}
+
+# What those manifests ask for: "<directory> US <package> US <range>" lines,
+# sorted. With <peers>, the peer dependencies too.
+_cpf_tc_declared() { # <prefix> [peers]
+    local f files=()
+    while IFS= read -r f; do files+=("$f"); done < <(_cpf_tc_manifests "$1")
+    (
+        set -o pipefail
+        cd "$CPF_TC_ROOT/$1" && jq -r --arg peers "${2:-}" '
+            (input_filename | rtrimstr("package.json") | rtrimstr("/")) as $d
+            | (if $peers == "" then {} else .peerDependencies // {} end)
+              + (.dependencies // {}) + (.devDependencies // {}) + (.optionalDependencies // {})
+            | to_entries[] | "\(if $d == "" then "." else $d end)\u001f\(.key)\u001f\(.value)"' \
+            "${files[@]}" 2>/dev/null | LC_ALL=C sort -u
+    )
+}
+
 # npm: the hidden lockfile npm writes into node_modules against the lock,
-# and package.json's dependency fields against the lock's root entry.
+# and the dependency fields of package.json and the workspaces against the
+# lock's entries for them.
 _cpf_tc_npm_installed() {
     local np d hid
     np="$(_cpf_tc_np)"
@@ -681,17 +809,25 @@ _cpf_tc_npm_installed() {
     # npm writes no node_modules (and no hidden lockfile) for a lock with
     # nothing to install: compare against an empty install then.
     if [[ ! -f "$hid" ]]; then
-        hid="$(mktemp "${TMPDIR:-/tmp}/cpf-tc.XXXXXX")" || return 1
+        hid="$(mktemp "${_CPF_TMP:-${TMPDIR:-/tmp}}/cpf-tc.XXXXXX")" || return 1
         printf '{"packages": {}}\n' >"$hid"
     fi
-    local rc=0
-    jq -e -n --slurpfile lock "${d}package-lock.json" --slurpfile hid "$hid" \
-        --slurpfile pj "${d}package.json" '
+    local rc=0 f files=()
+    while IFS= read -r f; do files+=("$f"); done < <(_cpf_tc_manifests "$np")
+    (cd "$d" && jq -e -n --slurpfile lock "${d}package-lock.json" --slurpfile hid "$hid" '
         def deps(o): {d: (o.dependencies // {}), dd: (o.devDependencies // {}),
                       od: (o.optionalDependencies // {}), pd: (o.peerDependencies // {})};
         def same(a; b; f): (a[f] == null or b[f] == null or a[f] == b[f]);
         ($lock[0].packages // {}) as $L | ($hid[0].packages // {}) as $H |
-        (deps($pj[0]) == deps($L[""] // {}))
+        ([inputs | {(input_filename | rtrimstr("package.json") | rtrimstr("/")): .}] | add) as $M |
+        ([$M | to_entries[] | . as $m
+          | select($m.key == "" or $L[$m.key] != null)
+          | deps($m.value) == deps($L[$m.key] // {})] | all)
+        # A workspace that npm would add to the lock.
+        and ($M[""].workspaces as $w
+             | (if ($w | type) == "object" then $w.packages else $w end) as $w
+             | ($w | type) != "array" or any($w[]; startswith("!"))
+               or ([$M | keys[] | $L[.] != null or . == ""] | all))
         and ([$H | to_entries[] | select(.key != "") | . as $e | $L[$e.key] as $l
               | $l != null and same($l; $e.value; "version") and same($l; $e.value; "integrity")
                 and (($l.link == true) == ($e.value.link == true))] | all)
@@ -699,7 +835,7 @@ _cpf_tc_npm_installed() {
               | select(.key != "" and (.key | test("(^|/)node_modules/"))
                        and .value.optional != true
                        and .value.inBundle != true and .value.devOptional != true)
-              | $H[.key] != null] | all)' >/dev/null 2>&1 || rc=$?
+              | $H[.key] != null] | all)' "${files[@]}" >/dev/null 2>&1) || rc=$?
     [[ "$hid" == "${d}node_modules/.package-lock.json" ]] || rm -f "$hid"
     return "$rc"
 }
@@ -803,30 +939,180 @@ _cpf_tc_uv_installed() {
     return 0
 }
 
+# What a pnpm-lock.yaml was made for, in the form of _cpf_tc_declared:
+# importers (lockfile 6 and later), or without them the top-level sections of
+# a single project (6: specifier below the name, 5: a specifiers map).
+_cpf_tc_pnpm_wanted() { # <lockfile>
+    LC_ALL=C awk -v sq="'" '
+        function unq(s,   q) {
+            sub(/^[ ]+/, "", s); sub(/[ \r]+$/, "", s)
+            q = substr(s, 1, 1)
+            if (q == sq || q == "\"") {
+                s = substr(s, 2, length(s) - 2)
+                if (q == sq) gsub(sq sq, sq, s)
+            }
+            return s
+        }
+        function indent(s) { match(s, /^ */); return RLENGTH }
+        /^[^ #]/ {
+            top = $0; sub(/:.*$/, "", top); dir = "."; name = ""; base = 0
+            deps = (top ~ /^(dependencies|devDependencies|optionalDependencies)$/)
+            next
+        }
+        top == "importers" && /^  [^ ]/ { dir = $0; sub(/:[ \r]*(\{\})?[ \r]*$/, "", dir); dir = unq(dir); base = 4; deps = 0; next }
+        top == "importers" && /^    [^ ]/ {
+            s = $0; sub(/:.*$/, "", s); gsub(/ /, "", s)
+            deps = (s ~ /^(dependencies|devDependencies|optionalDependencies)$/)
+            spec = (s == "specifiers")
+            next
+        }
+        # version 5: specifiers: {name: range}
+        (top == "specifiers" && indent($0) == 2) || (top == "importers" && spec && indent($0) == 6) {
+            i = match($0, /: /); s = substr($0, i + 2); n = substr($0, 1, i - 1)
+            print dir "\037" unq(n) "\037" unq(s); next
+        }
+        deps && indent($0) == base + 2 && /:[ \r]*$/ { name = $0; sub(/:[ \r]*$/, "", name); name = unq(name); next }
+        deps && name != "" && indent($0) == base + 4 && /^ *specifier: / {
+            s = $0; sub(/^ *specifier: /, "", s); print dir "\037" name "\037" unq(s)
+        }' "$1" | LC_ALL=C sort -u
+}
+
+# Do the manifests ask for what the lockfile was made for? <wanted> holds
+# what the lockfile says, in the form of _cpf_tc_declared. Peer dependencies
+# may be in it (pnpm). <names>: compare the packages only; the ranges in the
+# lockfile are not those of the manifests (overrides).
+_cpf_tc_manifests_match() { # <prefix> <wanted> [names]
+    local declared peers cut=3
+    declared="$(_cpf_tc_declared "$1")" || return 1
+    peers="$(_cpf_tc_declared "$1" peers)" || return 1
+    [[ -z "${3:-}" ]] || cut=2
+    { printf '%s\n' "$declared"; printf '\n=\n'; printf '%s\n' "$peers"; printf '\n=\n'; printf '%s\n' "$2"; } \
+        | LC_ALL=C awk -F '\037' -v cut="$cut" '
+            $0 == "=" { part++; next }
+            NF < 3 { next }
+            {
+                k = $1 FS $2
+                if (cut == 3) k = k FS $3
+                if (part == 0) want[k] = 1
+                else if (part == 1) may[k] = 1
+                else { have[k] = 1; dir[$1] = 1; if (!(k in want) && !(k in may)) bad = 1 }
+            }
+            END { for (k in want) if (!(k in have)) bad = 1; exit bad }'
+}
+
 # pnpm: the lockfile pnpm keeps of what it installed
-# (node_modules/.pnpm/lock.yaml) equals pnpm-lock.yaml, and the
-# .modules.yaml marker exists.
+# (node_modules/.pnpm/lock.yaml) equals pnpm-lock.yaml, the .modules.yaml
+# marker exists, and the manifests ask for what the lockfile holds.
 _cpf_tc_pnpm_installed() {
     local lp cur h
     lp="$(_cpf_tc_lp)"
     cur="$CPF_TC_ROOT/${lp}node_modules/.pnpm/lock.yaml"
     [[ -f "$CPF_TC_ROOT/${lp}node_modules/.modules.yaml" && -f "$cur" ]] || return 1
     h="$(git hash-object --no-filters -- "$cur" "$CPF_TC_ROOT/$CPF_TC_NODE_LOCK" 2>/dev/null)" || return 1
-    [[ "${h%%$'\n'*}" == "${h#*$'\n'}" ]]
+    [[ "${h%%$'\n'*}" == "${h#*$'\n'}" ]] || return 1
+    # Overrides and a pnpmfile rewrite the ranges in the lockfile.
+    local names=""
+    ! grep -qE '^(overrides|pnpmfileChecksum|packageExtensionsChecksum):' "$cur" || names=1
+    _cpf_tc_manifests_match "$lp" "$(_cpf_tc_pnpm_wanted "$cur")" "$names"
 }
 
-# yarn, bun: no cheap accurate check; the marker rule: the install record
-# exists and is newer than the lockfile and package.json.
+# yarn 1: .yarn-integrity lists the entries of the yarn.lock it installed and
+# the "<package>@<range>" patterns the manifests asked for.
+_cpf_tc_yarn1_installed() {
+    local lp rec f
+    lp="$(_cpf_tc_lp)"
+    rec="$CPF_TC_ROOT/${lp}node_modules/.yarn-integrity"
+    [[ -f "$rec" ]] || return 1
+    [[ "$(jq -r '.lockfileEntries // {} | to_entries[] | "\(.key)\t\(.value)"' "$rec" 2>/dev/null | LC_ALL=C sort)" \
+        == "$(LC_ALL=C awk '
+            function flush(   i) { for (i = 1; i <= n; i++) print k[i] "\t" res; n = 0; res = "" }
+            { sub(/\r$/, "") }
+            /^#/ || /^$/ { next }
+            /^[^ ].*:$/ {
+                flush(); s = substr($0, 1, length($0) - 1); n = split(s, k, /, /)
+                for (i = 1; i <= n; i++) gsub(/^"|"$/, "", k[i])
+                next
+            }
+            /^  resolved / { res = $2; gsub(/^"|"$/, "", res) }
+            END { flush() }' "$CPF_TC_ROOT/$CPF_TC_NODE_LOCK" | LC_ALL=C sort)" ]] || return 1
+    _cpf_tc_manifests_match_patterns "$lp" "$(jq -r '.topLevelPatterns[]?' "$rec" 2>/dev/null)" "$(
+        while IFS= read -r f; do
+            [[ "$f" == package.json ]] || jq -r '"\(.name)@\(.version)"' "$CPF_TC_ROOT/$lp$f" 2>/dev/null || true
+        done < <(_cpf_tc_manifests "$lp")
+    )"
+}
+_cpf_tc_manifests_match_patterns() { # <prefix> <patterns> <name@version of the workspaces>
+    local declared peers
+    declared="$(_cpf_tc_declared "$1")" || return 1
+    peers="$(_cpf_tc_declared "$1" peers)" || return 1
+    { printf '%s\n' "$declared"; printf '\n=\n'; printf '%s\n' "$peers"; printf '\n=\n'; printf '%s\n' "$3"; printf '\n=\n'; printf '%s\n' "$2"; } \
+        | LC_ALL=C awk -F '\037' '
+            $0 == "=" { part++; next }
+            $0 == "" { next }
+            part == 2 { may[$0] = 1; next }
+            part == 0 { want[$2 "@" $3] = 1; next }
+            part == 1 { may[$2 "@" $3] = 1; next }
+            { have[$0] = 1; if (!($0 in want) && !($0 in may) && $0 !~ /^workspace-aggregator-/) bad = 1 }
+            END { for (k in want) if (!(k in have)) bad = 1; exit bad }'
+}
+
+# What a Yarn 2+ lockfile was made for: the dependencies of its workspace
+# entries, ranges without the default "npm:".
+_cpf_tc_berry_wanted() { # <lockfile>
+    LC_ALL=C awk '
+        function unq(s) { gsub(/^[ ]*"?|"?[ \r]*$/, "", s); return s }
+        /^[^ ]/ { dir = ""; deps = 0; next }
+        /^  resolution: / {
+            s = unq(substr($0, 15)); i = index(s, "@workspace:")
+            if (i > 0) dir = substr(s, i + 11)
+            next
+        }
+        /^  [^ ]/ { deps = ($0 ~ /^  dependencies:/); next }
+        deps && dir != "" && /^    [^ ]/ {
+            i = match($0, /: /); n = unq(substr($0, 1, i - 1)); s = unq(substr($0, i + 2))
+            sub(/^npm:/, "", s); print dir "\037" n "\037" s
+        }' "$1" | LC_ALL=C sort -u
+}
+
+# The text lockfile of bun as JSON: it has trailing commas.
+_cpf_tc_bun_json() { # <lockfile>
+    LC_ALL=C awk '
+        NR > 1 { if ($0 ~ /^[ \t]*[]}]/) sub(/,[ \t\r]*$/, "", held); print held }
+        { held = $0 }
+        END { print held }' "$1"
+}
+
+# yarn 2+, bun: the install record is not older than the lockfile (by more
+# than two seconds: bun writes the lockfile last), and the manifests ask for what the lockfile
+# holds. bun.lockb cannot be read: node_modules is newer than it and than
+# package.json.
 _cpf_tc_marker_installed() {
-    local m lp
+    local m mt lp wanted lock="$CPF_TC_ROOT/$CPF_TC_NODE_LOCK"
     lp="$(_cpf_tc_lp)"
     m="$(_cpf_tc_step_markers "$1" | head -n 1)"
     m="$CPF_TC_ROOT/${m%/}"
-    [[ -e "$m" && "$m" -nt "$CPF_TC_ROOT/$CPF_TC_NODE_LOCK" ]] || return 1
-    if [[ -f "$CPF_TC_ROOT/${lp}package.json" ]]; then
-        [[ "$m" -nt "$CPF_TC_ROOT/${lp}package.json" ]] || return 1
+    [[ -e "$m" ]] || return 1
+    if [[ "$m" -ot "$lock" ]]; then
+        mt="$(stat -c '%Y' "$m" "$lock" 2>/dev/null || stat -f '%m' "$m" "$lock" 2>/dev/null)" || return 1
+        [[ $((${mt#*$'\n'} - ${mt%%$'\n'*})) -le 2 ]] || return 1
     fi
-    return 0
+    if [[ "$1" == yarn ]]; then
+        wanted="$(_cpf_tc_berry_wanted "$lock")"
+        # The record alone (committed by mistake) is no install.
+        [[ -z "$wanted" || -d "$CPF_TC_ROOT/${lp}node_modules" || -f "$CPF_TC_ROOT/${lp}.pnp.cjs" ]] || return 1
+        _cpf_tc_manifests_match "$lp" "$wanted" || {
+            # The manifest may write the "npm:" that is the default.
+            grep -q '"npm:' "$CPF_TC_ROOT/${lp}package.json" && _cpf_tc_manifests_match "$lp" "$wanted" names
+        }
+    elif [[ "$lock" == *.lockb ]]; then
+        [[ "$m" -nt "$lock" && "$m" -nt "$CPF_TC_ROOT/${lp}package.json" ]]
+    else
+        wanted="$(_cpf_tc_bun_json "$lock" | jq -r '
+            .workspaces // {} | to_entries[] | (if .key == "" then "." else .key end) as $d | .value
+            | (.peerDependencies // {}) + (.dependencies // {}) + (.devDependencies // {}) + (.optionalDependencies // {})
+            | to_entries[] | "\($d)\u001f\(.key)\u001f\(.value)"' 2>/dev/null)" || return 1
+        _cpf_tc_manifests_match "$lp" "$wanted"
+    fi
 }
 
 # One step's installed state. Returns 0 installed, 1 not, 2 deferred (a
@@ -836,7 +1122,10 @@ _cpf_tc_step_installed() {
     case "$step" in
         npm) _cpf_tc_npm_installed ;;
         pnpm) _cpf_tc_pnpm_installed ;;
-        yarn | bun) _cpf_tc_marker_installed "$step" ;;
+        yarn)
+            if _cpf_tc_yarn_berry; then _cpf_tc_marker_installed yarn; else _cpf_tc_yarn1_installed; fi
+            ;;
+        bun) _cpf_tc_marker_installed bun ;;
         uv)
             [[ "$mode" == trigger ]] && return 2
             _cpf_tc_uv_installed

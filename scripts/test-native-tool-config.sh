@@ -170,13 +170,13 @@ fi
 echo ""
 echo "=== 3. missing policy falls back to alpha.11 mode ==="
 FIX="$(new_fixture nopol)"
-mkdir -p "$FIX/node_modules/tool"
-cat >"$FIX/node_modules/tool/helper.sh" <<'EOF'
+mkdir -p "$FIX/tools"
+cat >"$FIX/tools/helper.sh" <<'EOF'
 #!/bin/bash
 echo hi
 EOF
-(cd "$FIX" && git add -f node_modules/tool/helper.sh && git commit -q -m init)
-echo "echo bye" >>"$FIX/node_modules/tool/helper.sh"
+(cd "$FIX" && git add tools/helper.sh && git commit -q -m init)
+echo "echo bye" >>"$FIX/tools/helper.sh"
 : >"$FIX/shfmt.log"
 run_hook "$FORMAT_HOOK" "$FIX" CPF_TEST_SHFMT_LOG="$FIX/shfmt.log"
 # Legacy mode: format ran (or attempted). The acceptance is that the hook

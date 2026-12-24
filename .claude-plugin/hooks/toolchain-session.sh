@@ -26,6 +26,8 @@
 #
 # The project's .cpf/runtime/ runs only when it matches the trusted
 # record install-hooks.sh wrote; otherwise one line and nothing runs.
+# SessionStart also says so when git no longer runs cpf's hooks
+# (install-hooks.sh --check).
 # Never blocks or fails the session: always exits 0. A runtime without
 # toolchain support (an older projected .cpf/runtime) does nothing.
 
@@ -53,15 +55,16 @@ _cpf_runtime_record() { # <checkout root>
 }
 
 # Return 0 when <root>'s .cpf/runtime/ matches the record install-hooks.sh
-# wrote ($(git rev-parse --git-common-dir)/cpf-runtime-trusted). Otherwise
-# print the one line and return 1: an automatic trigger never runs runtime
-# code that a checkout (a fetched branch) brought in unvetted.
-_cpf_runtime_trusted() { # <checkout root>
+# wrote ($(git rev-parse --git-common-dir)/cpf-runtime-trusted, with "@<path>"
+# for a project below the top of the repository). Otherwise print the one line
+# and return 1: an automatic trigger never runs runtime code that a checkout
+# (a fetched branch) brought in unvetted.
+_cpf_runtime_trusted() { # <project root>
     local root="$1" common record="" now=""
-    common="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
-        git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
-    if [[ -n "$common" && -f "$common/cpf-runtime-trusted" ]]; then
-        record="$(<"$common/cpf-runtime-trusted")"
+    common="$(_cpf_git_common "$root")"
+    cpf_project_suffix "$root"
+    if [[ -n "$common" && -f "$common/cpf-runtime-trusted$CPF_PROJECT_SUFFIX" ]]; then
+        record="$(<"$common/cpf-runtime-trusted$CPF_PROJECT_SUFFIX")"
         now="$(_cpf_runtime_record "$root")" || now=""
     fi
     if [[ -n "$record" && "$record" == "${now%$'\n'}" ]]; then
@@ -139,21 +142,37 @@ esac
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
 
-PROJECT_ROOT="$(cpf_hook_project_root "${CWD:-$PWD}")"
+# The plugin's own copy: nothing of the checkout runs before it is trusted.
+# shellcheck source=../scaffold/common/.cpf/runtime/lib/cpf-tools.sh
+# shellcheck disable=SC1091
+source "$CPF_BUNDLED_RUNTIME/lib/cpf-tools.sh"
+PROJECT_ROOT="$(cpf_find_project "${CWD:-$PWD}" session)"
 [[ -n "$PROJECT_ROOT" && -d "$PROJECT_ROOT" ]] || exit 0
 _cpf_safe_path "$PROJECT_ROOT"
+_cpf_git_top "$(cd -P "$PROJECT_ROOT" && pwd -P)"
+[[ -z "$CPF_GIT_TOP" ]] || _cpf_safe_path "$CPF_GIT_TOP"
+
+# Does git still run cpf's hooks? A hook manager may have replaced them.
+HOOKS_NOTE=""
+if [[ "$EVENT" == SessionStart ]]; then
+    HOOKS_NOTE="$(cd "$PROJECT_ROOT" && CLAUDE_PROJECT_DIR="$PROJECT_ROOT" \
+        bash "$CPF_BUNDLED_RUNTIME/../scripts/install-hooks.sh" --check </dev/null 2>/dev/null | sed 's/^/cpf: /')" || true
+fi
 RUNTIME="$(cpf_runtime_dir "$PROJECT_ROOT")"
-[[ -f "$RUNTIME/lib/cpf-toolchain.sh" && -f "$RUNTIME/pins.sh" ]] || exit 0
+if [[ ! -f "$RUNTIME/lib/cpf-toolchain.sh" || ! -f "$RUNTIME/pins.sh" ]]; then
+    emit "$HOOKS_NOTE"
+    exit 0
+fi
 # The project's own runtime runs only when it matches the trusted record;
 # the plugin's bundled copy is the plugin's code and needs no record.
 if [[ -f "$PROJECT_ROOT/.cpf/runtime/verify.sh" ]]; then
     if ! NOTE="$(_cpf_runtime_trusted "$PROJECT_ROOT")"; then
-        emit "$NOTE"
+        emit "$NOTE${HOOKS_NOTE:+$'\n'$HOOKS_NOTE}"
         exit 0
     fi
 fi
 
 OUT="$(cd "$PROJECT_ROOT" && CLAUDE_PROJECT_DIR="$PROJECT_ROOT" \
     bash "$RUNTIME/pins.sh" trigger session </dev/null 2>/dev/null)" || true
-emit "$OUT"
+emit "$OUT${HOOKS_NOTE:+${OUT:+$'\n'}$HOOKS_NOTE}"
 exit 0

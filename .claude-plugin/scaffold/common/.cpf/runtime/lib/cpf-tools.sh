@@ -8,8 +8,8 @@
 # Path rules (the runtime runs in downstream projects, which have no
 # plugin source tree):
 #   - Project paths come from CPF_PROJECT_ROOT (set by the caller from
-#     $CLAUDE_PROJECT_DIR, else `git rev-parse --show-toplevel`, else $PWD).
-#     Never derived from this file's location.
+#     $CLAUDE_PROJECT_DIR, else cpf_find_project). Never derived from this
+#     file's location.
 #   - Runtime-internal paths come from this file's own directory.
 #
 # Tool resolution never silently uses a different version than the
@@ -47,6 +47,224 @@ CPF_RUNTIME_LIB_DIR="$(CDPATH='' cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -
 # shellcheck source=lib/cpf-mise.sh
 # shellcheck disable=SC1091
 source "$CPF_RUNTIME_LIB_DIR/cpf-mise.sh"
+
+# --- Which project ----------------------------------------------------------
+
+# _cpf_git_top <physical dir>: the top of the checkout that holds <dir>, as
+# CPF_GIT_TOP (empty outside one), and the nearest directory from <dir> up to
+# there with a .cpf/, as _CPF_NEAR (empty when there is none). Looks at the
+# file system; git is asked only when there is no .git entry (GIT_DIR).
+CPF_GIT_TOP=""
+_CPF_NEAR=""
+_cpf_git_top() {
+    local dir="$1"
+    CPF_GIT_TOP=""
+    _CPF_NEAR=""
+    while [[ -n "$dir" ]]; do
+        [[ -n "$_CPF_NEAR" || ! -d "$dir/.cpf" ]] || _CPF_NEAR="$dir"
+        if [[ -e "$dir/.git" ]]; then
+            CPF_GIT_TOP="$dir"
+            return 0
+        fi
+        dir="${dir%/*}"
+    done
+    CPF_GIT_TOP="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || CPF_GIT_TOP=""
+    [[ -z "$CPF_GIT_TOP" ]] || CPF_GIT_TOP="$(CDPATH='' cd -P "$CPF_GIT_TOP" && pwd -P)"
+    [[ -n "$CPF_GIT_TOP" && "$_CPF_NEAR/" == "$CPF_GIT_TOP"/* ]] || _CPF_NEAR=""
+}
+
+# Which configuration files a linter searches for in the parents of a file.
+# _cpf_has_config <tool> <dir>: is there one in <dir>? The first is enough.
+_cpf_has_config() {
+    local tool="$1" at="$2" f
+    case "$tool" in
+        prettier)
+            for f in "$at"/.prettierrc "$at"/.prettierrc.* "$at"/prettier.config.*; do
+                [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
+            done
+            for f in "$at/package.json" "$at/package.yaml"; do
+                if [[ -f "$f" ]] && grep -qE '^[[:space:]{]*"?prettier"?[[:space:]]*:' "$f"; then
+                    # Not the version in the dependencies.
+                    if [[ "$f" == *.yaml ]] || jq -e 'has("prettier")' "$f" >/dev/null 2>&1; then
+                        _CPF_CONFIG="$f"
+                        return 0
+                    fi
+                fi
+            done
+            ;;
+        shellcheck)
+            for f in "$at/.shellcheckrc" "$at/shellcheckrc"; do
+                [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
+            done
+            ;;
+        ruff | black)
+            if [[ "$tool" == ruff ]]; then
+                for f in "$at/ruff.toml" "$at/.ruff.toml"; do
+                    [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
+                done
+            fi
+            ! cpf_pyproject_has_section "$at" "$tool" || { _CPF_CONFIG="$at/pyproject.toml"; return 0; }
+            ;;
+        eslint)
+            for f in "$at"/.eslintrc "$at"/.eslintrc.*; do
+                [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
+            done
+            ;;
+        golangci)
+            for f in "$at"/.golangci.{yml,yaml,toml,json}; do
+                [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
+            done
+            ;;
+        go) [[ ! -f "$at/go.work" ]] || { _CPF_CONFIG="$at/go.work"; return 0; } ;;
+    esac
+    return 1
+}
+
+# cpf_neutral_config <tool> <file> <project>: sets CPF_NEUTRAL to the arguments that make
+# a formatter use its defaults, when no configuration between the file and the
+# top of its repository applies to it (of the project, outside a repository).
+# A configuration above that, or a user-wide one, does not count, as in
+# verify.sh.
+CPF_NEUTRAL=()
+cpf_neutral_config() {
+    local tool="$1" dir _CPF_CONFIG="" CPF_GIT_TOP="" _CPF_NEAR=""
+    CPF_NEUTRAL=()
+    dir="$(CDPATH='' cd -P "$(dirname -- "$2")" 2>/dev/null && pwd -P)" || return 0
+    _cpf_git_top "$dir"
+    [[ -n "$CPF_GIT_TOP" ]] || CPF_GIT_TOP="$(CDPATH='' cd -P "$3" && pwd -P)" || return 0
+    while :; do
+        ! _cpf_has_config "$tool" "$dir" || return 0
+        [[ "$dir" == "$CPF_GIT_TOP"/* ]] || break
+        dir="${dir%/*}"
+    done
+    case "$tool" in
+        prettier | black) CPF_NEUTRAL=(--config /dev/null) ;;
+        ruff) CPF_NEUTRAL=(--isolated) ;;
+    esac
+}
+
+# cpf_find_project [dir] [session] [script dir]: the one rule for which project a command
+# or hook works on, for a <dir> (default: the current directory). A project
+# is a directory with a .cpf/, at the top of the repository or below; one
+# repository can hold several.
+#   1. CLAUDE_PROJECT_DIR, when <dir> is inside it. In another worktree of
+#      the same repository: the same directory there.
+#   2. The nearest directory with a .cpf/, from <dir> up to the top of the
+#      checkout.
+#   3. <session> given (what to check at the end of a turn, not whose file
+#      this is): the session's project all the same.
+#   4. <script dir> given, a .cpf/runtime or .cpf/scripts in this checkout:
+#      its project (`bash app/.cpf/runtime/pins.sh status` from above app/).
+#   5. The top of the checkout; outside a repository, or in one that has
+#      nothing to do with CLAUDE_PROJECT_DIR: CLAUDE_PROJECT_DIR, else <dir>.
+cpf_find_project() {
+    local dir="${1:-$PWD}" project="${CLAUDE_PROJECT_DIR:-}" dir_p top near
+    local project_p project_top there res script=""
+    dir_p="$(CDPATH='' cd -P "$dir" 2>/dev/null && pwd -P)" || dir_p=""
+    [[ -z "$dir_p" ]] || _cpf_git_top "$dir_p"
+    top="$CPF_GIT_TOP" near="$_CPF_NEAR"
+    if [[ -n "$top" && -z "$near" ]]; then
+        case "${3:-}" in
+            */.cpf/runtime | */.cpf/scripts)
+                script="$(CDPATH='' cd -P "${3%/.cpf/*}" 2>/dev/null && pwd -P)" || script=""
+                [[ "$script/" == "$top"/* ]] || script=""
+                ;;
+            .cpf/runtime | .cpf/scripts) script="$dir_p" ;;
+        esac
+    fi
+    if [[ -z "$dir_p" || -z "$top" ]]; then
+        printf '%s\n' "${project:-$dir}"
+        return 0
+    elif [[ -z "$project" ]]; then
+        printf '%s\n' "${near:-${script:-$top}}"
+        return 0
+    fi
+    project_p="$(CDPATH='' cd -P "$project" 2>/dev/null && pwd -P)" || project_p=""
+    CPF_GIT_TOP=""
+    [[ -z "$project_p" ]] || _cpf_git_top "$project_p"
+    project_top="$CPF_GIT_TOP"
+    if [[ -z "$project_top" ]] || { [[ "$project_top" != "$top" ]] \
+        && [[ "$(_cpf_git_common "$project_top")" != "$(_cpf_git_common "$top")" ]]; }; then
+        printf '%s\n' "$project"
+        return 0
+    fi
+    there="$top${project_p#"$project_top"}"
+    if [[ -d "$there/.cpf" && "$dir_p/" == "$there"/* ]]; then
+        res="$there"
+    elif [[ -n "$near" ]]; then
+        res="$near"
+    elif [[ "${2:-}" == session && -d "$there/.cpf" ]]; then
+        res="$there"
+    else
+        res="${script:-$top}"
+    fi
+    # The caller's spelling: edited paths and globs are compared with it.
+    [[ "$res" != "$project_p" ]] || res="$project"
+    printf '%s\n' "$res"
+}
+_cpf_git_common() {
+    (CDPATH='' cd "$1" && unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE \
+        && CDPATH='' cd -P "$(git rev-parse --git-common-dir)" && pwd -P) 2>/dev/null || true
+}
+
+# cpf_project_suffix <project root>: what tells the files that cpf keeps in
+# the git dir for one project from another's, as CPF_PROJECT_SUFFIX: empty
+# for a project at the top of the repository, "@<path>" below it, with "%"
+# and "/" written as %25 and %2F. Sets CPF_PROJECT_SUB, the path itself.
+CPF_PROJECT_SUB=""
+CPF_PROJECT_SUFFIX=""
+cpf_project_suffix() {
+    local root="$1" s
+    CPF_PROJECT_SUB=""
+    CPF_PROJECT_SUFFIX=""
+    # The usual case, without a process.
+    [[ ! -e "$root/.git" ]] || return 0
+    root="$(CDPATH='' cd -P "$root" 2>/dev/null && pwd -P)" || return 0
+    _cpf_git_top "$root"
+    [[ -n "$CPF_GIT_TOP" && "$root" == "$CPF_GIT_TOP"/* ]] || return 0
+    CPF_PROJECT_SUB="${root#"$CPF_GIT_TOP"/}"
+    s="${CPF_PROJECT_SUB//%/%25}"
+    s="${s//\//%2F}"
+    # File names end at 255 bytes.
+    if [[ "${#s}" -gt 180 ]]; then
+        s="%$(git hash-object --stdin <<<"$CPF_PROJECT_SUB")"
+    fi
+    CPF_PROJECT_SUFFIX="@$s"
+}
+
+# --- Processes --------------------------------------------------------------
+
+# "<pid> <parent pid>" of every process: /proc, else ps.
+_cpf_ps() {
+    local f stat rest
+    if [[ -r /proc/self/stat ]]; then
+        for f in /proc/[0-9]*/stat; do
+            stat=""
+            { IFS= read -r -d '' stat <"$f"; } 2>/dev/null || true
+            [[ -n "$stat" ]] || continue
+            rest="${stat##*) }"
+            rest="${rest#* }"
+            printf '%s %s\n' "${stat%% *}" "${rest%% *}"
+        done
+    else
+        ps -A -o pid= -o ppid= 2>/dev/null || true
+    fi
+}
+
+# Every descendant of the given pids.
+_cpf_descendants() {
+    _cpf_ps | awk -v roots="$*" '
+        { kids[$2] = kids[$2] " " $1 }
+        END {
+            n = split(roots, queue, " ")
+            for (i = 1; i <= n; i++) seen[queue[i]] = 1
+            for (i = 1; i <= n; i++) {
+                k = split(kids[queue[i]], c, " ")
+                for (j = 1; j <= k; j++)
+                    if (!(c[j] in seen)) { seen[c[j]] = 1; queue[++n] = c[j]; print c[j] }
+            }
+        }'
+}
 
 # --- Glob matching ----------------------------------------------------------
 
@@ -146,7 +364,7 @@ cpf_candidate_files() {
         [[ "$prefix" != "$err" ]] || prefix=""
         [[ -z "$CPF_CHANGES_FILE" ]] || printf '%s\0' "$prefix" >&3
         if [[ "$mode" == "--staged" ]]; then
-            git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff | _cpf_raw_diff_files index
+            git -c diff.relative=false diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff | _cpf_raw_diff_files index
             exit
         fi
         if [[ "$mode" == "--index" ]]; then
@@ -156,7 +374,7 @@ cpf_candidate_files() {
             exit
         fi
         if [[ "$mode" == "--changed" ]]; then
-            if git diff HEAD --raw -z --no-abbrev --no-renames --no-ext-diff --ignore-submodules=all \
+            if git -c diff.relative=false diff HEAD --raw -z --no-abbrev --no-renames --no-ext-diff --ignore-submodules=all \
                 | _cpf_raw_diff_files; then
                 git ls-files -z --others --exclude-standard \
                     | while IFS= read -r -d '' f; do
@@ -325,6 +543,13 @@ cpf_policy_has_section() {
 
 # --- Tool resolution ------------------------------------------------------------
 
+# Run a command that can take long (an environment or a download is made)
+# without output. In the background: a signal then interrupts the wait.
+_cpf_quietly() {
+    "$@" </dev/null >/dev/null 2>&1 &
+    wait "$!"
+}
+
 # Resolve a pinned Python tool for a service directory. Sets CPF_TOOL_CMD.
 # A tool the mise config declares comes from mise; when mise has no install
 # of it, CPF_TOOL_PIN_ERROR is set and there is no other source.
@@ -358,8 +583,8 @@ cpf_python_tool() {
     fi
     # shellcheck disable=SC2016  # expanded by the inner shell
     if command -v uv >/dev/null 2>&1 \
-        && uv run --frozen --project "$svc_dir" \
-            sh -c '[ -x "$VIRTUAL_ENV/bin/$1" ]' sh "$tool" >/dev/null 2>&1; then
+        && _cpf_quietly uv run --frozen --project "$svc_dir" \
+            sh -c '[ -x "$VIRTUAL_ENV/bin/$1" ]' sh "$tool"; then
         CPF_TOOL_CMD=(uv run --frozen --project "$svc_dir" "$tool")
         return 0
     fi
@@ -554,16 +779,70 @@ cpf_node_tool() {
     return 1
 }
 
-# The mise copy of a tool the project's mise config declares. Returns 0 with
+# Resolve a node CLI for a directory of the project (eslint, tsc), whose
+# package can have its own: the nearest installed copy, from <dir> up to the
+# project root (workspaces hoist to the root). A mise pin counts as it does in
+# cpf_node_tool: the mise copy runs when no package.json on the way declares
+# the package. Sets CPF_TOOL_CMD, CPF_TOOL_SOURCE and CPF_TOOL_PIN_ERROR;
+# returns 1 when there is no copy.
+#   cpf_node_dir_tool <dir> <bin> [package]
+cpf_node_dir_tool() {
+    local dir="$1" bin="$2" pkg="${3:-$2}" in_mise=0 declared="" found="" pj
+    CPF_TOOL_CMD=()
+    CPF_TOOL_SOURCE=""
+    CPF_TOOL_PIN_ERROR=""
+    if cpf_mise_active || cpf_mise_broken; then
+        cpf_mise_pin "$pkg" && in_mise=1
+    fi
+    while :; do
+        if [[ -z "$found" && -x "$CPF_PROJECT_ROOT/$dir/node_modules/.bin/$bin" ]]; then
+            found="$CPF_PROJECT_ROOT/$dir/node_modules/.bin/$bin"
+            CPF_TOOL_SOURCE="$dir/node_modules"
+            [[ "$in_mise" -eq 1 ]] || break
+        fi
+        pj="$CPF_PROJECT_ROOT/$dir/package.json"
+        if [[ "$in_mise" -eq 1 && -z "$declared" && -f "$pj" ]]; then
+            declared="$(jq -r --arg p "$pkg" '.devDependencies[$p] // .dependencies[$p] // empty' "$pj" 2>/dev/null)" || declared=""
+            if [[ -n "$declared" && -n "$CPF_MISE_PIN" && "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ \
+                && "$declared" != "$CPF_MISE_PIN" ]]; then
+                CPF_TOOL_PIN_ERROR="${dir#.}/package.json pins $pkg $declared but $CPF_MISE_PIN_SOURCE pins $CPF_MISE_PIN (keep one, or make both name the same version)"
+                CPF_TOOL_PIN_ERROR="${CPF_TOOL_PIN_ERROR#/}"
+                return 1
+            fi
+        fi
+        [[ "$dir" != "." ]] || break
+        if [[ "$dir" == */* ]]; then dir="${dir%/*}"; else dir="."; fi
+    done
+    if [[ -n "$found" && ( "$in_mise" -eq 0 || -n "$declared" ) ]]; then
+        _cpf_node_cmd "$found"
+        return 0
+    fi
+    CPF_TOOL_SOURCE=""
+    [[ "$in_mise" -eq 1 && -z "$declared" ]] || return 1
+    if _cpf_mise_tool "$pkg" "$bin"; then
+        _cpf_node_cmd "$CPF_MISE_PATH"
+        CPF_TOOL_SOURCE="mise"
+        return 0
+    fi
+    # Excluded on this machine by its `os` list: the installed copy.
+    if [[ -z "$CPF_TOOL_PIN_ERROR" && -n "$found" ]]; then
+        _cpf_node_cmd "$found"
+        return 0
+    fi
+    return 1
+}
+
+# The mise copy of a tool the project's mise config declares; <bin> is its
+# program when that has another name. Returns 0 with
 # CPF_MISE_PATH (and what cpf_mise_pin sets). Returns 1 otherwise: with
 # CPF_TOOL_PIN_ERROR set when the declaration cannot be honored (not
 # installed, or mise refused), without it when mise has no say: no config,
 # no mise on this machine, not declared, or excluded here by its `os` list.
-_cpf_mise_tool() {
-    local tool="$1"
+_cpf_mise_tool() { # <tool> [bin]
+    local tool="$1" bin="${2:-$1}"
     cpf_mise_active || cpf_mise_broken || return 1
     cpf_mise_pin "$tool" || return 1
-    if cpf_mise_which "$tool"; then
+    if cpf_mise_which "$bin"; then
         return 0
     fi
     if cpf_mise_broken; then
@@ -613,13 +892,15 @@ cpf_shellcheck_tool() {
         return 1
     fi
     local bin err
-    err="$(mktemp)" || {
+    err="$(mktemp "${_CPF_TMP:-${TMPDIR:-/tmp}}/cpf-sc.XXXXXX")" || {
         CPF_TOOL_PIN_ERROR="cannot be resolved: no temporary file in ${TMPDIR:-/tmp}"
         return 1
     }
-    if bin="$(CPF_PROJECT_ROOT="$CPF_PROJECT_ROOT" \
-        bash "$CPF_RUNTIME_LIB_DIR/cpf-shellcheck.sh" --print-path 2>"$err")"; then
-        rm -f "$err"
+    # In the background, as _cpf_quietly: it may download.
+    CPF_PROJECT_ROOT="$CPF_PROJECT_ROOT" \
+        bash "$CPF_RUNTIME_LIB_DIR/cpf-shellcheck.sh" --print-path </dev/null >"$err.path" 2>"$err" &
+    if wait "$!" && bin="$(<"$err.path")" && [[ -n "$bin" ]]; then
+        rm -f "$err" "$err.path"
         CPF_TOOL_CMD=("$bin")
         CPF_TOOL_PINNED=1
         CPF_TOOL_SOURCE=".tool-versions"
@@ -633,7 +914,7 @@ cpf_shellcheck_tool() {
         declared_tv=1
         CPF_TOOL_PIN_ERROR="pinned in .tool-versions but unavailable: $(tail -n 1 "$err")"
     fi
-    rm -f "$err"
+    rm -f "$err" "$err.path"
     # The shellcheck-py wheel bundles the binary, so a uv.lock entry is
     # a real pin. Without that entry uv run would fall back to $PATH.
     local py

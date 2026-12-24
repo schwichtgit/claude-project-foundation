@@ -13,8 +13,34 @@ if [[ -x "$0.cpf-chained" ]]; then
     "$0.cpf-chained" "$@" || exit $?
 fi
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-CHECK="$REPO_ROOT/.cpf/runtime/commit-check.sh"
+# The projects this hook serves, one directory per line: the one at the top of
+# the repository and those below it that install-hooks.sh recorded; run as
+# <project>/.cpf/scripts/hooks/<hook> (from a hook manager), that project.
+cpf_projects() {
+    local top common record sub own=""
+    top="$(git rev-parse --show-toplevel)"
+    case "$0" in
+        .cpf/scripts/hooks/*) own="$PWD" ;;
+        */.cpf/scripts/hooks/*) own="${0%/.cpf/scripts/hooks/*}" ;;
+    esac
+    # Only a project of this repository.
+    [[ -z "$own" ]] || own="$(cd -P "$own" && pwd -P)"
+    if [[ -n "$own" && "$own/" == "$(cd -P "$top" && pwd -P)"/* ]]; then
+        printf '%s\n' "$own"
+        return 0
+    fi
+    common="$(git rev-parse --path-format=absolute --git-common-dir)"
+    [[ ! -f "$top/.cpf/runtime/verify.sh" ]] || printf '%s\n' "$top"
+    for record in "$common"/cpf-runtime-trusted@*; do
+        [[ -f "$record" ]] || continue
+        sub="${record##*/cpf-runtime-trusted@}"
+        sub="${sub//%2F//}"
+        sub="${sub//%25/%}"
+        [[ ! -f "$top/$sub/.cpf/runtime/verify.sh" ]] || printf '%s\n' "$top/$sub"
+    done
+}
+PROJECT="$(cpf_projects)"
+CHECK="${PROJECT%%$'\n'*}/.cpf/runtime/commit-check.sh"
 if [[ ! -f "$CHECK" ]]; then
     # .git/hooks is shared by every worktree: a branch cut before the
     # runtime was added gets this hook without the runtime. Fail rather

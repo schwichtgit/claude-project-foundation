@@ -330,6 +330,34 @@ if [[ "$LAST_RC" -ne 0 ]] && grep -q 'SECRET: AWS key pattern in img.png' <<<"$L
 else
     fail "a key in a binary file (rc=$LAST_RC): $LAST_OUT"
 fi
+# All files are scanned in one go; each finding names its file.
+git -C "$R" rm -rq --cached . >/dev/null 2>&1
+mkdir -p "$R/many"
+for ((i = 0; i < 1000; i++)); do echo "line $i of a token: text" >"$R/many/f$i.txt"; done
+git -C "$R" add many
+START="$SECONDS"
+stock_hook
+TOOK=$((SECONDS - START))
+if [[ "$LAST_RC" -eq 0 && "$TOOK" -le 10 ]]; then
+    pass "1000 small files"
+else
+    fail "1000 small files (rc=$LAST_RC, $TOOK s): $LAST_OUT"
+fi
+printf 'k=AKI%s' "AABCDEFGHIJKLMNOP" | tee "$R/many/f0.txt" "$R/many/f999.txt" >"$R/many/f500.txt"
+printf '%s' "-----BEGIN RSA PRIV" >"$R/many/f600.txt"
+printf '%s\n' "ATE KEY-----" >"$R/many/f601.txt"
+git -C "$R" add many
+stock_hook
+if [[ "$LAST_RC" -ne 0 && "$(grep -c SECRET <<<"$LAST_OUT")" -eq 3 ]] \
+    && grep -q 'in many/f0.txt' <<<"$LAST_OUT" && grep -q 'in many/f500.txt' <<<"$LAST_OUT" \
+    && grep -q 'in many/f999.txt' <<<"$LAST_OUT"; then
+    pass "three secrets in 1000 files are found, each in its file"
+else
+    fail "three secrets in 1000 files (rc=$LAST_RC): $LAST_OUT"
+fi
+git -C "$R" rm -rqf --cached many >/dev/null 2>&1
+rm -rf "$R/many"
+git -C "$R" add latin1.txt
 # An object git cannot read is a failed check.
 BLOB="$(git -C "$R" rev-parse :latin1.txt)"
 mv "$R/.git/objects/${BLOB:0:2}/${BLOB:2}" "$WORKDIR/blob"
@@ -356,6 +384,31 @@ else
     fail "shellcheck reported issues"
     "$SHELLCHECK" -x "$HOOK" || true
 fi
+
+
+echo ""
+echo "=== projects below the top of the repository ==="
+MONO="$WORKDIR/mono"
+mkdir "$MONO"
+git -C "$MONO" init -q -b feat
+for sub in "app one" two; do
+    mkdir -p "$MONO/$sub/.cpf"
+    cp -R "$REPO_ROOT"/.claude-plugin/scaffold/common/.cpf/{runtime,scripts} "$MONO/$sub/.cpf/"
+    printf '{"hooks":{"verify-quality":{"orchestrator":"none","severity":"error"}}}\n' >"$MONO/$sub/.cpf/policy.json"
+    (cd "$MONO/$sub" && bash .cpf/scripts/install-hooks.sh) >/dev/null 2>&1
+done
+mono_commit() { # <expected 0|1> <message> <what>
+    local rc=0 out
+    out="$(cd "$MONO" && git add -A && git commit -qm "$2" 2>&1)" || rc=$?
+    if [[ "$rc" -eq "$1" ]]; then pass "$3"; else fail "$3 (rc=$rc): $out"; fi
+}
+mono_commit 0 "chore: start" "two projects below the top: a commit passes"
+printf 'broken: [\n' >"$MONO/two/a.yml"
+mono_commit 1 "feat: x" "a bad file in the second project blocks"
+rm "$MONO/two/a.yml"
+echo x >"$MONO/app one/t.txt"
+mono_commit 1 "not conventional" "the commit rules apply"
+mono_commit 0 "feat: good" "and a good message passes"
 
 echo ""
 echo "$PASSED of $TOTAL tests passed"

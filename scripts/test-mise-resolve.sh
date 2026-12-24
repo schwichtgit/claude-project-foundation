@@ -499,6 +499,50 @@ else
     fail "no mise node: $(head -n 1 "$WORK/p$N/prettier.log")"
 fi
 
+# --- 5b. ESLint and TypeScript honour a mise pin as prettier does.
+new_host
+drop_policy prettier markdownlint shellcheck
+echo '{"private": true}' >"$H/package.json"
+echo 'export default []' >"$H/eslint.config.js"
+echo '{}' >"$H/tsconfig.json"
+printf '[tools]\n"npm:eslint" = "9.39.1"\n"npm:typescript" = "5.9.3"\nnode = "22.0.0"\n' >"$H/mise.toml"
+logging_tool "$WORK/p$N/m/eslint" "$WORK/p$N/eslint.log" 9.39.1
+logging_tool "$WORK/p$N/m/tsc" "$WORK/p$N/tsc.log" 5.9.3
+logging_tool "$WORK/p$N/node22/bin/node" "$WORK/p$N/node.log" v22.0.0
+mise_answers eslint "$WORK/p$N/m/eslint"
+mise_answers tsc "$WORK/p$N/m/tsc"
+mise_answers node "$WORK/p$N/node22/bin/node"
+jq '.hooks["verify-quality"].orchestrator = "none"' "$H/.cpf/policy.json" >"$WORK/pol" && cp "$WORK/pol" "$H/.cpf/policy.json"
+git -C "$H" add -A
+with_mise verify ci
+if [[ "$RC" -eq 0 && -s "$WORK/p$N/eslint.log" ]] && grep -q "^$WORK/p$N/node22/bin:" "$WORK/p$N/eslint.log"; then
+    pass "ESLint pinned with mise runs from there, under mise's node"
+else
+    fail "mise ESLint (rc=$RC): $OUT"
+fi
+with_mise verify agent
+if [[ -s "$WORK/p$N/tsc.log" ]] && ! grep -q 'TypeScript.*not installed' <<<"$OUT"; then
+    pass "tsc comes from the mise pin of typescript"
+else
+    fail "mise tsc (rc=$RC): $OUT"
+fi
+# Declared in package.json as well: that copy, if the versions agree.
+echo '{"private": true, "devDependencies": {"eslint": "9.0.0"}}' >"$H/package.json"
+logging_tool "$H/node_modules/.bin/eslint" "$WORK/p$N/eslint-npm.log" 9.0.0
+with_mise verify ci
+if [[ "$RC" -eq 2 && ! -s "$WORK/p$N/eslint-npm.log" ]] && grep -q 'package.json pins eslint 9.0.0 but mise.toml pins 9.39.1' <<<"$OUT"; then
+    pass "two pins of ESLint that disagree fail"
+else
+    fail "ESLint pins (rc=$RC): $OUT"
+fi
+echo '{"private": true, "devDependencies": {"eslint": "9.39.1"}}' >"$H/package.json"
+with_mise verify ci
+if [[ "$RC" -eq 0 && -s "$WORK/p$N/eslint-npm.log" ]]; then
+    pass "ESLint that package.json declares runs from node_modules"
+else
+    fail "declared ESLint (rc=$RC): $OUT"
+fi
+
 # --- 6. A mise answer must be an absolute path to an executable.
 new_host
 drop_policy prettier markdownlint

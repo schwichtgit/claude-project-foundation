@@ -350,7 +350,7 @@ fi
 for b in agent git; do
     RC=0
     OUT="$(CLAUDE_PROJECT_DIR="$H" bash "$H/.cpf/runtime/verify.sh" --boundary "$b" 2>&1)" || RC=$?
-    if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: toolchain is stale (never synced in this checkout); run: bash .cpf/runtime/pins.sh ensure' <<<"$OUT"; then
+    if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: toolchain is stale (never synced in this checkout); run: .*bash .cpf/runtime/pins.sh ensure' <<<"$OUT"; then
         pass "$b boundary: declared but uninstalled prettier fails (stale toolchain) and names pins.sh ensure"
     else
         fail "$b uninstalled prettier: rc=$RC; $(grep -iE 'prettier|toolchain' <<<"$OUT" | head -2)"

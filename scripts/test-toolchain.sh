@@ -17,9 +17,12 @@ unset CLAUDECODE CLAUDE_PROJECT_DIR GITHUB_ACTIONS GITLAB_CI CPF_POLICY_FILE
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
-SCAFFOLD="$REPO_ROOT/.claude-plugin/scaffold/common"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+SCAFFOLD="$PLUGIN/scaffold/common"
 RUNTIME_SRC="$SCAFFOLD/.cpf/runtime"
-SESSION_HOOK="$REPO_ROOT/.claude-plugin/hooks/toolchain-session.sh"
+SESSION_HOOK="$PLUGIN/hooks/toolchain-session.sh"
 
 PASSED=0
 FAILED=0
@@ -845,6 +848,7 @@ fi
 # --- 7. SessionStart / CwdChanged plugin hook -----------------------------------------
 echo "=== session hook ==="
 R="$(new_repo sess)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
 session "{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"cwd\":\"$R\"}"
 if [[ "$RC" -eq 0 ]] && grep -q 'not synced automatically.*pins.sh ensure' <<<"$OUT"; then
     pass "SessionStart, new content: one line on stdout, exit 0"
@@ -888,6 +892,7 @@ expect "SessionStart outside a repository: exit 0" "$RC" 0
 session 'not json'
 expect "SessionStart with bad input: exit 0" "$RC" 0
 R2="$(new_repo sess-old)"
+(cd "$R2" && bash .cpf/scripts/install-hooks.sh >/dev/null)
 rm -f "$R2/.cpf/runtime/lib/cpf-toolchain.sh"
 session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R2\"}"
 if [[ "$RC" -eq 0 && -z "$OUT" ]]; then
@@ -1436,7 +1441,7 @@ else
 fi
 pins "$R" status
 expect "pnpm: current after ensure (.pnpm/lock.yaml equals the lock)" "$RC" 0
-printf 'lockfileVersion: 9.0\n# changed\n' >"$R/pnpm-lock.yaml"
+printf 'lockfileVersion: 9.0\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n' >"$R/pnpm-lock.yaml"
 pins "$R" status
 expect "pnpm: a changed pnpm-lock.yaml is stale" "$RC" 1
 cp "$R/pnpm-lock.yaml" "$R/node_modules/.pnpm/lock.yaml"
@@ -1480,8 +1485,8 @@ if grep -q '^bun install --frozen-lockfile ' "$LOG" && [[ "$RC" -eq 0 ]]; then
 else
     fail "bun (rc=$RC): $(cat "$LOG"); $OUT"
 fi
-sleep 1
 printf '{"lockfileVersion": 1, "x": 1}\n' >"$R/bun.lock"
+touch -t 203001010000 "$R/bun.lock"
 pins "$R" status
 expect "bun: a lock newer than node_modules is stale (marker rule)" "$RC" 1
 
@@ -1524,15 +1529,15 @@ pm_safety() { # <name> <lockfile> <file to add on main> <content> <reason regex>
 }
 pm_safety pm-pnpmfile pnpm-lock.yaml .pnpmfile.cjs 'module.exports = {}' '.pnpmfile.cjs'
 pm_safety pm-yarnplugin yarn.lock .yarn/plugins/p.cjs 'module.exports = {}' '.yarn/plugins'
-pm_safety pm-link pnpm-lock.yaml pnpm-lock.yaml $'lockfileVersion: 9.0\nimporters:\n  .:\n    dependencies:\n      a: link:../a' 'local packages in pnpm-lock.yaml'
-R="$(pm_repo pm-plain pnpm-lock.yaml)"
+pm_safety pm-link pnpm-lock.yaml pnpm-lock.yaml $'lockfileVersion: 9.0\nimporters:\n  .:\n    dependencies:\n      a: link:../a' 'local or git packages in pnpm-lock.yaml'
+R="$(pm_repo pm-plain pnpm-lock.yaml $'lockfileVersion: \'9.0\'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0')"
 (cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
 (cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
 fetch_branch README.md "unreviewed"
 reset_log
 OUT="$(PATH="$PMBIN:$PATH" CLAUDECODE=1 git -C "$R" worktree add "$WORK/pm-plain-wt" fetched 2>&1)"
 wait_unlocked "$R/.git/worktrees/pm-plain-wt"
-if grep -q "^pnpm install --frozen-lockfile | $WORK/pm-plain-wt\$" "$LOG"; then
+if grep -q "^pnpm install --frozen-lockfile .*| $WORK/pm-plain-wt\$" "$LOG"; then
     pass "a plain pnpm project with a known lock syncs from any branch"
 else
     fail "plain pnpm auto: $(cat "$LOG"); $OUT"
@@ -1937,7 +1942,7 @@ branch 'git mv web real; rm -rf web; ln -s real web'
 not_synced b-rootlink "web is a symlink"
 benign b-tarball npm 'jq ".packages[\"node_modules/a\"].resolved = \"vendor/a.tgz\"" package-lock.json >p && mv p package-lock.json'
 branch 'mkdir vendor; echo x >vendor/a.tgz'
-not_synced b-tarball "local packages in package-lock.json"
+not_synced b-tarball "local or git packages in package-lock.json"
 
 # yarn, pnpm: config next to and above the lockfile.
 YARN='printf "{\"name\": \"p\"}\n" >package.json; printf "# yarn lockfile v1\n" >yarn.lock'
@@ -2014,6 +2019,747 @@ if [[ "$RC" -eq 0 && -z "$(git -C "$R" diff --stat)" ]] && grep -q 'pre-commit (
 else
     fail "hooksPath (rc=$RC): $OUT; $(git -C "$R" status --porcelain)"
 fi
+
+# --- 20. nothing in the checkout can run code (third review, 1 and 9) ---------------
+echo "=== automatic sync: allow lists ==="
+# lib <commands>: in a shell with the toolchain libraries, in $R.
+lib() {
+    (cd "$R" && CPF_PROJECT_ROOT="$R" CPF_RUNTIME_DIR="$RUNTIME_SRC" bash -c '
+        . "$CPF_RUNTIME_DIR/lib/cpf-tools.sh"; . "$CPF_RUNTIME_DIR/lib/cpf-toolchain-cli.sh"
+        cpf_toolchain_init; '"$1" 2>&1)
+}
+# Every script that a manager runs in the root package during an install
+# (measured; see _CPF_TC_SCRIPT_NAMES), and what the allow list lets pass.
+R="$(new_repo allow npm)"
+LIFECYCLE="predependencies dependencies postdependencies preinstall install postinstall prepublish prepublishOnly publish
+    postpublish preprepare prepare postprepare prepack pack postpack pnpm:devPreinstall preshrinkwrap shrinkwrap version
+    preversion postversion preuninstall uninstall rebuild prerebuild postinstall:x install:x prepare:husky Test"
+bad=""
+for s in $LIFECYCLE; do
+    jq -n --arg s "$s" '{name: "x", scripts: {test: "x", ($s): "y"}}' >"$R/package.json"
+    # shellcheck disable=SC2016  # expanded in lib
+    [[ "$(lib '_cpf_tc_manifest_risky "$CPF_TC_ROOT/package.json" && echo "$_CPF_TC_EXEC_WHY"')" == "package.json script $s" ]] || bad+="$s "
+done
+expect "every script an install can run is refused, and unknown names" "$bad" ""
+# shellcheck disable=SC2016  # expanded in lib
+bad="$(lib '
+    IFS="|"; for n in $_CPF_TC_SCRIPT_NAMES; do for p in "" pre post; do printf "%s\n" "$p$n"; done; done' \
+    | grep -xE 'pre(install|publish|pack|pare|prepare|version|dependencies|shrinkwrap|uninstall)|post(install|publish|pack|prepare|version|dependencies|shrinkwrap|uninstall)|install|prepare|prepublish|publish|pack|version|dependencies|uninstall|rebuild')"
+expect "no allowed name becomes a lifecycle script with pre or post" "$bad" ""
+jq -n '{name: "x", scripts: {test: "a", pretest: "b", "test:unit": "c", "lint:fix": "d", build: "e", "build-storybook": "f"},
+    dependencies: {a: "~1.2.0", b: "^1", c: ">=1 <2", d: "npm:x@1", e: "*"}, overrides: {a: {".": "1.0.0"}}}' >"$R/package.json"
+# shellcheck disable=SC2016
+expect "ordinary scripts and ranges pass" "$(lib '_cpf_tc_manifest_risky "$CPF_TC_ROOT/package.json" && echo "$_CPF_TC_EXEC_WHY"')" ""
+
+# Lockfiles as the managers wrote them.
+cat >"$R/pnpm-lock.yaml" <<'LOCK'
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@types/ms':
+        specifier: ^2.1.0
+        version: 2.1.0
+      is-number:
+        specifier: '>=6 <8'
+        version: 7.0.0
+      is-odd:
+        specifier: ^3.0.0
+        version: 3.0.1
+    devDependencies:
+      link:
+        specifier: ~2.1.2
+        version: 2.1.3
+
+packages:
+
+  '@types/ms@2.1.0':
+    resolution: {integrity: sha512-GsCCIZDE/p3i96vtEqx+7dBUGXrc7zeSK3wwPHIaRThS+9OhWIXRqzs4d6k1SVU8g91DrNRWxWUGhp5KXQb2VA==}
+
+  is-number@7.0.0:
+    resolution: {integrity: sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==}
+    engines: {node: '>=0.12.0'}
+
+snapshots:
+
+  '@types/ms@2.1.0': {}
+LOCK
+cat >"$R/yarn.lock" <<'LOCK'
+# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
+# yarn lockfile v1
+
+
+"@types/ms@^2.1.0":
+  version "2.1.0"
+  resolved "https://registry.yarnpkg.com/@types/ms/-/ms-2.1.0.tgz#052aa67a48eccc4309d7f0191b7e41434b90bb78"
+  integrity sha512-GsCCIZDE/p3i96vtEqx+7dBUGXrc7zeSK3wwPHIaRThS+9OhWIXRqzs4d6k1SVU8g91DrNRWxWUGhp5KXQb2VA==
+
+"is-number@>=6 <8":
+  version "7.0.0"
+  resolved "https://registry.yarnpkg.com/is-number/-/is-number-7.0.0.tgz#7535345b896734d5f80c4d06c50955527a14f12b"
+  dependencies:
+    ms "~2.1.2"
+
+ms@^2.1.1, ms@~2.1.2:
+  version "2.1.3"
+  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz#574c8138ce1d2b5861f0b44579dbadd60c6615b2"
+LOCK
+cat >"$R/bun.lock" <<'LOCK'
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "dependencies": {
+        "@types/ms": "^2.1.0",
+        "is-number": ">=6 <8",
+      },
+    },
+  },
+  "packages": {
+    "@types/ms": ["@types/ms@2.1.0", "", {}, "sha512-GsCCIZDE/p3i96vtEqx+7dBUGXrc7zeSK3wwPHIaRThS+9OhWIXRqzs4d6k1SVU8g91DrNRWxWUGhp5KXQb2VA=="],
+
+    "fsevents": ["fsevents@2.3.3", "", { "os": "darwin", "hasInstallScript": true }, "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="],
+
+    "is-odd/is-number": ["is-number@6.0.0", "", {}, "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg=="],
+  }
+}
+LOCK
+printf '%s\n' '{"lockfileVersion": 3, "packages": {"": {"name": "x"},
+    "node_modules/a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"},
+    "node_modules/fsevents": {"version": "2.3.3", "hasInstallScript": true, "optional": true, "os": ["darwin"]},
+    "node_modules/x/node_modules/esbuild": {"version": "0.25.0", "hasInstallScript": true},
+    "node_modules/w": {"version": "1.0.0", "hasInstallScript": true, "os": ["win32"]}}}' >"$R/package-lock.json"
+lock_verdict() { # <manager> <file>
+    # shellcheck disable=SC2016
+    lib 'if _cpf_tc_lock_risky '"$1"' "'"$2"'"; then echo risky; else echo plain; fi'
+}
+for pm in npm:package-lock.json pnpm:pnpm-lock.yaml yarn:yarn.lock bun:bun.lock; do
+    expect "an ordinary ${pm#*:} is not refused" "$(lock_verdict "${pm%%:*}" "$R/${pm#*:}")" plain
+done
+# risky_lock <manager> <file> <sed script> <what>
+risky_lock() {
+    sed -E "$3" "$R/$2" >"$WORK/lock.x"
+    if cmp -s "$R/$2" "$WORK/lock.x"; then fail "$1: $4: the test changes nothing"; return; fi
+    expect "$1: $4 is refused" "$(lock_verdict "$1" "$WORK/lock.x")" risky
+}
+risky_lock npm package-lock.json 's#https://registry.npmjs.org/a/-/a-1.0.0.tgz#git+ssh://git@h/a.git\#1#' "a git package"
+risky_lock npm package-lock.json 's#node_modules/a"#packages/a"#' "a workspace"
+risky_lock npm package-lock.json 's#/esbuild"#/other"#' "a package that needs its install script"
+risky_lock pnpm pnpm-lock.yaml 's#version: 2.1.3#version: link:../l#' "a linked package"
+risky_lock pnpm pnpm-lock.yaml "s#version: 2.1.3#version: 'file:l'#" "a local package"
+risky_lock pnpm pnpm-lock.yaml 's#resolution: \{integrity: sha512-41.*#resolution: {tarball: file:x.tgz}#' "a local tarball"
+risky_lock pnpm pnpm-lock.yaml 's#resolution: \{integrity: sha512-41.*#resolution: {directory: x, type: directory}#' "a directory"
+risky_lock pnpm pnpm-lock.yaml 's#^packages:#patchedDependencies:#' "a patch"
+risky_lock yarn yarn.lock 's#^ms@.*#"ms@../ms":#' "a path"
+risky_lock yarn yarn.lock 's#^ms@.*#"ms@file:ms":#' "a local package"
+risky_lock yarn yarn.lock 's#resolved "https://registry.yarnpkg.com/ms.*#resolved "git+https://h/ms.git\#1"#' "a git package"
+risky_lock yarn yarn.lock 's#^  resolved .*/ms-2.1.3.*##' "an entry without a source"
+risky_lock bun bun.lock 's#fsevents@2.3.3#fsevents@file:x#' "a local package"
+risky_lock bun bun.lock 's#"configVersion": 1#"trustedDependencies": ["a"]#' "a trusted package"
+expect "a lockfile that is not there counts as unknown" "$(lock_verdict pnpm "$R/none")$(lock_verdict yarn "$R/none")$(lock_verdict bun "$R/none")$(lock_verdict npm "$R/none")" riskyriskyriskyrisky
+
+# Files that the managers look for, added by a branch.
+benign b-gyp npm
+branch 'echo "{}" >binding.gyp'
+not_synced b-gyp "binding.gyp"
+PNPM='printf "{\"name\": \"p\", \"scripts\": {\"test\": \"x\"}}\n" >package.json; printf "lockfileVersion: 9.0\n\nsettings:\n  excludeLinksFromLockfile: false\n" >pnpm-lock.yaml'
+benign b-pgyp none "$PNPM"
+branch 'echo "{}" >binding.gyp'
+not_synced b-pgyp "binding.gyp"
+benign b-berry none 'printf "{\"name\": \"p\", \"dependencies\": {\"a\": \"1\"}}\n" >package.json; printf "__metadata:\n  version: 8\n" >yarn.lock; printf "nodeLinker: node-modules\n" >.yarnrc.yml'
+branch 'echo "x" >iterator.js'
+not_synced b-berry "Yarn 2 or later"
+benign b-token npm 'echo "//h/:tokenHelper=/x/run" >.npmrc'
+branch 'echo x >README.md'
+not_synced b-token ".npmrc setting"
+benign b-depscript npm 'jq ".scripts = {dependencies: \"node tools/x.js\"}" package.json >p && mv p package.json'
+branch 'mkdir tools; echo x >tools/x.js'
+not_synced b-depscript "package.json script dependencies"
+benign b-cargo none 'printf "[tools]\nnode = \"22.0.0\"\n" >mise.toml'
+branch 'mkdir .cargo; echo "[build]" >.cargo/config.toml'
+not_synced b-cargo ".cargo/config.toml"
+
+# The second barrier: an automatic sync passes the manager's switch, an
+# explicit one does not.
+barrier() { # <name> <manager's command, in the log> <switch>
+    expect "$1: an explicit ensure runs without the switch" "$(grep -c -- "$3" "$LOG")" 0
+    branch 'echo x >README.md'
+    reset_log
+    OUT="$(PATH="$PMBIN:$PATH" CLAUDECODE=1 git -C "$R" worktree add "$WORK/$1-wt" fetched 2>&1)"
+    wait_unlocked "$R/.git/worktrees/$1-wt"
+    if grep -qE "^$2 .*$3" "$LOG"; then
+        pass "$1: an automatic sync passes $3"
+    else
+        fail "$1 barrier: $(cat "$LOG"); $OUT"
+    fi
+}
+reset_log
+benign bar-npm npm
+barrier bar-npm npm --ignore-scripts
+reset_log
+benign bar-pnpm none "$PNPM"
+barrier bar-pnpm pnpm --ignore-scripts
+reset_log
+benign bar-yarn none "$YARN"
+barrier bar-yarn yarn --ignore-scripts
+reset_log
+benign bar-uv uv
+barrier bar-uv uv --no-build
+# A package that needs its install script, which only the install shows.
+benign b-needs none "$PNPM"
+mkdir -p "$R/node_modules/native"
+echo '{"name": "native", "scripts": {"install": "make"}}' >"$R/node_modules/native/package.json"
+rm -f "$R/.git/cpf-toolchain-known"
+(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
+branch 'echo x >README.md'
+not_synced b-needs "may need their install scripts"
+
+# --- 21. the manifests are part of the pins (third review, 16) -----------------------
+echo "=== manifests and lockfiles ==="
+# edit <jq filter> [file]
+edit() { jq "$1" "$R/${2:-package.json}" >"$WORK/pj" && cp "$WORK/pj" "$R/${2:-package.json}"; }
+manifest_case() { # <name>: R is installed; package.json asks for ms ~2.1.2
+    pins "$R" status
+    expect "$1: installed by hand: current" "$RC" 0
+    edit '.scripts = {x: "y"} | .description = "z"'
+    pins "$R" status
+    expect "$1: an edit that leaves the dependencies alone stays current" "$RC" 0
+    cp "$R/package.json" "$WORK/keep"
+    edit '.dependencies.zz = "1.0.0"'
+    pins "$R" status
+    expect "$1: a dependency that the lockfile lacks is stale" "$RC" 1
+    cp "$WORK/keep" "$R/package.json"
+    pins "$R" status
+    expect "$1: and current again without it" "$RC" 0
+}
+workspace_case() { # <name>
+    edit '.dependencies.zz = "1.0.0"' packages/a/package.json
+    pins "$R" status
+    expect "$1: a dependency added to a workspace is stale" "$RC" 1
+}
+ROOT_PJ='{"name": "x", "private": true, "dependencies": {"@types/ms": "^2.1.0", "is-number": ">=6 <8"}, "devDependencies": {"ms": "~2.1.2"}, "peerDependencies": {"is-odd": "^3.0.0"}}'
+A_PJ='{"name": "a", "version": "1.0.0", "dependencies": {"left-pad": "1.3.0"}}'
+
+R="$(new_repo m-npm none)"
+mkdir -p "$R/packages/a" "$R/node_modules"
+jq '.workspaces = ["packages/*"]' <<<"$ROOT_PJ" >"$R/package.json"
+echo "$A_PJ" >"$R/packages/a/package.json"
+echo '{"lockfileVersion": 3, "packages": {
+    "": {"name": "x", "workspaces": ["packages/*"], "dependencies": {"@types/ms": "^2.1.0", "is-number": ">=6 <8"}, "devDependencies": {"ms": "~2.1.2"}, "peerDependencies": {"is-odd": "^3.0.0"}},
+    "node_modules/a": {"resolved": "packages/a", "link": true}, "node_modules/ms": {"version": "2.1.3"},
+    "packages/a": {"version": "1.0.0", "dependencies": {"left-pad": "1.3.0"}}}}' >"$R/package-lock.json"
+cp "$R/package-lock.json" "$R/node_modules/.package-lock.json"
+git -C "$R" add -A
+manifest_case npm
+workspace_case npm
+
+R="$(new_repo m-pnpm none)"
+mkdir -p "$R/packages/a" "$R/node_modules/.pnpm"
+echo "$ROOT_PJ" >"$R/package.json"
+echo "$A_PJ" >"$R/packages/a/package.json"
+printf 'packages:\n  - "packages/*"\n' >"$R/pnpm-workspace.yaml"
+cat >"$R/pnpm-lock.yaml" <<'LOCK'
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      '@types/ms':
+        specifier: ^2.1.0
+        version: 2.1.0
+      is-number:
+        specifier: '>=6 <8'
+        version: 7.0.0
+      is-odd:
+        specifier: ^3.0.0
+        version: 3.0.1
+    devDependencies:
+      ms:
+        specifier: ~2.1.2
+        version: 2.1.3
+
+  packages/a:
+    dependencies:
+      left-pad:
+        specifier: 1.3.0
+        version: 1.3.0
+
+packages:
+
+  ms@2.1.3:
+    resolution: {integrity: sha512-6FlzubTLZG3J2a==}
+LOCK
+cp "$R/pnpm-lock.yaml" "$R/node_modules/.pnpm/lock.yaml"
+: >"$R/node_modules/.modules.yaml"
+git -C "$R" add -A
+manifest_case pnpm
+workspace_case pnpm
+
+R="$(new_repo m-yarn none)"
+mkdir -p "$R/packages/a" "$R/node_modules"
+jq '.workspaces = ["packages/*"]' <<<"$ROOT_PJ" >"$R/package.json"
+echo "$A_PJ" >"$R/packages/a/package.json"
+cat >"$R/yarn.lock" <<'LOCK'
+# yarn lockfile v1
+
+
+"@types/ms@^2.1.0":
+  version "2.1.0"
+  resolved "https://h/@types/ms/-/ms-2.1.0.tgz#1"
+
+"is-number@>=6 <8":
+  version "7.0.0"
+  resolved "https://h/is-number/-/is-number-7.0.0.tgz#2"
+
+left-pad@1.3.0:
+  version "1.3.0"
+  resolved "https://h/left-pad/-/left-pad-1.3.0.tgz#3"
+
+ms@~2.1.2:
+  version "2.1.3"
+  resolved "https://h/ms/-/ms-2.1.3.tgz#4"
+LOCK
+echo '{"flags": [], "topLevelPatterns": ["@types/ms@^2.1.0", "@types/ms@^2.1.0", "a@1.0.0", "is-number@>=6 <8", "left-pad@1.3.0", "ms@~2.1.2"],
+    "lockfileEntries": {"@types/ms@^2.1.0": "https://h/@types/ms/-/ms-2.1.0.tgz#1", "is-number@>=6 <8": "https://h/is-number/-/is-number-7.0.0.tgz#2",
+    "left-pad@1.3.0": "https://h/left-pad/-/left-pad-1.3.0.tgz#3", "ms@~2.1.2": "https://h/ms/-/ms-2.1.3.tgz#4"}}' >"$R/node_modules/.yarn-integrity"
+# Yarn does not touch its record when there is nothing to do.
+touch -t 202001010000 "$R/node_modules/.yarn-integrity"
+git -C "$R" add -A
+manifest_case "yarn 1"
+workspace_case "yarn 1"
+
+R="$(new_repo m-berry none)"
+mkdir -p "$R/packages/a" "$R/.yarn" "$R/node_modules"
+jq '.workspaces = {packages: ["packages/*"]}' <<<"$ROOT_PJ" >"$R/package.json"
+echo "$A_PJ" >"$R/packages/a/package.json"
+cat >"$R/yarn.lock" <<'LOCK'
+__metadata:
+  version: 10
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  dependencies:
+    left-pad: "npm:1.3.0"
+  linkType: soft
+
+"ms@npm:~2.1.2":
+  version: 2.1.3
+  resolution: "ms@npm:2.1.3"
+  dependencies:
+    other: "npm:^1"
+  linkType: hard
+
+"x@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "x@workspace:."
+  dependencies:
+    "@types/ms": "npm:^2.1.0"
+    is-number: "npm:>=6 <8"
+    ms: "npm:~2.1.2"
+  peerDependencies:
+    is-odd: ^3.0.0
+  linkType: soft
+LOCK
+: >"$R/.yarn/install-state.gz"
+git -C "$R" add -A
+manifest_case "yarn 4"
+workspace_case "yarn 4"
+
+R="$(new_repo m-bun none)"
+mkdir -p "$R/packages/a" "$R/node_modules"
+jq '.workspaces = ["packages/*"]' <<<"$ROOT_PJ" >"$R/package.json"
+echo "$A_PJ" >"$R/packages/a/package.json"
+cat >"$R/bun.lock" <<'LOCK'
+{
+  "lockfileVersion": 2,
+  "workspaces": {
+    "": {
+      "name": "x",
+      "dependencies": {
+        "@types/ms": "^2.1.0",
+        "is-number": ">=6 <8",
+      },
+      "devDependencies": {
+        "ms": "~2.1.2",
+      },
+      "peerDependencies": {
+        "is-odd": "^3.0.0",
+      },
+    },
+    "packages/a": {
+      "name": "a",
+      "version": "1.0.0",
+      "dependencies": {
+        "left-pad": "1.3.0",
+      },
+    },
+  },
+  "packages": {
+    "ms": ["ms@2.1.3", "", {}, "sha512-6F=="],
+  }
+}
+LOCK
+git -C "$R" add -A
+manifest_case bun
+workspace_case bun
+
+# --- 22. projects below the top of the repository (third review, 3 and 5) ------------
+echo "=== several projects in one repository ==="
+M="$WORK/mono"
+mkdir -p "$M"
+git -C "$M" init -q -b main
+for p in "apps/a" "apps%2Fa" "b c"; do
+    mkdir -p "$M/$p/.cpf"
+    cp -R "$RUNTIME_SRC" "$M/$p/.cpf/runtime"
+    cp -R "$SCAFFOLD/.cpf/scripts" "$M/$p/.cpf/scripts"
+    # The same pins everywhere.
+    echo '{"hooks": {"verify-quality": {"orchestrator": "custom", "custom_command": "true", "severity": "error"}},
+        "toolchain": {"sync_command": "echo run >>synced"}}' >"$M/$p/.cpf/policy.json"
+    echo 'module x' >"$M/$p/go.sum"
+done
+printf 'synced\n' >"$M/.gitignore"
+git -C "$M" add -A
+git_commit "$M" "chore: init"
+stop() { # <project> [cwd]: the Stop hook of a session opened in it
+    RC=0
+    OUT="$(cd "${2:-$1}" && echo '{}' | CLAUDE_PROJECT_DIR="$1" bash "$PLUGIN/hooks/verify-quality.sh" 2>&1)" || RC=$?
+}
+stop "$M/apps/a"
+expect "a project below the top is stale before its first sync" "$RC" 2
+pins "$M/apps/a" ensure
+expect "ensure in that directory syncs that project" "$RC$(cat "$M/apps/a/synced" 2>/dev/null)" 0run
+stop "$M/apps/a"
+expect "and the Stop hook then passes" "$RC" 0
+stop "$M/apps/a" "$M"
+expect "also with the shell at the top of the repository" "$RC" 0
+pins "$M/b c" status
+expect "a project with the same pins is not taken for synced" "$RC" 1
+for p in "apps%2Fa" "b c"; do pins "$M/$p" ensure; done
+res=""
+for p in "apps/a" "apps%2Fa" "b c"; do
+    stop "$M/$p"
+    res+="$RC$(grep -c run "$M/$p/synced")"
+done
+expect "three projects, each synced once, none makes another stale" "$res" 010101
+OUT="$(cd "$M" && bash "b c/.cpf/runtime/pins.sh" status 2>&1)"
+expect "pins.sh called by its path from above works on its project" "$OUT" "toolchain: current"
+echo 'changed' >>"$M/b c/go.sum"
+stop "$M/b c" "$M"
+CMD="$(sed -n 's/.*stale (.*); run: //p' <<<"$OUT")"
+(cd "$M" && eval "$CMD") >/dev/null 2>&1
+stop "$M/b c"
+expect "the printed command works from where the shell is" "$RC" 0
+if [[ -f "$M/.git/cpf-verify-report@apps%2Fa.json" && -f "$M/.git/cpf-verify-report@apps%252Fa.json" ]]; then
+    pass "each project has a report of its own"
+else
+    fail "reports: $(ls "$M/.git")"
+fi
+OUT="$(cd "$M/apps/a" && bash .cpf/runtime/report.sh text)"
+if grep -q 'Shellcheck' <<<"$OUT"; then pass "report.sh finds it"; else fail "report.sh: $OUT"; fi
+OUT="$(cd "$M/apps/a/.cpf" && env -u CLAUDE_PROJECT_DIR bash runtime/verify.sh --boundary agent 2>&1)"
+expect "verify.sh without CLAUDE_PROJECT_DIR takes the nearest project" "$(grep -c 'Custom orchestrator (cwd: '"$M"'/apps/a,' <<<"$OUT")" 1
+# The git hooks serve every project that install-hooks.sh recorded.
+for p in "apps/a" "b c"; do (cd "$M/$p" && bash .cpf/scripts/install-hooks.sh >/dev/null 2>&1); done
+git -C "$M" add -A
+git_commit "$M" "chore: b"
+(cd "$M/b c" && bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
+(cd "$M/apps/a" && bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
+OUT="$(CLAUDECODE=1 git -C "$M" worktree add "$WORK/mono-wt" -b feat/m 2>&1)"
+for ((i = 0; i < 100; i++)); do
+    compgen -G "$M/.git/worktrees/mono-wt/cpf-toolchain*.lock" >/dev/null || break
+    sleep 0.1
+done
+expect "a new worktree syncs the recorded projects, and only those" \
+    "$(cd "$WORK/mono-wt" && find . -name synced | LC_ALL=C sort | tr '\n' ' ')" "./apps/a/synced ./b c/synced "
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$WORK/mono-wt/apps/a\"}" CLAUDE_PROJECT_DIR="$M/apps/a"
+expect "the session hook finds the project in the worktree: current" "$RC$OUT" 0
+stop "$M/apps/a" "$WORK/mono-wt"
+expect "Stop in a worktree checks the session's project there" "$RC" 0
+
+# --- 23. hook managers (third review, 2) ---------------------------------------------
+echo "=== hook managers ==="
+HLOG="$WORK/hooks.log"
+export HLOG
+# hooks_repo <name>: a repository in which cpf's hooks only log.
+hooks_repo() {
+    R="$(new_repo "$1" none)"
+    git -C "$R" switch -q -c feat/x
+}
+install_hooks() { RC=0; OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh "$@" 2>&1)" || RC=$?; }
+# try_commit <subject>: which hooks ran ("own", "cpf")
+try_commit() {
+    : >"$HLOG"
+    RC=0
+    OUT="$(git -C "$R" commit -q --allow-empty -m "$1" 2>&1)" || RC=$?
+    ran="$(sort -u "$HLOG" | tr '\n' ' ')"
+}
+# add_lines: do what the installer printed for hooks in files.
+add_lines() {
+    local file line
+    while IFS= read -r line; do
+        file="${line%%:  *}"
+        file="${file#    }"
+        line="${line#*:  }"
+        { printf '%s\n' "$line"; cat "$R/$file"; } >"$WORK/hook.new"
+        if [[ "$(head -n 1 "$R/$file")" == '#!'* ]]; then
+            { head -n 1 "$R/$file"; printf '%s\n' "$line"; tail -n +2 "$R/$file"; } >"$WORK/hook.new"
+        fi
+        cat "$WORK/hook.new" >"$R/$file"
+    done < <(grep -E '^    [^ ].*:  bash ' <<<"$OUT")
+    file=""
+    while IFS= read -r line; do
+        case "$line" in
+            *' (a new file; make it executable):') file="${line%% (a new*}"; file="${file#    }"; : >"$R/$file"; chmod +x "$R/$file" ;;
+            '        '*) [[ -z "$file" ]] || printf '%s\n' "${line#        }" >>"$R/$file" ;;
+        esac
+    done <<<"$OUT"
+}
+
+# husky 9: generated stubs in .husky/_ that look for their own name.
+husky9() { # what `husky` does
+    mkdir -p "$R/.husky/_"
+    echo '*' >"$R/.husky/_/.gitignore"
+    cat >"$R/.husky/_/h" <<'SH'
+#!/usr/bin/env sh
+n=$(basename "$0")
+s=$(dirname "$(dirname "$0")")/$n
+[ ! -f "$s" ] && exit 0
+sh -e "$s" "$@"
+exit $?
+SH
+    local h
+    for h in pre-commit commit-msg pre-push post-checkout post-merge post-rewrite; do
+        # shellcheck disable=SC2016  # as husky writes it
+        printf '#!/usr/bin/env sh\n. "$(dirname "$0")/h"' >"$R/.husky/_/$h"
+        chmod +x "$R/.husky/_/$h"
+    done
+    git -C "$R" config core.hooksPath .husky/_
+}
+hooks_repo husky9
+husky9
+# shellcheck disable=SC2016
+printf 'echo own >>"$HLOG"\n' >"$R/.husky/pre-commit"
+git -C "$R" add -A
+git_commit "$R" "chore: husky"
+install_hooks
+expect "husky 9: the installer says that lines are missing (exit 3)" "$RC" 3
+expect "husky 9: it changes nothing" "$(git -C "$R" status --porcelain)$(find "$R/.husky/_" -name '*cpf*')" ""
+try_commit "feat: x"
+expect "husky 9: the project's hook runs as before" "$ran$RC" "own 0"
+install_hooks
+add_lines
+install_hooks
+expect "husky 9: with the printed lines added it is satisfied" "$RC" 0
+try_commit "not conventional"
+expect "husky 9: both run: the project's hook and cpf's rules" "$ran$([[ "$RC" -ne 0 ]] && echo refused)" "own refused"
+husky9
+try_commit "not conventional"
+expect "husky 9: also after husky wrote its hooks again" "$ran$([[ "$RC" -ne 0 ]] && echo refused)" "own refused"
+install_hooks --check
+expect "husky 9: --check has nothing to say" "$RC$OUT" 0
+rm -rf "$R/.husky/_"
+install_hooks --check
+if [[ "$RC" -eq 1 ]] && grep -q 'husky has not written .husky/_/ here' <<<"$OUT"; then
+    pass "husky 9: --check names a checkout where husky has not run"
+else
+    fail "husky not run (rc=$RC): $OUT"
+fi
+# What the first alpha.15 candidates did there.
+hooks_repo husky9old
+husky9
+# shellcheck disable=SC2016
+printf 'echo own >>"$HLOG"\n' >"$R/.husky/pre-commit"
+for h in pre-commit commit-msg; do
+    mv "$R/.husky/_/$h" "$R/.husky/_/$h.cpf-chained"
+    cp "$R/.cpf/scripts/hooks/$h" "$R/.husky/_/$h"
+done
+install_hooks --check
+expect "husky 9, chained by an earlier version: --check reports it" "$RC$(grep -c "project's own git hooks do not run" <<<"$OUT")" 11
+install_hooks
+try_commit "feat: x"
+expect "husky 9, chained by an earlier version: the project's hook is back" "$ran$(find "$R/.husky" -name '*.cpf-chained')" "own "
+
+# husky 5 to 8: the committed .husky directory itself.
+hooks_repo husky8
+mkdir -p "$R/.husky/_"
+echo '*' >"$R/.husky/_/.gitignore"
+echo ':' >"$R/.husky/_/husky.sh"
+# shellcheck disable=SC2016
+printf '#!/usr/bin/env sh\n. "$(dirname -- "$0")/_/husky.sh"\n\necho own >>"$HLOG"\n' >"$R/.husky/pre-commit"
+chmod +x "$R/.husky/pre-commit"
+git -C "$R" config core.hooksPath .husky
+git -C "$R" add -A
+git_commit "$R" "chore: husky"
+install_hooks
+expect "husky 8: committed hooks are not touched" "$RC$(git -C "$R" status --porcelain)" 3
+add_lines
+install_hooks
+expect "husky 8: with the printed lines and files it is satisfied" "$RC" 0
+try_commit "not conventional"
+expect "husky 8: both run" "$ran$([[ "$RC" -ne 0 ]] && echo refused)" "own refused"
+git -C "$R" checkout -q -- .husky
+mv "$R/.husky/pre-commit" "$R/.husky/pre-commit.cpf-chained"
+cp "$R/.cpf/scripts/hooks/pre-commit" "$R/.husky/pre-commit"
+install_hooks
+expect "husky 8: a hook an earlier version moved is moved back" "$(git -C "$R" status --porcelain -- .husky/pre-commit)$(find "$R/.husky" -name '*.cpf-chained')" ""
+
+# husky 4: stubs in .git/hooks that read their name; the hooks are in
+# package.json.
+hooks_repo husky4
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n# husky\n\n. "$(dirname "$0")/husky.sh"\n' >"$R/.git/hooks/pre-commit"
+# shellcheck disable=SC2016
+printf 'case "$(basename "$0")" in pre-commit) echo own >>"$HLOG" ;; esac\n' >"$R/.git/hooks/husky.sh"
+chmod +x "$R/.git/hooks/pre-commit"
+echo '{"name": "x", "husky": {"hooks": {"pre-commit": "own"}}}' >"$R/package.json"
+install_hooks
+try_commit "feat: x"
+expect "husky 4: its hook still runs" "$ran" "own "
+install_hooks
+if [[ "$RC" -eq 3 ]] && grep -qF '"pre-commit": "bash .cpf/scripts/hooks/pre-commit"' <<<"$OUT"; then
+    pass "husky 4: the entry for package.json is printed"
+else
+    fail "husky 4 (rc=$RC): $OUT"
+fi
+echo '{"name": "x", "husky": {"hooks": {"pre-commit": "own && bash .cpf/scripts/hooks/pre-commit"}}}' >"$R/package.json"
+install_hooks
+expect "husky 4: with the entry it is satisfied; free hooks are installed" "$RC$([[ -x "$R/.git/hooks/commit-msg" ]] && echo y)" 0y
+
+# lefthook: works chained, but writes its hooks anew.
+hooks_repo lefthook
+# shellcheck disable=SC2016
+LEFTHOOK='#!/bin/sh
+call_lefthook() { echo own >>"$HLOG"; }
+call_lefthook run "pre-commit" "$@"'
+printf '%s\n' "$LEFTHOOK" >"$R/.git/hooks/pre-commit"
+chmod +x "$R/.git/hooks/pre-commit"
+printf 'pre-commit:\n  commands:\n    own:\n      run: own\n' >"$R/lefthook.yml"
+install_hooks
+if [[ "$RC" -eq 3 ]] && grep -qF 'run: bash .cpf/scripts/hooks/pre-commit {0}' <<<"$OUT" \
+    && [[ "$(cat "$R/.git/hooks/pre-commit")" == "$LEFTHOOK" ]]; then
+    pass "lefthook: its hook stays, the lines for lefthook.yml are printed"
+else
+    fail "lefthook (rc=$RC): $OUT"
+fi
+mv "$R/.git/hooks/pre-commit" "$R/.git/hooks/pre-commit.cpf-chained"
+cp "$R/.cpf/scripts/hooks/pre-commit" "$R/.git/hooks/pre-commit"
+install_hooks
+try_commit "feat: x"
+expect "lefthook, chained by an earlier version: kept, both run" "$RC$ran" "0own "
+printf '    cpf:\n      run: bash .cpf/scripts/hooks/pre-commit {0}\n' >>"$R/lefthook.yml"
+install_hooks
+expect "lefthook: with the lines its own hook is back" "$RC$([[ "$(cat "$R/.git/hooks/pre-commit")" == "$LEFTHOOK" ]] && echo y)" 0y
+
+# pre-commit (Python): runs <hook>.legacy, the hook it found.
+hooks_repo pytool
+# shellcheck disable=SC2016
+PYTOOL='#!/usr/bin/env bash
+# File generated by pre-commit: https://pre-commit.com
+ARGS=(hook-impl --hook-type=pre-commit)
+HERE="$(cd "$(dirname "$0")" && pwd)"
+echo own >>"$HLOG"
+[[ ! -x "$HERE/pre-commit.legacy" ]] || "$HERE/pre-commit.legacy" "$@"'
+printf '%s\n' "$PYTOOL" >"$R/.git/hooks/pre-commit"
+chmod +x "$R/.git/hooks/pre-commit"
+install_hooks
+expect "pre-commit: chained" "$RC$([[ -x "$R/.git/hooks/pre-commit.cpf-chained" ]] && echo y)" 0y
+try_commit "feat: x"
+expect "pre-commit: its hook runs" "$ran$RC" "own 0"
+# `pre-commit install` once more: cpf's hook becomes the legacy one.
+mv "$R/.git/hooks/pre-commit" "$R/.git/hooks/pre-commit.legacy"
+printf '%s\n' "$PYTOOL" >"$R/.git/hooks/pre-commit"
+chmod +x "$R/.git/hooks/pre-commit"
+install_hooks --check
+expect "pre-commit: installed again, it runs cpf's as .legacy: nothing to report" "$RC$OUT" 0
+install_hooks
+echo 'AKIA''IOSFODNN7EXAMPLF' >"$R/k"
+git -C "$R" add k
+try_commit "feat: x"
+expect "pre-commit: and cpf's hook runs, once" "$ran$RC$(grep -c 'checking staged files' <<<"$OUT")" "own 11"
+git -C "$R" rm -q -f k
+printf '%s\n' "$PYTOOL" >"$R/.git/hooks/pre-commit"
+rm "$R/.git/hooks/pre-commit.legacy"
+install_hooks --check
+expect "pre-commit: installed with -f, it is reported" "$RC$(grep -c 'do not run.*: pre-commit;' <<<"$OUT")" 11
+
+# A plain hook that looks at its own name cannot be renamed.
+hooks_repo named
+# shellcheck disable=SC2016
+printf '#!/bin/sh\ncase "$0" in */pre-commit) echo own >>"$HLOG" ;; esac\n' >"$R/.git/hooks/pre-commit"
+chmod +x "$R/.git/hooks/pre-commit"
+install_hooks
+try_commit "feat: x"
+expect "a hook that reads \$0 stays in place and runs" "$ran" "own "
+install_hooks
+add_lines
+install_hooks
+expect "and with the printed line both run" "$RC$(grep -c 'Active: pre-commit' <<<"$OUT")" 01
+# One that only finds its directory can be.
+hooks_repo dirnamed
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n. "$(dirname "$0")/common.sh"\n' >"$R/.git/hooks/pre-commit"
+# shellcheck disable=SC2016
+echo 'echo own >>"$HLOG"' >"$R/.git/hooks/common.sh"
+chmod +x "$R/.git/hooks/pre-commit"
+install_hooks
+try_commit "feat: x"
+expect "a hook that uses dirname \$0 is chained and runs" "$ran$([[ -e "$R/.git/hooks/pre-commit.cpf-chained" ]] && echo chained)" "own chained"
+# A hook that was switched off (not executable) stays off.
+hooks_repo offhook
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho own >>"$HLOG"\n' >"$R/.git/hooks/pre-commit"
+chmod -x "$R/.git/hooks/pre-commit"
+install_hooks
+try_commit "feat: x"
+expect "a hook without the executable bit is not switched on" "$ran" ""
+
+# core.hooksPath outside the repository serves other repositories too.
+hooks_repo outside
+mkdir -p "$WORK/shared-hooks"
+git -C "$R" config core.hooksPath "$WORK/shared-hooks"
+install_hooks
+expect "a hooks directory outside the repository is left alone" "$RC$(ls "$WORK/shared-hooks")" 3
+# In the work tree, not husky's: missing hooks are added.
+hooks_repo intree
+mkdir "$R/.githooks"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho own >>"$HLOG"\n' >"$R/.githooks/pre-commit"
+chmod +x "$R/.githooks/pre-commit"
+git -C "$R" config core.hooksPath .githooks
+git -C "$R" add -A
+git_commit "$R" "chore: hooks"
+install_hooks
+expect "committed hooks stay; the free ones are added" "$RC$(git -C "$R" status --porcelain -uall | grep -c '^??')$(git -C "$R" diff --name-only)" 34
+
+# Doctor and the session hook notice.
+hooks_repo notice
+echo '{"platform": "x", "tools": []}' >"$WORK/registry.json"
+doctor() { OUT="$(bash "$R/.cpf/scripts/doctor.sh" --registry "$WORK/registry.json" --project-dir "$R" "$@" 2>&1)"; }
+doctor
+expect "doctor warns when the hooks are not installed" "$(grep -c "WARN: cpf's git hooks do not run" <<<"$OUT")" 1
+install_hooks
+doctor --output=json
+expect "and not when they are" "$(jq -r .checks.git_hooks_active <<<"$OUT")" true
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "nor does the session hook" "$RC$OUT" 0
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n. "$(dirname "$0")/husky.sh"\n' >"$R/.git/hooks/pre-commit"
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "a replaced hook is reported at the start of a session" "$(grep -c "^cpf: cpf's git hooks do not run.*: pre-commit; run: " <<<"$OUT")" 1
+rm -rf "$R/.cpf/scripts/hooks"
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "a project without cpf's git hooks has none to miss" "$RC$OUT" 0
+unset HLOG
 
 echo ""
 echo "Results: $PASSED passed, $FAILED failed"

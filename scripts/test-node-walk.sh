@@ -64,12 +64,24 @@ P="$(project ts '{"name": "x", "devDependencies": {"typescript": "5.0.0"}}')"
 printf '{}\n' >"$P/tsconfig.json"
 git -C "$P" add -A
 run "$P"
-if [[ "$RC" -eq 2 ]] && grep -q 'typescript is in package.json but not installed (npm ci)' <<<"$OUT" \
+if [[ "$RC" -eq 2 ]] && grep -q 'typescript is in package.json but not installed' <<<"$OUT" \
     && ! grep -q 'npx called' <<<"$OUT"; then
     pass "declared but uninstalled typescript fails, without npx"
 else
     fail "typescript: exit $RC; $(grep -E 'TypeScript|npx' <<<"$OUT" | head -2)"
 fi
+
+# hooks.verify-quality.on_missing_runner decides, as for the other tools.
+mkdir -p "$P/.cpf"
+for mode in warn skip; do
+    printf '{"hooks": {"verify-quality": {"on_missing_runner": "%s"}}}\n' "$mode" >"$P/.cpf/policy.json"
+    run "$P"
+    if [[ "$RC" -eq 0 ]] && grep -qi "$mode: TypeScript (.): typescript is in package.json" <<<"$OUT"; then
+        pass "uninstalled typescript with on_missing_runner = $mode"
+    else
+        fail "typescript, $mode: exit $RC; $(grep -E 'TypeScript' <<<"$OUT" | head -2)"
+    fi
+done
 
 P="$(project failing '{"name": "x", "scripts": {"test": "exit 1"}}')"
 git -C "$P" add -A

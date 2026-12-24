@@ -160,6 +160,45 @@ for gone in lib/g.go lib; do
     done
 done
 
+# A module that go.work does not list, and a go.work that CI does not have.
+P6="$WORK/up/work"
+mkdir -p "$P6/a" "$P6/b" "$P6/.cpf"
+for m in a b; do printf 'module example.com/%s\n\ngo 1.21\n' "$m" >"$P6/$m/go.mod"; done
+printf 'package main\n\nfunc main() {}\n' >"$P6/a/main.go"
+printf 'package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Printf("%%d\\n", "x")\n}\n' >"$P6/b/main.go"
+cp "$P5/.cpf/policy.json" "$P6/.cpf/"
+printf 'go 1.21\n\nuse ./a\n' >"$P6/go.work"
+git -C "$P6" init -q -b feat
+work_case() { # <label>
+    local b verdicts=""
+    for b in "agent" "git --staged" "ci"; do
+        rc=0
+        # shellcheck disable=SC2086
+        OUT="$(cd "$P6" && CLAUDE_PROJECT_DIR="$P6" bash "$VERIFY" --boundary $b 2>&1)" || rc=$?
+        verdicts+="$rc$(grep -c 'PASS: go vet (a)' <<<"$OUT" || true)$(grep -c 'FAIL: go vet (b)' <<<"$OUT" || true) "
+    done
+    if [[ "$verdicts" == "211 211 211 " ]]; then pass "$1"; else fail "$1: exit, a passed, b failed: $verdicts"; fi
+}
+git -C "$P6" add -A
+work_case "a module that go.work does not list is vetted at every boundary"
+git -C "$P6" rm -q --cached go.work
+echo go.work >"$P6/.gitignore"
+git -C "$P6" add -A
+work_case "so it is with a go.work that git ignores"
+rm "$P6/go.work"
+printf 'go 1.21\n\nuse ./none\n' >"$WORK/up/go.work"
+work_case "and with one above the repository"
+rm "$WORK/up/go.work"
+# Files that no build here includes: said, not passed over.
+printf '//go:build neverhere\n\npackage main\n' >"$P6/b/main.go"
+rc=0
+OUT="$(cd "$P6" && CLAUDE_PROJECT_DIR="$P6" bash "$VERIFY" --boundary ci 2>&1)" || rc=$?
+if [[ "$rc" -eq 0 ]] && grep -q 'SKIP: go vet (b): build constraints' <<<"$OUT"; then
+    pass "a module with no file for this platform gets a line"
+else
+    fail "excluded files: exit $rc; $(grep 'go vet' <<<"$OUT")"
+fi
+
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -227,7 +227,7 @@ cpf_mise_which() {
         CPF_MISE_PATH="${out%%$'\n'*}"
         return 0
     fi
-    errfile="$(mktemp "${TMPDIR:-/tmp}/cpf-mise.XXXXXX")" || {
+    errfile="$(mktemp "${_CPF_TMP:-${TMPDIR:-/tmp}}/cpf-mise.XXXXXX")" || {
         _cpf_mise_no_tmp "which $tool"
         return 1
     }
@@ -288,7 +288,7 @@ cpf_mise_path_setup() {
     _CPF_MISE_UNRESOLVED=""
     cpf_mise_active || return 0
     local errfile out="" dir prefix="" rc=0
-    errfile="$(mktemp "${TMPDIR:-/tmp}/cpf-mise.XXXXXX")" || {
+    errfile="$(mktemp "${_CPF_TMP:-${TMPDIR:-/tmp}}/cpf-mise.XXXXXX")" || {
         _cpf_mise_no_tmp bin-paths
         return 0
     }
@@ -400,7 +400,7 @@ cpf_mise_missing_installs() {
     fi
     local errfile out="" root rc=0
     root="$(cd -P "$CPF_PROJECT_ROOT" 2>/dev/null && pwd -P)" || root="$CPF_PROJECT_ROOT"
-    errfile="$(mktemp "${TMPDIR:-/tmp}/cpf-mise.XXXXXX")" || {
+    errfile="$(mktemp "${_CPF_TMP:-${TMPDIR:-/tmp}}/cpf-mise.XXXXXX")" || {
         _cpf_mise_no_tmp ls
         CPF_MISE_LIST_ERROR="$CPF_MISE_ERROR"
         return 0

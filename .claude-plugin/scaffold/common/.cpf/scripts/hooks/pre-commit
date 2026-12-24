@@ -28,6 +28,35 @@ if [[ "$CURRENT_BRANCH" == "main" || "$CURRENT_BRANCH" == "master" ]]; then
     fi
 fi
 
+# The projects this hook serves, one directory per line: the one at the top of
+# the repository and those below it that install-hooks.sh recorded; run as
+# <project>/.cpf/scripts/hooks/<hook> (from a hook manager), that project.
+cpf_projects() {
+    local top common record sub own=""
+    top="$(git rev-parse --show-toplevel)"
+    case "$0" in
+        .cpf/scripts/hooks/*) own="$PWD" ;;
+        */.cpf/scripts/hooks/*) own="${0%/.cpf/scripts/hooks/*}" ;;
+    esac
+    # Only a project of this repository.
+    [[ -z "$own" ]] || own="$(cd -P "$own" && pwd -P)"
+    if [[ -n "$own" && "$own/" == "$(cd -P "$top" && pwd -P)"/* ]]; then
+        printf '%s\n' "$own"
+        return 0
+    fi
+    common="$(git rev-parse --path-format=absolute --git-common-dir)"
+    [[ ! -f "$top/.cpf/runtime/verify.sh" ]] || printf '%s\n' "$top"
+    for record in "$common"/cpf-runtime-trusted@*; do
+        [[ -f "$record" ]] || continue
+        sub="${record##*/cpf-runtime-trusted@}"
+        sub="${sub//%2F//}"
+        sub="${sub//%25/%}"
+        [[ ! -f "$top/$sub/.cpf/runtime/verify.sh" ]] || printf '%s\n' "$top/$sub"
+    done
+}
+PROJECTS="$(cpf_projects)"
+TOP="$(git rev-parse --show-toplevel)"
+
 ERRORS=0
 
 # --- List the staged files ---
@@ -50,12 +79,13 @@ fi
 # The name and content rules are in the cpf checks runtime, shared with the
 # Claude Code protect-files hook. Without the runtime the commit fails
 # below, with the reason.
-SECRET_RULES="$(git rev-parse --show-toplevel)/.cpf/runtime/lib/cpf-secrets.sh"
+SECRET_RULES="${PROJECTS%%$'\n'*}"
+SECRET_RULES="${SECRET_RULES:-$TOP}/.cpf/runtime/lib/cpf-secrets.sh"
 if [[ -f "$SECRET_RULES" ]]; then
     # shellcheck source=../../runtime/lib/cpf-secrets.sh
     # shellcheck disable=SC1091
     source "$SECRET_RULES"
-elif [[ -d "$(git rev-parse --show-toplevel)/.cpf/runtime" ]]; then
+elif [[ -n "$PROJECTS" ]]; then
     # The hook is shared by every worktree; this branch has an older runtime.
     BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
     echo "Pre-commit: .cpf/runtime/lib/cpf-secrets.sh is missing; staged files cannot be scanned for secrets." >&2
@@ -74,29 +104,39 @@ check_forbidden_files() {
 }
 
 # --- Check for secrets in staged content ---
-# check_for_secrets <name to show> <object id>. The content goes straight
-# from git to the scan, which handles any bytes: a failed read is a failed
-# check, not an empty file.
-check_for_secrets() {
-    local file="$1" object="$2" kind rc=0
+# scan_objects <first> <last>: scan the staged contents OBJECTS[first..last]
+# (object ids; NAMES holds the names to show) as one stream, which goes
+# straight from git to the scan. One pipeline for all files: with one per
+# file, 1000 small files took 20 seconds. Only when something is found, or
+# the scan fails, the list is halved until the file is known.
+scan_objects() {
+    local first="$1" last="$2" kind middle rc=0
     kind="$(
         set +e +o pipefail
-        git cat-file blob "$object" | cpf_secret_scan
+        printf '%s\n' "${OBJECTS[@]:first:last - first + 1}" | git cat-file --batch | cpf_secret_scan
         rcs=("${PIPESTATUS[@]}")
-        [[ "${rcs[0]}" -eq 0 ]] || exit 3
-        exit "${rcs[1]}"
+        [[ "${rcs[1]}" -eq 0 ]] || exit 3
+        exit "${rcs[2]}"
     )" || rc=$?
+    [[ "$rc" -ne 1 ]] || return 0
+    if [[ "$first" -lt "$last" ]]; then
+        middle=$(((first + last) / 2))
+        scan_objects "$first" "$middle"
+        scan_objects "$((middle + 1))" "$last"
+        return 0
+    fi
     case "$rc" in
-        0) echo "  SECRET: $kind in $file" >&2 ;;
-        1) return 0 ;;
-        3) echo "BLOCKED: cannot read the staged content of $file" >&2 ;;
-        *) echo "  SECRET: $file could not be scanned (exit $rc)" >&2 ;;
+        0) echo "  SECRET: $kind in ${NAMES[first]}" >&2 ;;
+        3) echo "BLOCKED: cannot read the staged content of ${NAMES[first]}" >&2 ;;
+        *) echo "  SECRET: ${NAMES[first]} could not be scanned (exit $rc)" >&2 ;;
     esac
-    return 1
+    ERRORS=$((ERRORS + 1))
 }
 
 # --- Main ---
 echo "Pre-commit: checking staged files..."
+OBJECTS=()
+NAMES=()
 
 while IFS= read -r -d '' record && IFS= read -r -d '' file; do
     # A file name may hold control characters: one line per message.
@@ -111,24 +151,39 @@ while IFS= read -r -d '' record && IFS= read -r -d '' file; do
 
     # The staged content is read by object id. A submodule (mode 160000)
     # has none.
-    read -r _ mode _ object _ <<<"$record"
-    if [[ "$mode" == 160000 ]]; then
+    record="${record#* }"
+    if [[ "${record%% *}" == 160000 ]]; then
         continue
     fi
-    if ! check_for_secrets "$shown" "$object"; then
-        ERRORS=$((ERRORS + 1))
-    fi
+    record="${record#* * }"
+    OBJECTS+=("${record%% *}")
+    NAMES+=("$shown")
 done <"$STAGED_LIST"
+
+if [[ "${#OBJECTS[@]}" -gt 0 ]]; then
+    # git cat-file --batch reports a missing object in its output, not in
+    # its exit code.
+    if ! CHECKED="$(printf '%s\n' "${OBJECTS[@]}" | git cat-file --batch-check='%(objecttype)' | sort -u)" \
+        || [[ "$CHECKED" != blob ]]; then
+        for ((i = 0; i < ${#OBJECTS[@]}; i++)); do
+            if ! git cat-file blob "${OBJECTS[i]}" >/dev/null; then
+                echo "BLOCKED: cannot read the staged content of ${NAMES[i]}" >&2
+                ERRORS=$((ERRORS + 1))
+            fi
+        done
+    fi
+    scan_objects 0 "$((${#OBJECTS[@]} - 1))"
+fi
 
 # Lint: the cpf checks runtime (the same checks the Stop hook and CI run),
 # on staged content.
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-RUNTIME="$REPO_ROOT/.cpf/runtime/verify.sh"
-if [[ -f "$RUNTIME" ]]; then
-    if ! CLAUDE_PROJECT_DIR="$REPO_ROOT" bash "$RUNTIME" --boundary git --staged; then
+while IFS= read -r PROJECT; do
+    [[ -n "$PROJECT" ]] || continue
+    if ! CLAUDE_PROJECT_DIR="$PROJECT" bash "$PROJECT/.cpf/runtime/verify.sh" --boundary git --staged </dev/null; then
         ERRORS=$((ERRORS + 1))
     fi
-else
+done <<<"$PROJECTS"
+if [[ -z "$PROJECTS" ]]; then
     # .git/hooks is shared by every worktree: a branch cut before the
     # runtime was added gets this hook without the runtime.
     BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"

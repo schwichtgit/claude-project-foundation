@@ -23,7 +23,17 @@ parse_args() {
   if [[ "$OUTPUT_FORMAT" != "text" && "$OUTPUT_FORMAT" != "json" ]]; then
     echo "Invalid output format: $OUTPUT_FORMAT (must be text or json)" >&2; exit 1
   fi
-  [[ -z "$PROJECT_DIR" ]] && PROJECT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")"
+  if [[ -z "$PROJECT_DIR" ]]; then
+    # The nearest directory with a .cpf/, up to the top of the repository, as
+    # everywhere (cpf_find_project in .cpf/runtime/lib/cpf-tools.sh).
+    local top
+    top="$(git rev-parse --show-toplevel 2>/dev/null)" || top=""
+    PROJECT_DIR="$(pwd -P)"
+    while [[ -n "$top" && ! -d "$PROJECT_DIR/.cpf" && "$PROJECT_DIR" == "$top"/* ]]; do
+      PROJECT_DIR="${PROJECT_DIR%/*}"
+    done
+    [[ -d "$PROJECT_DIR/.cpf" ]] || PROJECT_DIR="${top:-$PWD}"
+  fi
   if [[ -z "$REGISTRY_PATH" ]]; then
     # INFRA-031: registry is no longer projected to the host; resolve
     # via cpf-resolve-asset.sh, which checks
@@ -321,6 +331,31 @@ main() {
     dup_msg+=$'\n'"  Retire the project hook, or set hooks.verify-quality.orchestrator to none."
     policy_warn_msg="${policy_warn_msg:+$policy_warn_msg$'\n'}$dup_msg"
   fi
+  # Does git run cpf's hooks and the project's own? A hook manager writes its
+  # hooks anew on its next install.
+  local installer="$PROJECT_DIR/.cpf/scripts/install-hooks.sh" hooks_note="" hooks_active="true"
+  if [[ "$is_cpf_source_repo" == "false" && -f "$installer" ]] \
+    && grep -q -e '--check' "$installer" && git -C "$PROJECT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+    if ! hooks_note="$(cd "$PROJECT_DIR" && CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$installer" --check 2>/dev/null)" \
+      && [[ -n "$hooks_note" ]]; then
+      hooks_active="false"
+      warnings=$((warnings + 1))
+      policy_warn_msg="${policy_warn_msg:+$policy_warn_msg$'\n'}WARN: ${hooks_note//$'\n'/$'\n'WARN: }"
+    fi
+  fi
+  # Files that upgrade left as they are because the project has edited them:
+  # "<sha256 of the version not taken>  <path>" lines.
+  local kept="" kept_json="[]" line
+  if [[ -f "$PROJECT_DIR/.cpf/kept-files.txt" ]]; then
+    kept="$(awk 'length($1) == 64 && NF > 1 { sub(/^[^ ]+ +/, ""); sub(/\r$/, ""); print }' "$PROJECT_DIR/.cpf/kept-files.txt")"
+  fi
+  if [[ -n "$kept" ]]; then
+    kept_json="$(jq -R . <<<"$kept" | jq -s .)"
+    warnings=$((warnings + 1))
+    line="WARN: files with your own changes are still on an older cpf version;"
+    line+=$'\n'"  /cpf:specforge upgrade offers to merge the new one:"
+    policy_warn_msg="${policy_warn_msg:+$policy_warn_msg$'\n'}$line"$'\n'"    ${kept//$'\n'/$'\n'    }"
+  fi
   # Pin compliance (.cpf/runtime/pins.sh): reported, never a doctor failure.
   local pins_sh="$PROJECT_DIR/.cpf/runtime/pins.sh"
   if [[ "$OUTPUT_FORMAT" == "json" ]]; then
@@ -329,8 +364,8 @@ main() {
       pins_json="$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$pins_sh" report --json 2>/dev/null || echo null)"
     fi
     output_json "$platform" "$project_types_str" "$results" "$passed" "$warnings" "$failures" "$policy_present" \
-      | jq --argjson p "${pins_json:-null}" --argjson d "$duplicate_task_hook" \
-        '. + {pins: $p} | .checks.duplicate_task_stop_hook = $d'
+      | jq --argjson p "${pins_json:-null}" --argjson d "$duplicate_task_hook" --argjson h "$hooks_active" --argjson k "$kept_json" \
+        '. + {pins: $p} | .checks.duplicate_task_stop_hook = $d | .checks.git_hooks_active = $h | .checks.kept_files = $k'
   else
     output_text "$platform" "$project_types_str" "$results" "$passed" "$warnings" "$failures" "$missing_required" "$policy_warn_msg"
     if [[ -f "$pins_sh" ]]; then

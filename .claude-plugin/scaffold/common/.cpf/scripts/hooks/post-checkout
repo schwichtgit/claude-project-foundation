@@ -39,22 +39,23 @@ _cpf_runtime_record() { # <checkout root>
     printf '%s' "$out"
 }
 
-# Return 0 when <root>'s .cpf/runtime/ matches the record install-hooks.sh
-# wrote ($(git rev-parse --git-common-dir)/cpf-runtime-trusted). Otherwise
-# print the one line and return 1: an automatic trigger never runs runtime
-# code that a checkout (a fetched branch) brought in unvetted.
-_cpf_runtime_trusted() { # <checkout root>
-    local root="$1" common record="" now=""
-    common="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
-        git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
-    if [[ -n "$common" && -f "$common/cpf-runtime-trusted" ]]; then
-        record="$(<"$common/cpf-runtime-trusted")"
+# Return 0 when <root>'s .cpf/runtime/ matches the <record> file that
+# install-hooks.sh wrote (cpf-runtime-trusted in the shared git dir, with
+# "@<path>" for a project below the top). Otherwise print the one line and
+# return 1: an automatic trigger never runs runtime code that a checkout (a
+# fetched branch) brought in unvetted.
+_cpf_runtime_trusted() { # <project root> <record file>
+    local root="$1" record="" now=""
+    if [[ -f "$2" ]]; then
+        record="$(<"$2")"
         now="$(_cpf_runtime_record "$root")" || now=""
     fi
     if [[ -n "$record" && "$record" == "${now%$'\n'}" ]]; then
         return 0
     fi
-    echo "cpf: .cpf/runtime differs from the trusted copy; toolchain check skipped. Run: bash .cpf/runtime/pins.sh status (to trust this runtime: bash .cpf/scripts/install-hooks.sh)"
+    local where=""
+    [[ "$root" == "$ROOT" ]] || where="${root#"$ROOT"/}: "
+    echo "cpf: $where.cpf/runtime differs from the trusted copy; toolchain check skipped. Run: bash .cpf/runtime/pins.sh status (to trust this runtime: bash .cpf/scripts/install-hooks.sh)"
     return 1
 }
 
@@ -74,11 +75,42 @@ if [[ -x "$0.cpf-chained" ]]; then
     "$0.cpf-chained" "$@" || rc=$?
 fi
 
-# git runs this hook at the top of the checkout.
+# git runs this hook at the top of the checkout. An installed copy serves the
+# project there and those below it that install-hooks.sh recorded; run as
+# <project>/.cpf/scripts/hooks/post-checkout (from a hook manager), that project.
 _cpf_safe_path "$PWD"
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit "$rc"
-# Runtimes without toolchain support (a branch cut before it): nothing.
-if [[ -f "$ROOT/.cpf/runtime/lib/cpf-toolchain.sh" ]] && _cpf_runtime_trusted "$ROOT"; then
-    CLAUDE_PROJECT_DIR="$ROOT" bash "$ROOT/.cpf/runtime/pins.sh" trigger post-checkout "$@" </dev/null || true
-fi
+_cpf_safe_path "$ROOT"
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || exit "$rc"
+# git sets GIT_DIR, possibly relative, for its hooks.
+for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
+
+_cpf_trigger() { # <path of the project, empty at the top> <record file> <args...>
+    local project="$ROOT${1:+/$1}" record="$2"
+    shift 2
+    # Runtimes without toolchain support (a branch cut before it): nothing.
+    [[ -f "$project/.cpf/runtime/lib/cpf-toolchain.sh" ]] || return 0
+    _cpf_runtime_trusted "$project" "$record" || return 0
+    (cd "$project" && CLAUDE_PROJECT_DIR="$project" \
+        bash "$project/.cpf/runtime/pins.sh" trigger post-checkout "$@" </dev/null) || true
+}
+
+ONLY="*"
+case "$0" in
+    .cpf/scripts/hooks/*) ONLY="" ;;
+    */.cpf/scripts/hooks/*)
+        ONLY="$(cd -P "${0%/.cpf/scripts/hooks/*}" 2>/dev/null && pwd -P)" || ONLY=""
+        ONLY="${ONLY#"$(cd -P "$ROOT" && pwd -P)"}"
+        ONLY="${ONLY#/}"
+        ;;
+esac
+[[ -n "$ONLY" && "$ONLY" != "*" ]] || _cpf_trigger "" "$COMMON/cpf-runtime-trusted" "$@"
+for record in "$COMMON"/cpf-runtime-trusted@*; do
+    [[ -f "$record" ]] || continue
+    sub="${record##*/cpf-runtime-trusted@}"
+    sub="${sub//%2F//}"
+    sub="${sub//%25/%}"
+    [[ "$ONLY" == "*" || "$ONLY" == "$sub" ]] || continue
+    _cpf_trigger "$sub" "$record" "$@"
+done
 exit "$rc"

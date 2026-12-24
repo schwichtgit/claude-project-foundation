@@ -7,8 +7,8 @@
 #                                      Jenkins junit step)
 #   report.sh text   [<report.json>]   one line per gate
 #
-# The report defaults to the git dir's cpf-verify-report.json, where
-# verify.sh writes it unless given --report. A missing, truncated, or
+# The report defaults to the project's cpf-verify-report.json in the git
+# dir, where verify.sh writes it unless given --report. A missing, truncated, or
 # otherwise unusable report renders a one-line notice and exits 0:
 # rendering never decides a verdict.
 
@@ -18,7 +18,11 @@ FORMAT="${1:-}"
 REPORT="${2:-}"
 if [[ -z "$REPORT" ]]; then
     gd="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
-    REPORT="${gd:+$gd/}cpf-verify-report.json"
+    # shellcheck source=lib/cpf-tools.sh
+    # shellcheck disable=SC1091
+    source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/cpf-tools.sh"
+    cpf_project_suffix "${CLAUDE_PROJECT_DIR:-$(cpf_find_project "$PWD" "" "${BASH_SOURCE[0]%/*}")}"
+    REPORT="${gd:+$gd/}cpf-verify-report$CPF_PROJECT_SUFFIX.json"
 fi
 
 case "$FORMAT" in
