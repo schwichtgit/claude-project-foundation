@@ -58,7 +58,9 @@ if [[ -n "$HOOKS_REL" ]]; then
     # Check each command path (replace ${CLAUDE_PLUGIN_ROOT} with repo root)
     while IFS= read -r cmd; do
         [[ -z "$cmd" ]] && continue
-        SCRIPT="${cmd/\$\{CLAUDE_PLUGIN_ROOT\}/.}"
+        # Shell form, placeholder in double quotes ("${CLAUDE_PLUGIN_ROOT}"/...).
+        SCRIPT="${cmd//\"/}"
+        SCRIPT="${SCRIPT/\$\{CLAUDE_PLUGIN_ROOT\}/.}"
         check "hook script exists: $cmd" test -f "$SCRIPT"
     done < <(jq -r '.. | .command? // empty' "$HOOKS_REL" 2>/dev/null)
 fi

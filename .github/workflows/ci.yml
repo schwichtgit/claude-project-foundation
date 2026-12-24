@@ -13,12 +13,14 @@ on:
 permissions:
   contents: read
 
-# One run per PR (or ref). PR `edited` events re-run CI on the same
-# commit; without this, two runs overlap and the one that finishes last
-# sets the commit status. Pushes to the default branch are never
-# cancelled.
+# One run per PR: `edited` events re-run CI on the same commit; without
+# this, two runs overlap and the one that finishes last sets the commit
+# status. Every other run (a push to the default branch, a manual run) has
+# a group of its own: in a shared group GitHub cancels a waiting run when a
+# newer one arrives, whatever cancel-in-progress says, and a commit would
+# go unchecked.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -29,8 +31,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install pinned linters (package-lock.json)
@@ -49,15 +51,22 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Release tags are needed by gen-known-upstream.sh --check.
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install pinned linters (package-lock.json)
         run: npm ci
+      # test-verify-robustness.sh runs the language lint with real tools.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+          cache: false
+      - name: PyYAML for the YAML lint tests
+        run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
       - name: Resolver-usage lint
         run: bash .claude-plugin/lib/lint-resolver-usage.sh
       - name: Namespace discipline check
@@ -108,14 +117,20 @@ jobs:
         run: bash scripts/gen-known-upstream.sh --check
       - name: End-to-end upgrade from alpha.10
         run: bash scripts/test-upgrade-e2e.sh
+      - name: Upgrade scenarios from alpha.14
+        run: bash scripts/test-upgrade-alpha14.sh
       - name: Boundary parity (agent, git, ci give one verdict)
         run: bash scripts/test-boundary-parity.sh
       - name: Commit-rule parity (commit-msg, PR hook, CI)
         run: bash scripts/test-commit-rules.sh
+      - name: Commit range and input failure test
+        run: bash scripts/test-commit-range.sh
       - name: Commit-msg hook test
         run: bash scripts/test-commit-msg.sh
       - name: Hook contract test
         run: bash scripts/test-hooks.sh
+      - name: validate-bash hook test
+        run: bash scripts/test-validate-bash.sh
       - name: Hook worktree root test
         run: bash scripts/test-hook-worktree-root.sh
       - name: Pipefail guard test
@@ -124,12 +139,20 @@ jobs:
         run: bash scripts/test-go-walk.sh
       - name: Node walk test
         run: bash scripts/test-node-walk.sh
+      - name: Init policy and migration record test
+        run: bash scripts/test-init-policy.sh
       - name: Optional mise resolution test
         run: bash scripts/test-mise-resolve.sh
+      - name: Pinned toolchain test
+        run: bash scripts/test-toolchain.sh
       - name: CI ordering test
         run: bash scripts/test-ci-ordering.sh
+      - name: CI template behavior test
+        run: bash scripts/test-ci-templates.sh
       - name: Verify report test
         run: bash scripts/test-verify-report.sh
+      - name: Verify robustness test
+        run: bash scripts/test-verify-robustness.sh
       - name: Hook JSON key test
         run: bash scripts/test-json-keys.sh
       - name: Scaffold quality test
@@ -146,7 +169,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Validate commits and PR title (cpf checks runtime)
@@ -172,55 +195,13 @@ jobs:
   plugin-validation:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Validate plugin.json
-        run: |
-          echo "--- plugin.json structure ---"
-          jq empty .claude-plugin/plugin.json
-          echo "PASS: plugin.json is valid JSON"
-
-          # Verify required fields
-          jq -e '.name' .claude-plugin/plugin.json > /dev/null
-          jq -e '.version' .claude-plugin/plugin.json > /dev/null
-          jq -e '.hooks' .claude-plugin/plugin.json > /dev/null
-          echo "PASS: required fields present"
-      - name: Validate referenced paths
-        run: |
-          echo "--- Checking skills directory ---"
-          SKILLS_PATH=$(jq -r '.skills // empty' .claude-plugin/plugin.json)
-          if [ -n "$SKILLS_PATH" ]; then
-            test -d "$SKILLS_PATH" || { echo "FAIL: $SKILLS_PATH not found"; exit 1; }
-            echo "  OK: $SKILLS_PATH"
-          fi
-
-          echo "--- Checking agent files ---"
-          for path in $(jq -r '.agents[]? // empty' .claude-plugin/plugin.json); do
-            test -f "$path" || { echo "FAIL: $path not found"; exit 1; }
-            echo "  OK: $path"
-          done
-          echo "PASS: all referenced paths exist"
-      - name: Validate hooks.json
-        run: |
-          HOOKS_PATH=$(jq -r '.hooks' .claude-plugin/plugin.json)
-
-          echo "--- hooks.json structure ---"
-          jq empty "$HOOKS_PATH"
-          echo "PASS: hooks.json is valid JSON"
-
-          echo "--- Checking hook script paths ---"
-          jq -r '.. | .command? // empty' "$HOOKS_PATH" | while IFS= read -r cmd; do
-            SCRIPT=$(echo "$cmd" | sed 's|\${CLAUDE_PLUGIN_ROOT}|.|g')
-            if [ ! -f "$SCRIPT" ]; then
-              echo "FAIL: $SCRIPT not found (from $cmd)"
-              exit 1
-            fi
-            echo "  OK: $cmd"
-          done
-          echo "PASS: all hook scripts exist"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate the manifest and every path it references
+        run: bash scripts/validate-plugin.sh
       - name: Validate SKILL.md exists
         run: |
           SKILLS_PATH=$(jq -r '.skills // empty' .claude-plugin/plugin.json)
-          find "$SKILLS_PATH" -name 'SKILL.md' | head -1 | grep -q .
+          [ -n "$(find "$SKILLS_PATH" -name 'SKILL.md')" ]
           echo "PASS: SKILL.md exists in $SKILLS_PATH"
 
   # ---------------------------------------------------------------------------
@@ -231,25 +212,31 @@ jobs:
     needs: [lint, tests, commit-standards, plugin-validation]
     runs-on: ubuntu-latest
     steps:
+      # Only success passes. This job runs under always(), so accepting
+      # `cancelled` or `skipped` would turn the required summary green for
+      # a check that never ran. The one exception is commit-standards,
+      # whose own condition skips it outside pull requests.
       - name: Check results
+        env:
+          EVENT: ${{ github.event_name }}
+          LINT: ${{ needs.lint.result }}
+          TESTS: ${{ needs.tests.result }}
+          COMMITS: ${{ needs.commit-standards.result }}
+          PLUGIN: ${{ needs.plugin-validation.result }}
         run: |
-          echo "Lint:     ${{ needs.lint.result }}"
-          echo "Tests:    ${{ needs.tests.result }}"
-          echo "Commits:  ${{ needs.commit-standards.result }}"
-          echo "Plugin:   ${{ needs.plugin-validation.result }}"
+          echo "Lint:     $LINT"
+          echo "Tests:    $TESTS"
+          echo "Commits:  $COMMITS"
+          echo "Plugin:   $PLUGIN"
 
-          for result in "${{ needs.lint.result }}" "${{ needs.tests.result }}" "${{ needs.commit-standards.result }}" "${{ needs.plugin-validation.result }}"; do
-            # Only success (or a job skipped by its own condition) passes.
-            # `cancelled` must fail too: this job runs under always(), so a
-            # cancelled or timed-out check would otherwise turn the
-            # required summary green.
-            case "$result" in
-              success | skipped) ;;
-              *)
-                echo "One or more checks did not pass ($result)."
-                exit 1
-                ;;
-            esac
+          if [[ "$EVENT" != pull_request && "$COMMITS" == skipped ]]; then
+            COMMITS=success
+          fi
+          for result in "$LINT" "$TESTS" "$COMMITS" "$PLUGIN"; do
+            if [[ "$result" != success ]]; then
+              echo "One or more checks did not pass (${result:-no result})."
+              exit 1
+            fi
           done
 
           echo "All checks passed."
