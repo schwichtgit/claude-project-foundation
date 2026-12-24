@@ -2223,6 +2223,199 @@ reset_log
 pins "$R" ensure
 expect "groups of a root without [project]" "$(grep -c '^uv sync --frozen --inexact --group lint | ' "$LOG")" 1
 
+# --- 18. uv projects below the root ------------------------------------------------------
+echo "=== uv projects below the root ==="
+# uv_at <dir>: a uv project there.
+uv_at() {
+    mkdir -p "$1"
+    printf '[project]\nname = "x"\n' >"$1/pyproject.toml"
+    printf 'version = 1\n' >"$1/uv.lock"
+}
+synced_in() { # the directories in which uv synced, in order
+    sed -n "s,^uv sync [^|]*| $R/*,,p" "$LOG" | tr '\n' ' '
+}
+R="$(new_repo uvbelow)"
+uv_at "$R/api service"
+uv_at "$R/ingest"
+uv_lock "$R/ingest" 'dev = [{ name = "ruff" }]' 'lint = [{ name = "mypy" }]'
+git -C "$R" add -A
+git_commit "$R"
+pins "$R" status
+expect "npm at the root, two uv projects below: stale" "$RC" 1
+reset_log
+pins "$R" ensure
+expect "ensure: npm once, uv in each project" "$RC:$(calls npm):$(synced_in)" "0:1:api service ingest "
+expect "with the extras and groups of that project" \
+    "$(grep -c "^uv sync --frozen --inexact --extra dev --group lint | $R/ingest\$" "$LOG"):$(grep -c "^uv sync --frozen --inexact | $R/api service\$" "$LOG")" 1:1
+if grep -q '^+ uv sync --frozen --inexact --extra dev --group lint (in ingest)$' <<<"$OUT"; then
+    pass "the log names the directory"
+else
+    fail "uv command in the log: $OUT"
+fi
+reset_log
+pins "$R" status
+expect "current afterwards, without asking uv" "$RC:$(calls uv)" 0:0
+expect "the same projects and flags as in the CI templates" "$(
+    cd "$R" && git ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+        d="$(dirname "$f")"
+        echo "$d:$(bash -c '. .cpf/runtime/lib/cpf-toolchain.sh && cpf_toolchain_uv_flags "$1"' _ "$d")"
+    done)" "api service:
+ingest:--extra dev --group lint"
+printf '# x\n' >>"$R/ingest/uv.lock"
+rm -f "$R/ingest/.venv/.fake-synced"
+reset_log
+pins "$R" status
+if [[ "$RC" -eq 1 ]] && grep -q 'changed: ingest/uv.lock)' <<<"$OUT" && ! grep -q 'api service' "$LOG" && [[ "$(calls uv)" -eq 1 ]]; then
+    pass "a changed lockfile below: stale, named, and only that project is asked"
+else
+    fail "changed ingest/uv.lock (rc=$RC): $OUT; $(cat "$LOG")"
+fi
+pins "$R" ensure
+rm -rf "$R/api service/.venv"
+pins "$R" status
+if [[ "$RC" -eq 1 ]] && grep -q 'api service/.venv/pyvenv.cfg' <<<"$OUT"; then
+    pass "a deleted .venv below: stale"
+else
+    fail "deleted api service/.venv (rc=$RC): $OUT"
+fi
+verify "$R" git
+if [[ "$RC" -eq 2 ]] && grep -q 'toolchain is stale (.*); run: bash .cpf/runtime/pins.sh ensure' <<<"$OUT"; then
+    pass "a commit names the command"
+else
+    fail "commit with a stale project below (rc=$RC): $OUT"
+fi
+pins "$R" ensure
+git -C "$R" commit -qam "chore: lock" --no-verify
+pins "$R" status
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null 2>&1)
+# Without a decision in favour of a sync: only a line, when there is something to say.
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "session start, current: nothing to say" "$OUT" ""
+printf '# y\n' >>"$R/ingest/uv.lock"
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "session start, uncommitted change of a lockfile below: said, not synced" \
+    "$(grep -c 'not synced automatically' <<<"$OUT")" 1
+git -C "$R" checkout -q ingest/uv.lock
+# A new worktree has them all.
+CLAUDECODE=1 git -C "$R" worktree add -q "$WORK/uvbelow-wt" -b uvbelow-wt >/dev/null 2>&1
+for ((i = 0; i < 100; i++)); do [[ -f "$R/.git/worktrees/uvbelow-wt/cpf-toolchain.stamp" ]] && break; sleep 0.1; done
+expect "a new worktree: every project is synced" \
+    "$(cd "$WORK/uvbelow-wt" && for d in ./*/.venv node_modules; do [[ ! -d "$d" ]] || printf '%s ' "$d"; done)" "./api service/.venv ./ingest/.venv node_modules "
+# An automatic sync ends with the commit it was trusted for.
+R="$(new_repo uvbelow-move none)"
+uv_at "$R/a"
+uv_at "$R/b"
+printf '[build-system]\n' >>"$R/a/pyproject.toml"
+echo 'git commit -q --no-verify --allow-empty -m "chore: other"' >"$R/a/backend.sh"
+git -C "$R" add -A
+git_commit "$R"
+reset_log
+(cd "$R" && CPF_TC_HEAD="$(git rev-parse HEAD)" bash .cpf/runtime/pins.sh trigger new >/dev/null 2>&1)
+wait_unlocked "$R/.git"
+expect "another commit between two projects: the automatic sync stops" "$(synced_in)" "a "
+# What is left out.
+R="$(new_repo uvbelow-out none)"
+uv_at "$R/app"
+for d in tests/fixtures/f vendor/v ignored other/sub optout untracked; do uv_at "$R/$d"; done
+echo ignored >>"$R/.gitignore"
+mkdir "$R/other/.cpf"
+echo '{"hooks": {}}' >"$R/other/.cpf/policy.json"
+printf '[tool.cpf.hooks]\nskip = ["ruff", "pytest"]\n' >>"$R/optout/pyproject.toml"
+printf '\n[[package]]\nname = "ruff"\nversion = "1.0.0"\n' >>"$R/optout/uv.lock"
+uv_at "$R/half=out"
+printf '[tool.cpf.hooks]\nskip = ["pytest"]\n' >>"$R/half=out/pyproject.toml"
+printf '\n[[package]]\nname = "ruff"\nversion = "1.0.0"\n' >>"$R/half=out/uv.lock"
+uv_at "$R/ws"
+uv_at "$R/ws/packages/m"
+uv_at "$R/ws/lib"
+printf '[tool.uv.workspace]\nmembers = ["packages/*"]\n' >>"$R/ws/pyproject.toml"
+cat >"$R/ws/uv.lock" <<'TOML'
+version = 1
+
+[manifest]
+members = [
+    "m",
+    "ws",
+]
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+source = { editable = "lib" }
+
+[[package]]
+name = "m"
+version = "0.1.0"
+source = { editable = "packages/m" }
+
+[[package]]
+name = "shared"
+version = "0.1.0"
+source = { directory = "../shared" }
+
+[[package]]
+name = "ws"
+version = "0.1.0"
+source = { virtual = "." }
+TOML
+mkdir "$R/shared"
+printf '[project]\nname = "shared"\n' >"$R/shared/pyproject.toml"
+git -C "$R" add -A
+git -C "$R" rm -rq --cached untracked
+git_commit "$R"
+reset_log
+pins "$R" ensure
+expect "left out: fixtures, vendored, ignored, another cpf project, opted out, a workspace member" \
+    "$RC:$(synced_in)" "0:app half=out ws/lib ws "
+pins "$R" status
+expect "and the rest is current" "$RC" 0
+for f in ws/packages/m shared; do
+    printf 'dependencies = []\n' >>"$R/$f/pyproject.toml"
+    rm -f "$R/ws/.venv/.fake-synced"
+    pins "$R" status
+    expect "a changed manifest of $f: its workspace is stale" "$RC:$(grep -c "changed: $f/pyproject.toml)" <<<"$OUT")" 1:1
+    pins "$R" ensure
+done
+# toolchain.sync_command replaces everything, and depends on everything.
+R="$(new_repo uvbelow-custom none)"
+uv_at "$R/app"
+jq '.toolchain = {sync_command: "echo x >>ran"}' "$R/.cpf/policy.json" >"$WORK/pj" && cp "$WORK/pj" "$R/.cpf/policy.json"
+echo ran >>"$R/.gitignore"
+git -C "$R" add -A
+git_commit "$R"
+reset_log
+pins "$R" ensure
+expect "sync_command: it alone runs" "$RC:$(calls uv):$(grep -c x "$R/ran")" 0:0:1
+printf '# x\n' >>"$R/app/uv.lock"
+pins "$R" status
+expect "sync_command: a lockfile below is an input" "$RC" 1
+# No uv on this machine.
+R="$(new_repo uvbelow-uvless none)"
+uv_at "$R/app"
+git -C "$R" add -A
+mkdir -p "$WORK/nouv"
+for t in bash sh git jq awk sed grep cut head tail mktemp rm cat dirname basename find sort tr env uname ls mkdir rmdir cp mv chmod ps stat sleep date wc; do
+    p="$(type -P "$t")" && ln -sf "$p" "$WORK/nouv/$t"
+done
+RC=0
+OUT="$(cd "$R" && PATH="$WORK/nouv" bash .cpf/runtime/pins.sh ensure 2>&1)" || RC=$?
+if [[ "$RC" -eq 1 ]] && grep -q 'uv is not installed' <<<"$OUT"; then
+    pass "ensure without uv says that uv is not installed"
+else
+    fail "ensure without uv (rc=$RC): $OUT"
+fi
+# Every project of a large repository: the size of one argument is limited.
+R="$(new_repo uvbelow-many none)"
+for ((i = 0; i < 500; i++)); do uv_at "$R/services/a-service-with-a-long-name-$i"; done
+git -C "$R" add -A
+for ((i = 0; i < 500; i++)); do
+    mkdir "$R/services/a-service-with-a-long-name-$i/.venv"
+    echo "home = /x" >"$R/services/a-service-with-a-long-name-$i/.venv/pyvenv.cfg"
+    : >"$R/services/a-service-with-a-long-name-$i/.venv/.fake-synced"
+done
+pins "$R" status
+expect "500 projects: the stamp is written" "$RC:$(jq '.entries | length' "$R/.git/cpf-toolchain.stamp" 2>/dev/null)" 0:1503
+
 # --- 19. install-hooks.sh over links ---------------------------------------------------
 echo "=== install-hooks.sh over links ==="
 R="$(new_repo hooklink)"

@@ -47,7 +47,16 @@ CPF_TC_HEAD="${CPF_TC_HEAD:-}"
 # friends, possibly relative) once the checkout root is known: every git
 # and sync command below then works on CPF_TC_ROOT itself.
 _cpf_tc_clear_git_env() {
-    local v
+    local v any=0
+    # Usually there is none, and git need not be asked for its list.
+    for v in ${!GIT_@}; do
+        case "$v" in
+            GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_CONFIG_GLOBAL | GIT_CONFIG_SYSTEM | GIT_CONFIG_NOSYSTEM \
+                | GIT_EDITOR | GIT_SEQUENCE_EDITOR | GIT_PAGER | GIT_ASKPASS | GIT_SSH | GIT_SSH_COMMAND | GIT_TERMINAL_PROMPT) ;;
+            *) any=1 ;;
+        esac
+    done
+    [[ "$any" -eq 1 ]] || return 0
     while IFS= read -r v; do
         [[ -n "$v" ]] && unset "$v"
     done < <(git rev-parse --local-env-vars 2>/dev/null || true)
@@ -257,10 +266,11 @@ _cpf_tc_wait_step() { # <pid>
     return "$rc"
 }
 
-# Run one sync step from the checkout root, stdin closed.
-_cpf_tc_run_step() {
-    local step="$1" rc=0 errf
-    echo "+ $(cpf_toolchain_step_cmd "$step")"
+# Run one sync step from the checkout root, stdin closed; for uv, in the
+# project in <dir>.
+_cpf_tc_run_step() { # <step> [dir]
+    local step="$1" dir="${2:-.}" rc=0 errf
+    echo "+ $(cpf_toolchain_step_cmd "$step" "$dir")"
     case "$step" in
         mise)
             if ! command -v mise >/dev/null 2>&1; then
@@ -297,14 +307,18 @@ _cpf_tc_run_step() {
             _cpf_tc_exec "$CPF_TC_ROOT/$CPF_TC_NODE_LOCKDIR" "$step" "${args[@]}" || rc=$?
             ;;
         uv)
-            _cpf_tc_uv_flags
-            _cpf_tc_exec "$CPF_TC_ROOT" uv sync --frozen --inexact \
+            if ! command -v uv >/dev/null 2>&1; then
+                echo "cpf: uv is not installed, and there is a uv.lock; install it (https://docs.astral.sh/uv/), then run the sync again" >&2
+                return 1
+            fi
+            _cpf_tc_uv_flags "$dir"
+            _cpf_tc_exec "$CPF_TC_ROOT/$dir" uv sync --frozen --inexact \
                 ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} || rc=$?
             ;;
         custom) _cpf_tc_exec "$CPF_TC_ROOT" sh -c "$CPF_TC_SYNC_CMD" || rc=$? ;;
     esac
     if [[ "$rc" -ne 0 ]]; then
-        echo "cpf: sync step failed (rc=$rc): $(cpf_toolchain_step_cmd "$step")" >&2
+        echo "cpf: sync step failed (rc=$rc): $(cpf_toolchain_step_cmd "$step" "$dir")" >&2
     fi
     return "$rc"
 }
@@ -332,7 +346,7 @@ _cpf_tc_head() { git -C "$CPF_TC_ROOT" rev-parse -q --verify HEAD 2>/dev/null ||
 # <kind> is manual (an explicit ensure) or auto (a trigger). CPF_TC_HEAD: the
 # commit that was asked for. Returns 0 when the stamp was written.
 _cpf_tc_sync() {
-    local kind="${1:-manual}" step out broken before me
+    local kind="${1:-manual}" step dir dirs out broken before me
     # bash 3.2 has no BASHPID.
     me="$(exec sh -c 'echo $PPID')"
     _cpf_tc_note_work "$me" || { echo "cpf: the sync lock is not ours; nothing done" >&2; return 1; }
@@ -356,8 +370,12 @@ _cpf_tc_sync() {
     cpf_mise_active || true
     for step in "${CPF_TC_STEPS[@]:-}"; do
         [[ -n "$step" ]] || continue
-        _cpf_tc_go_on "$kind" || return 1
-        _cpf_tc_run_step "$step" || return 1
+        dirs=(.)
+        [[ "$step" != uv ]] || dirs=("${CPF_TC_UV_DIRS[@]}")
+        for dir in "${dirs[@]}"; do
+            _cpf_tc_go_on "$kind" || return 1
+            _cpf_tc_run_step "$step" "$dir" || return 1
+        done
     done
     _cpf_tc_go_on "$kind" || return 1
     echo "+ pins.sh report (full pin check)"

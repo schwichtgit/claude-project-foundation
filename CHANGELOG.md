@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     SubagentStart hooks), in the background inside Claude Code. A branch
     switch, pull or rebase that changes the pins is reported;
     `toolchain.sync_on_switch` makes it sync.
+  - Every uv project of the repository belongs to it, not only one at the
+    root, each with its own extras and groups. Left out are dependencies,
+    fixtures, ignored directories, projects below another cpf project, and
+    those whose `[tool.cpf.hooks] skip` names every tool cpf would run.
   - `ensure` keeps a uv project's extras and dependency groups and installs
     those that hold linters. Pin files that change during a sync leave the
     toolchain stale. A stopped `ensure` stops its install, and a lock left
@@ -152,6 +156,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails per `on_missing_runner`. Use the `task` or `custom` orchestrator to
   include them. So does a Python project that has tests but no pytest;
   projects with only a `requirements.txt` run pytest from their `.venv`.
+- A long output of a failing check shows its first errors as well as its end,
+  and where the full output is.
+- The message for a missing Python tool names the cause and the command.
+- `pins.sh report` scans only the CI files of the project's platform
+  (`.specforge-ci-platform`), and names the directory to set as `node.root`
+  when the node linters are pinned below the root.
 - `golangci-lint` runs only where the project configures it
   (`.golangci.*` or mise), and fails per `on_missing_runner` when it is
   configured but missing. Otherwise `go vet` runs.
@@ -188,7 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The GitHub and Jenkins templates install the tools of a mise config when
   the project has one.
 - The GitHub templates pin every action by commit and run on
-  `ubuntu-24.04`, with node from the project's version file. checkout and
+  `ubuntu-26.04`, with node from the project's version file. checkout and
   setup-node move from v6 to v7, attest-build-provenance from v2 to v4:
   check that self-hosted runners and GitHub Enterprise Server support them.
   In the release workflow only the release job can write.
@@ -331,6 +341,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool output with special characters could break the GitHub job summary or
   the JUnit report.
 - Hooks waited forever when they were started with stdin closed.
+- `doctor.sh` without an enabled cpf plugin stopped with an error. It says
+  so and still runs the checks that need no plugin.
+- The shellcheck download left a temporary directory behind.
 - uv projects without ruff or pytest failed at Stop and CI.
 - black's own excludes and `hooks.black.exclude` were ignored at commit and
   CI.

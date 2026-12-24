@@ -297,7 +297,7 @@ _cpf_gate_end() {
     fi
     if [[ "$verdict" == "fail" || "$verdict" == "warn" ]]; then
         # What the gate's failing checks printed; the last output otherwise.
-        detail="$(_cpf_tail 40 300 <<<"${_CPF_GATE_LOG:-${_CPF_OUT:-}}")" || detail=""
+        detail="$(_cpf_tail 60 300 <<<"${_CPF_GATE_LOG:-${_CPF_OUT:-}}")" || detail=""
     fi
     jq -nc --arg id "$_CPF_GATE_ID" --arg title "$_CPF_GATE_TITLE" --arg verdict "$verdict" \
         --argjson ms "$((t1 - _CPF_GATE_T0))" \
@@ -374,9 +374,11 @@ WARNINGS=0
 CHECKS_RUN=0
 
 
-# Lines of tool output shown under a FAIL/WARN/INTERNAL line, and the
+# Output of a tool shown under a FAIL/WARN/INTERNAL line: the last lines, and
+# before them the first ones that look like an error (_cpf_excerpt); and the
 # per-line character cap. Overridable for tests and noisy tools.
 CPF_OUTPUT_TAIL_LINES="${CPF_OUTPUT_TAIL_LINES:-20}"
+CPF_OUTPUT_ERROR_LINES="${CPF_OUTPUT_ERROR_LINES:-10}"
 CPF_OUTPUT_LINE_CHARS="${CPF_OUTPUT_LINE_CHARS:-240}"
 
 # _cpf_capture_in <dir> <command...>: run it from <dir> with stdout and stderr
@@ -410,7 +412,10 @@ _cpf_capture_in() {
 # name holding one could start a line with a workflow command. LC_ALL=C:
 # tool output may be invalid UTF-8, on which the BSD tools stop.
 _cpf_tail() {
-    LC_ALL=C tail -n "$1" | LC_ALL=C tr '\r' ' ' \
+    LC_ALL=C tail -n "$1" | _cpf_map | LC_ALL=C cut -c "1-$2"
+}
+_cpf_map() {
+    LC_ALL=C tr '\r' ' ' \
         | CPF_MAP_FROM="$_CPF_TMP/index" CPF_MAP_TO="$PROJECT_ROOT" LC_ALL=C awk '
             BEGIN { from = ENVIRON["CPF_MAP_FROM"]; to = ENVIRON["CPF_MAP_TO"]; n = length(from) }
             {
@@ -421,8 +426,69 @@ _cpf_tail() {
                     line = substr(line, i + n)
                 }
                 print out line
-            }' \
-        | LC_ALL=C cut -c "1-$2"
+            }'
+}
+
+# _cpf_excerpt <errors> <tail>: stdin when it has at most <errors> + <tail>
+# lines. Else its first <errors> lines that look like an error, each with the
+# line it is indented under (ESLint names the file there), and the last <tail>
+# lines, with a line for each gap. The first error of a long run is often the
+# only one that matters, and it is not at the end.
+_cpf_excerpt() {
+    LC_ALL=C awk -v max="$1" -v last="$2" '
+        # 0 no, 1 a place in a file (a warning, perhaps), 2 an error.
+        function kind(s) {
+            gsub(/\033\[[0-9;]*[A-Za-z]/, "", s)
+            s = tolower(s)
+            gsub(/(^|[^0-9.])(0|no) (errors?|failures?|failed|problems?)/, "", s)
+            if (s ~ /(^|[^a-z])(errors?|fail|failed|failure|failures|fatal|panic|exception|traceback|cannot|can.t|undefined|unresolved)([^a-z]|$)/ \
+                || s ~ /[a-z](error|exception)([^a-z]|$)/) return 2
+            if (s !~ /^[^ \t:]*[a-z][^ \t:]*:[0-9]+(:[0-9]+)?:/ && s !~ /^ *--> [^ ]+:[0-9]+/) return 0
+            return s ~ /(warning|note|info|style|hint)/ ? 1 : 2
+        }
+        { line[NR % (last + 1)] = $0 }
+        # Only lines that have left the tail count.
+        NR > last { look(line[(NR - last) % (last + 1)], NR - last) }
+        NR <= max + last { all = all $0 "\n" }
+        function look(s, at,   k) {
+            if (s !~ /^[ \t]/ && s != "") { head = s; headat = at }
+            k = (n[2] < max || n[1] < max) ? kind(s) : 0
+            if (!k || n[k] >= max) return
+            n[k]++
+            if (s ~ /^[ \t]/ && headat > shown[k]) keep(k, head, headat)
+            keep(k, s, at)
+        }
+        function keep(k, s, at) {
+            text[k] = text[k] gap(at - shown[k] - 1)
+            text[k] = text[k] s "\n"
+            shown[k] = at
+        }
+        function gap(left) { return left > 0 ? "[... " left " line(s)]\n" : "" }
+        END {
+            if (NR <= max + last) { printf "%s", all; exit }
+            k = n[2] ? 2 : 1
+            printf "%s%s", text[k], gap(NR - last - shown[k])
+            for (i = NR - last + 1; i <= NR; i++) print line[i % (last + 1)]
+        }'
+}
+
+# Keep the whole output of a check whose excerpt left something out, in the git
+# dir: _CPF_TMP goes away with this run. One file per boundary, begun anew by
+# the first such check of a run. Sets _CPF_KEPT to its path, empty when it
+# cannot be written.
+_CPF_KEPT=""
+_CPF_KEPT_STARTED=0
+_cpf_keep_output() {
+    local gd
+    if [[ "$_CPF_KEPT_STARTED" -eq 0 ]]; then
+        _CPF_KEPT_STARTED=1
+        gd="$(git -C "$PROJECT_ROOT" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
+        cpf_project_suffix "$PROJECT_ROOT"
+        _CPF_KEPT="$gd/cpf-verify-output$CPF_PROJECT_SUFFIX.$BOUNDARY.log"
+        { : >"$_CPF_KEPT"; } 2>/dev/null || _CPF_KEPT=""
+    fi
+    [[ -n "$_CPF_KEPT" ]] || return 0
+    { printf '=== %s ===\n' "$_CPF_GATE_TITLE" && _cpf_map <<<"$_CPF_OUT" && echo; } 2>/dev/null >>"$_CPF_KEPT" || _CPF_KEPT=""
 }
 
 # Print a line of cpf's own that holds a file or directory name. The name
@@ -432,19 +498,25 @@ _cpf_say() {
     printf '%s\n' "${1//[[:cntrl:]]/?}"
 }
 
-# Print the tail of the last captured output to stderr so the agent can see
+# Print an excerpt of the last captured output to stderr so the agent can see
 # which file/rule/test failed, and keep it for the gate's record. No-op when
 # the tool printed nothing. Never fails: callers count the result first and
 # print second, so output that cannot be printed cannot lose a failure.
 _cpf_emit_tail() {
     [[ -n "${_CPF_OUT:-}" ]] || return 0
     local text="" line
-    text="$(_cpf_tail "$CPF_OUTPUT_TAIL_LINES" "$CPF_OUTPUT_LINE_CHARS" <<<"$_CPF_OUT")" || true
+    text="$(_cpf_excerpt "$CPF_OUTPUT_ERROR_LINES" "$CPF_OUTPUT_TAIL_LINES" <<<"$_CPF_OUT" \
+        | _cpf_tail $((CPF_OUTPUT_TAIL_LINES + 3 * CPF_OUTPUT_ERROR_LINES + 1)) "$CPF_OUTPUT_LINE_CHARS")" || true
     [[ -n "$text" ]] || return 0
     _CPF_GATE_LOG+="$text"$'\n'
     while IFS= read -r line; do
         printf '      | %s\n' "$line"
     done <<<"$text" >&2 || true
+    # In CI the git dir goes away with the job.
+    if [[ "$BOUNDARY" != "ci" && $'\n'"$text" == *$'\n[... '* ]]; then
+        _cpf_keep_output || true
+        [[ -z "$_CPF_KEPT" ]] || _cpf_say "      all of the output: $_CPF_KEPT" >&2 || true
+    fi
     return 0
 }
 
@@ -1036,7 +1108,8 @@ run_test_check() {
 # hooks.verify-quality.on_missing_runner decides: fail (the default), warn,
 # or skip; every choice prints a line. --tests: the tool runs the tests, so
 # test_failures = "warn" applies too. --fix <text>: how to run the check,
-# when it is not by installing the tool.
+# when it is not by installing the tool. --run <command>: what installs the
+# tool on this machine, when that is known.
 CPF_ON_MISSING_RUNNER="fail"
 # How a tool gets into the CI job, as <fix> of the caller. The GitHub
 # workflow with the checks is cpf's own file: no step can be added there.
@@ -1058,6 +1131,17 @@ _cpf_runner_missing() {
     if [[ "$1" == "--fix" ]]; then
         fix="$2"
         shift 2
+    elif [[ "$1" == "--run" ]]; then
+        if [[ -z "$2" ]]; then
+            :
+        elif [[ "${GITHUB_ACTIONS:-}" == "true" || "${GITLAB_CI:-}" == "true" || -n "${JENKINS_URL:-}" ]]; then
+            : # nobody can run it there
+        elif [[ "$BOUNDARY" == "ci" ]]; then
+            fix="$fix. On this machine, run: $2"
+        else
+            fix="run: $2"
+        fi
+        shift 2
     fi
     case "$mode" in
         skip)
@@ -1072,41 +1156,16 @@ _cpf_runner_missing() {
             FAILED=$((FAILED + 1))
             _CPF_GATE_LOG+="FAIL: $1"$'\n'
             _cpf_say "  FAIL: $1" >&2
-            echo "    $fix, or set hooks.verify-quality.on_missing_runner in .cpf/policy.json to \"warn\" or \"skip\"" >&2
+            _cpf_say "    $fix, or set hooks.verify-quality.on_missing_runner in .cpf/policy.json to \"warn\" or \"skip\"" >&2
             ;;
     esac
 }
 
 # ---------------------------------------------------------------------------
-# INFRA-025 helpers for the Python branch of the legacy walker.
-#
-# These two helpers are scoped to this script (single call site) rather than
-# promoted to lib/. They do NOT carry
-# the `# REMOVE AT v0.2.0` marker because the per-service runner contract is
-# permanent; only the surrounding walker scaffolding is slated for removal.
+# INFRA-025 helpers for the Python branch of the legacy walker. They do NOT
+# carry the `# REMOVE AT v0.2.0` marker because the per-service runner contract
+# is permanent; only the surrounding walker scaffolding is slated for removal.
 # ---------------------------------------------------------------------------
-
-# Read the per-service opt-out list from `[tool.cpf.hooks] skip = [...]` in
-# the given service's pyproject.toml, one tool name per line. awk only -- no
-# Python or jq. Missing file or missing section => empty output.
-cpf_pyproject_skip_list() {
-    local pyproject="$1/pyproject.toml"
-    [[ -f "$pyproject" ]] || return 0
-    awk -v sq="'" '
-        !in_list && /^[ \t]*\[/ { in_section = ($0 ~ /^[ \t]*\[tool\.cpf\.hooks\]/); next }
-        in_section && !in_list && /^[ \t]*skip[ \t]*=/ { in_list = 1; first = 1; sub(/^[^=]*=/, "") }
-        in_list {
-            sub(/#.*$/, "")
-            if ($0 ~ /\]/ || (first && $0 !~ /\[/)) in_list = 0
-            first = 0
-            n = split($0, parts, ",")
-            for (i = 1; i <= n; i++) {
-                gsub("[][ \t\r\"" sq "]", "", parts[i])
-                if (parts[i] != "") print parts[i]
-            }
-        }
-    ' "$pyproject"
-}
 
 # Return 0 when the service in <dir> opts out of <tool>.
 _cpf_opted_out() {
@@ -1202,14 +1261,12 @@ run_pytest_classified() {
 # ---------------------------------------------------------------------------
 
 # Return 0 when the walk takes the direct subdirectory <name>: it holds a
-# project, and is neither dependencies or test fixtures (as in
-# _cpf_report_unwalked) nor ignored by git (build output). When git cannot
+# project, and is neither dependencies or test fixtures (cpf_foreign_dir)
+# nor ignored by git (build output). When git cannot
 # say (no repository, a submodule), it is taken.
 _cpf_walks_dir() {
     local manifest to top="$PROJECT_ROOT"
-    case "$1" in
-        node_modules | vendor | testdata | fixtures | __fixtures__) return 1 ;;
-    esac
+    ! cpf_foreign_dir "$1" || return 1
     if [[ -L "$PROJECT_ROOT/$1" ]]; then
         # A link that is ignored, or that leads out of the repository (nix
         # "result", bazel-out), is not the project's. git says nothing about
@@ -1279,7 +1336,7 @@ run_legacy_walk_and_detect() {
                     _cpf_pin_broken typescript "$CPF_TOOL_PIN_ERROR" || true
                 elif jq -e '(.devDependencies // {}) + (.dependencies // {}) | has("typescript")' \
                     "$dir/package.json" >/dev/null 2>&1; then
-                    _cpf_runner_missing --fix "install it: $(cpf_node_install_cmd)" \
+                    _cpf_runner_missing --run "$(cpf_node_dir_install_cmd "$rel_dir")" \
                         "TypeScript ($rel_dir): typescript is in package.json but not installed; types not checked"
                 elif [[ "$CPF_ON_MISSING_RUNNER" == skip ]]; then
                     _cpf_say "  SKIP: TypeScript ($rel_dir): tsconfig.json but typescript is not installed" >&2
@@ -1453,11 +1510,8 @@ _cpf_report_unwalked() {
             *) continue ;;
         esac
         [[ "$f" == */* ]] || continue
-        case "/$f" in
-            */node_modules/* | */vendor/* | */testdata/* | */fixtures/* | */__fixtures__/*) continue ;;
-            /.cpf/* | /.claude/*) continue ;;
-        esac
         dir="${f%/*}"
+        ! cpf_foreign_dir "$dir" || continue
         # The walk takes the root's subdirectories, except hidden ones.
         [[ "$dir" == */* || "$dir" == .* ]] || continue
         [[ "$seen" == *$'\001'"$dir"$'\001'* ]] && continue
@@ -2049,7 +2103,8 @@ _cpf_eslint_group() {
         if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
             _cpf_pin_broken eslint "$CPF_TOOL_PIN_ERROR" || true
         else
-            _cpf_runner_missing "ESLint ($d): configured but not installed; $_CPF_COUNT file(s) not checked"
+            _cpf_runner_missing --run "$(cpf_node_dir_install_cmd "$d")" \
+                "ESLint ($d): configured but not installed; $_CPF_COUNT file(s) not checked"
         fi
         return 0
     fi
@@ -2144,12 +2199,86 @@ _cpf_python_locked() {
     [[ -n "$lock_dir" && -n "$(cpf_uv_lock_version "$2" "$lock_dir/uv.lock")" ]]
 }
 
-# Why a tool the project in <dir> uses was not found, for messages.
-_cpf_python_not_found() {
-    printf '%s not found in .venv or through uv.lock' "$2"
-    if _cpf_python_locked "$1" "$2"; then
-        printf ' (uv.lock lists it: uv is not installed, or "uv sync" leaves it out, as it does an extra or a group that is no default)'
+# Why a tool the project in <dir> uses was not found, for messages, as
+# _CPF_WHY, and the command that installs it, as _CPF_RUN: uv's own, not
+# "pins.sh ensure", which does nothing for a toolchain that is current and for
+# the projects it leaves out.
+_CPF_WHY=""
+_CPF_RUN=""
+_cpf_python_why() {
+    local dir="$1" tool="$2" at lock="" env="" uv="" name="" kind key pkg
+    lock="$(cpf_uv_lock_dir "$PROJECT_ROOT/$dir")"
+    at="${lock:-$PROJECT_ROOT/$dir}"
+    at="${at%/.}"
+    name="${at#"$PROJECT_ROOT"}"
+    name="${name#/}"
+    env="${name:+$name/}.venv"
+    command -v uv >/dev/null 2>&1 || uv="uv is not installed (https://docs.astral.sh/uv/)"
+    if [[ -z "$lock" ]]; then
+        if [[ -x "$at/.venv/bin/python" ]]; then
+            _CPF_WHY="it is not installed in $env, and there is no uv.lock"
+        else
+            _CPF_WHY="there is no $env and no uv.lock"
+        fi
+        _CPF_RUN="uv add --dev $tool"
+        if [[ ! -f "$at/pyproject.toml" ]]; then
+            _CPF_RUN="python3 -m venv .venv && .venv/bin/pip install $tool"
+            ! grep -qsE "^[[:space:]]*$tool([^A-Za-z0-9_-]|\$)" "$at/requirements.txt" \
+                || _CPF_RUN="python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
+            uv=""
+        fi
+    elif ! _cpf_python_locked "$dir" "$tool"; then
+        _CPF_WHY="${name:+$name/}uv.lock does not list it"
+        _CPF_RUN="uv add --dev $tool"
+    else
+        IFS=$'\x1f' read -r kind key pkg <<<"$(_cpf_uv_holder "$tool" "$lock/uv.lock")" || true
+        _CPF_RUN="uv sync --frozen --inexact${pkg:+ --package $pkg}"
+        [[ "$kind" != extra && "$kind" != group ]] || _CPF_RUN+=" --$kind $key"
+        if [[ ! -e "$at/.venv" ]]; then
+            _CPF_WHY="there is no $env (${name:+$name/}uv.lock lists it)"
+        elif [[ "$kind" == extra || "$kind" == group ]]; then
+            _CPF_WHY="${name:+$name/}uv.lock has it in the $kind \"$key\"${pkg:+ of $pkg}, which is not installed in $env"
+        else
+            _CPF_WHY="${name:+$name/}uv.lock lists it${pkg:+ for $pkg}, but it is not installed in $env"
+        fi
     fi
+    [[ -z "$uv" ]] || _CPF_WHY+="; $uv"
+    if [[ -n "$name" ]]; then
+        _CPF_RUN="(cd $(printf '%q' "$name") && $_CPF_RUN)"
+    fi
+}
+
+# Where a uv.lock asks for <package>: "dep|extra|group US <its name> US
+# <workspace member>", the member empty for the project itself. That project
+# first; empty when only another package needs it.
+_cpf_uv_holder() { # <package> <uv.lock>
+    awk -v want="$1" '
+        function look(s) {
+            while (match(s, /\{ *name *= *"[^"]*"/)) {
+                n = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+                sub(/^[^"]*"/, "", n); sub(/"$/, "", n)
+                if (n != want || kind == "") continue
+                hit = kind "\037" (kind == "dep" ? "" : key) "\037"
+                if (own == 1) { print hit; found = 1; exit }
+                if (own == 2 && other == "") other = hit pkg
+            }
+        }
+        { sub(/\r$/, "") }
+        /^\[\[package\]\]/ { own = 0; pkg = ""; kind = ""; next }
+        /^\[/ {
+            kind = ""
+            if ($0 == "[package.optional-dependencies]") kind = "extra"
+            else if ($0 == "[package.dev-dependencies]") kind = "group"
+            else if ($0 == "[manifest.dependency-groups]") { kind = "group"; own = 1 }
+            next
+        }
+        pkg == "" && /^name *= *"/ { pkg = $0; sub(/^[^"]*"/, "", pkg); sub(/".*$/, "", pkg); next }
+        /^source *= *\{ *(virtual|editable) *= *"/ { own = ($0 ~ /"\."/) ? 1 : 2; next }
+        /^dependencies *= *\[/ { kind = "dep"; look($0); if ($0 ~ /\] *$/) kind = ""; next }
+        kind == "dep" && /^\]/ { kind = ""; next }
+        kind != "" && /^[^ \t{].*= *\[/ { key = $1; gsub(/"/, "", key) }
+        kind != "" { look($0) }
+        END { if (!found && other != "") print other }' "$2"
 }
 
 # Python tools a service uses that do not resolve. Args: dir, tools.
@@ -2157,11 +2286,12 @@ _cpf_python_missing() {
     local dir="$1" tool message
     shift
     for tool in "$@"; do
-        message="no resolver for $dir: $(_cpf_python_not_found "$dir" "$tool"); not run"
+        _cpf_python_why "$dir" "$tool"
+        message="no resolver for $dir: $tool not found: $_CPF_WHY; not run"
         if [[ "$tool" == "pytest" ]]; then
-            _cpf_runner_missing --tests "$message"
+            _cpf_runner_missing --tests --run "$_CPF_RUN" "$message"
         else
-            _cpf_runner_missing "$message"
+            _cpf_runner_missing --run "$_CPF_RUN" "$message"
         fi
     done
 }
@@ -2218,7 +2348,8 @@ _cpf_lint_python_tool() {
                 _cpf_pin_broken "$tool" "$CPF_TOOL_PIN_ERROR" || true
             else
                 _cpf_count_files "$list"
-                _cpf_runner_missing "$label: $(_cpf_python_not_found "$d" "$tool"); $_CPF_COUNT file(s) not checked"
+                _cpf_python_why "$d" "$tool"
+                _cpf_runner_missing --run "$_CPF_RUN" "$label: $tool not found: $_CPF_WHY; $_CPF_COUNT file(s) not checked"
             fi
             ;;
         2) _cpf_say "  SKIP: opted out ($tool, $d)" >&2 ;;

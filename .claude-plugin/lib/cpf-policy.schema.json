@@ -61,7 +61,7 @@
       "properties": {
         "sync_command": {
           "type": "string",
-          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen --inexact (uv.lock), with --extra or --group for the extras and groups that hold linters or are already installed. It runs automatically only on a trusted branch: every commit off the default branch was made in this repository or was synced here before."
+          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen --inexact in each directory with a uv.lock, with --extra or --group for the extras and groups that hold linters or are already installed. It runs automatically only on a trusted branch: every commit off the default branch was made in this repository or was synced here before."
         },
         "sync_on_switch": {
           "type": "boolean",

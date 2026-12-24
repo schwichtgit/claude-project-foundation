@@ -70,7 +70,9 @@
 # pin. So is everything when mise refuses (config not trusted, a command
 # fails): whether the pins are honored is then unknown.
 #
-# The project's CI files are scanned for installs that bypass the pins:
+# The project's CI files (of the platform in .specforge-ci-platform, or of
+# every platform without that file) are scanned for installs that bypass the
+# pins:
 # linters installed by a system package manager, globally or without an
 # exact version, actions that bundle their own linter, and setup actions
 # without a version (they install the newest release). Lines marked
@@ -384,6 +386,32 @@ node_locked() {
     return 0
 }
 
+# The directories below the root whose package.json declares the most node
+# linters, as NODE_ROOTS, when the policy names no node root and the root's own
+# package.json declares none. Asked for a finding only, once.
+NODE_ROOTS=()
+NODE_ROOTS_KNOWN=0
+find_node_roots() {
+    local f dir pkg n best=1
+    [[ "$NODE_ROOTS_KNOWN" -eq 0 ]] || return 0
+    NODE_ROOTS_KNOWN=1
+    [[ "$NODE_ROOT" == . ]] || return 0
+    for pkg in prettier markdownlint-cli2; do
+        [[ -z "$(cpf_node_declared "$pkg" || echo unreadable)" ]] || return 0
+    done
+    while IFS= read -r -d '' f; do
+        dir="${f%/package.json}"
+        [[ "$dir" != *[[:cntrl:]]* && -f "$PROJECT_ROOT/$f" ]] || continue
+        ! cpf_foreign_dir "$dir" || continue
+        n="$(jq -r '(.devDependencies // {}) + (.dependencies // {})
+            | [has("prettier", "markdownlint-cli2") | select(.)] | length' "$PROJECT_ROOT/$f" 2>/dev/null)" || continue
+        [[ "$n" =~ ^[0-9]+$ && "$n" -ge "$best" ]] || continue
+        [[ "$n" -eq "$best" ]] || NODE_ROOTS=()
+        best="$n"
+        NODE_ROOTS+=("$dir")
+    done < <(git -C "$PROJECT_ROOT" ls-files -z --cached --others --exclude-standard -- '*/package.json' 2>/dev/null)
+}
+
 check_node() { # <package> <policy hook>
     local pkg="$1" hook="$2" declared="" locked="" installed running pl pm="npm" ci
     local pj="${NODE_PREFIX}package.json"
@@ -416,6 +444,13 @@ check_node() { # <package> <policy hook>
     fi
 
     if [[ -z "$declared" ]]; then
+        # Pinned below the root: the policy only has to say where.
+        find_node_roots
+        if [[ "${#NODE_ROOTS[@]}" -eq 1 ]]; then
+            fix_add="set \"node\": $(jq -nc --arg r "${NODE_ROOTS[0]}" '{root: $r}') in .cpf/policy.json (${NODE_ROOTS[0]}/package.json declares the node linters); or $fix_add"
+        elif [[ "${#NODE_ROOTS[@]}" -gt 1 ]]; then
+            fix_add="$fix_add (the node linters are declared in: $(printf '%s, ' "${NODE_ROOTS[@]}" | sed 's/, $//'))"
+        fi
         running=""
         cpf_node_tool "$pkg" && running="$(run_version "${CPF_TOOL_CMD[@]}")"
         if [[ "$CPF_TOOL_SOURCE" == mise ]]; then
@@ -499,12 +534,21 @@ check_node() { # <package> <policy hook>
 # --- CI files -----------------------------------------------------------------
 
 scan_ci() {
-    local files=() f
+    local files=() f platform=""
+    # Files of a platform the project does not use run nowhere.
+    if [[ -f "$PROJECT_ROOT/.specforge-ci-platform" ]]; then
+        read -r platform <"$PROJECT_ROOT/.specforge-ci-platform" || true
+        platform="${platform%$'\r'}"
+    fi
+    case "$platform" in github | gitlab | jenkins) ;; *) platform="" ;; esac
     for f in "$PROJECT_ROOT"/.gitlab-ci.yml "$PROJECT_ROOT"/.gitlab-ci/*.yml \
         "$PROJECT_ROOT"/.github/workflows/*.yml "$PROJECT_ROOT"/.github/workflows/*.yaml \
         "$PROJECT_ROOT"/.github/actions/*/action.yml "$PROJECT_ROOT"/.github/actions/*/action.yaml \
         "$PROJECT_ROOT"/ci/gitlab/*.yml "$PROJECT_ROOT"/Jenkinsfile; do
-        [[ -f "$f" ]] && files+=("$f")
+        [[ -f "$f" ]] || continue
+        case "$platform:${f#"$PROJECT_ROOT"/}" in
+            :* | github:.github/* | gitlab:.gitlab-ci* | gitlab:ci/gitlab/* | jenkins:Jenkinsfile) files+=("$f") ;;
+        esac
     done
     [[ "${#files[@]}" -gt 0 ]] || return 0
     local rel line_no text why fix t

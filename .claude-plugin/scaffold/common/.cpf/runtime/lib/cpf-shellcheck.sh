@@ -119,6 +119,9 @@ install_shellcheck() {
     mv "$tmp/shellcheck-v${VERSION}/shellcheck" "$BIN.tmp.$$"
     chmod +x "$BIN.tmp.$$"
     mv "$BIN.tmp.$$" "$BIN"
+    # Here, too: the exec below skips the trap.
+    rm -rf "$tmp"
+    trap - EXIT
 }
 
 [[ -x "$BIN" ]] || install_shellcheck

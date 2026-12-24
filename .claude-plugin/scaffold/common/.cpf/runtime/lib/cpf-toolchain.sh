@@ -24,10 +24,12 @@
 #           workspace. A missing manager fails the sync with its name;
 #           there is no fallback to npm. Corepack may download it: that is
 #           an install like any other, never run by a gate.)
-#   uv      uv.lock: `uv sync --frozen --inexact`, with --extra/--group for
-#           each extra or group that holds a linter or test tool cpf runs, or
-#           that is installed already (_cpf_tc_uv_flags). --inexact: nothing
-#           the project installed another way is removed
+#   uv      each uv.lock, at the root and below (_cpf_tc_uv_projects):
+#           `uv sync --frozen --inexact` in its directory, with
+#           --extra/--group for each extra or group that holds a linter or
+#           test tool cpf runs, or that is installed already
+#           (_cpf_tc_uv_flags). --inexact: nothing the project installed
+#           another way is removed
 # A checkout with no step has nothing to sync and is always current.
 #
 # Each step depends only on its own inputs (go.sum and Cargo.lock belong to
@@ -47,9 +49,13 @@
 #           mtime of node_modules and .pnp.cjs (2+)
 #   bun     package.json, bun.lock(b), bunfig.toml, .npmrc; marker the
 #           node_modules directory's mtime
-#   uv      uv.lock, pyproject.toml (also of workspace members and local
-#           sources), .python-version(s), uv.toml; marker .venv/pyvenv.cfg
-#           (content hash plus mtime and size)
+#   uv      per uv project: uv.lock, pyproject.toml (also of workspace members
+#           and local sources), .python-version(s), uv.toml; marker
+#           .venv/pyvenv.cfg (content hash plus mtime and size)
+# Only the lockfile of the node root is installed, here and in CI. ESLint,
+# TypeScript and the tests of another package with a lockfile of its own run
+# from its node_modules, which is the project's to install
+# (toolchain.sync_command).
 # One repository can hold several projects (cpf_find_project in
 # cpf-tools.sh). Each has its own stamp, lock and log: for a project below
 # the top of the repository the names below continue with its path
@@ -78,9 +84,9 @@
 #   package.json)
 #   So an edit of package.json that leaves the dependencies alone is not
 #   stale, and a dependency that the lockfile lacks is.
-#   uv      the sync command with --check and a .venv (an older uv without
-#           --check: the marker exists and is newer than uv.lock and
-#           pyproject.toml)
+#   uv      for each uv project whose entries differ, the sync command with
+#           --check and a .venv (an older uv without --check: the marker
+#           exists and is newer than uv.lock and pyproject.toml)
 #   mise    nothing the config declares is missing (`mise ls --missing`;
 #           an untrusted config or a failed listing is no verdict, as in
 #           the mise gate)
@@ -119,6 +125,17 @@ CPF_TC_CHANGED=""
 CPF_TC_REASON=""
 CPF_TC_LOCK_PID=""
 CPF_TC_STALE_STEPS=""
+# The uv projects, checkout-relative, "." for the root.
+CPF_TC_UV_DIRS=()
+
+# A file's content as _CPF_TC_TEXT, without a process: $(<file) is one, and
+# the state check runs at every Stop. Returns 1 when there is no such file.
+_CPF_TC_TEXT=""
+_cpf_tc_read() {
+    _CPF_TC_TEXT=""
+    [[ -f "$1" ]] || return 1
+    { IFS= read -r -d '' _CPF_TC_TEXT <"$1"; } 2>/dev/null || true
+}
 
 # Resolve the checkout, its git dirs, and the policy's toolchain settings.
 # Returns 1 outside a git checkout.
@@ -129,7 +146,7 @@ cpf_toolchain_init() {
     _cpf_tc_git_dirs || return 1
     file="${CPF_POLICY_FILE:-$CPF_TC_ROOT/.cpf/policy.json}"
     text=""
-    [[ -f "$file" ]] && text="$(<"$file")"
+    ! _cpf_tc_read "$file" || text="$_CPF_TC_TEXT"
     # jq only when the policy has a key this reads (hot path: no process).
     if [[ "$text" == *'"toolchain"'* || "$text" == *'"node"'* ]]; then
         out="$(jq -j '[(.node.root // "" | tostring),
@@ -145,6 +162,8 @@ cpf_toolchain_init() {
         nr="."
     fi
     CPF_TC_NODE_ROOT="$nr"
+    _CPF_TC_NP=""
+    [[ "$nr" == . ]] || _CPF_TC_NP="$nr/"
     [[ "$sw" == true ]] && CPF_TC_ON_SWITCH=true
     CPF_TC_SYNC_CMD="$cmd"
     _cpf_tc_steps
@@ -198,17 +217,13 @@ _cpf_tc_git_dirs() {
     [[ -n "$CPF_TC_GIT_DIR" && -n "$CPF_TC_COMMON_DIR" ]]
 }
 
-# <node root>/ as a path prefix ("" for the checkout root).
-_cpf_tc_np() {
-    if [[ "$CPF_TC_NODE_ROOT" == "." ]]; then
-        printf ''
-    else
-        printf '%s/' "$CPF_TC_NODE_ROOT"
-    fi
-}
+# <node root>/ and <lockdir>/ as path prefixes ("" for the checkout root).
+_CPF_TC_NP=""
+_CPF_TC_LP=""
 
 _cpf_tc_steps() {
     CPF_TC_STEPS=()
+    _cpf_tc_uv_projects
     if [[ -n "$CPF_TC_SYNC_CMD" ]]; then
         CPF_TC_STEPS=(custom)
         return 0
@@ -222,7 +237,7 @@ _cpf_tc_steps() {
     fi
     _cpf_tc_node_manager
     [[ -n "$CPF_TC_NODE_PM" ]] && CPF_TC_STEPS+=("$CPF_TC_NODE_PM")
-    [[ -f "$CPF_TC_ROOT/uv.lock" ]] && CPF_TC_STEPS+=(uv)
+    [[ "${#CPF_TC_UV_DIRS[@]}" -gt 0 ]] && CPF_TC_STEPS+=(uv)
     return 0
 }
 
@@ -238,25 +253,18 @@ CPF_TC_NODE_PM=""
 CPF_TC_NODE_LOCK=""
 CPF_TC_NODE_LOCKDIR="."
 CPF_TC_NODE_PM_SPEC=""
-_cpf_tc_lockfiles_of() {
-    case "$1" in
-        npm) printf '%s\n' package-lock.json ;;
-        pnpm) printf '%s\n' pnpm-lock.yaml ;;
-        yarn) printf '%s\n' yarn.lock ;;
-        bun) printf '%s\n' bun.lock bun.lockb ;;
-    esac
-}
 _cpf_tc_node_manager() {
     local np dir pj text pm="" f cand
     CPF_TC_NODE_PM=""
     CPF_TC_NODE_LOCK=""
     CPF_TC_NODE_LOCKDIR="."
     CPF_TC_NODE_PM_SPEC=""
-    np="$(_cpf_tc_np)"
+    _CPF_TC_LP=""
+    np="$_CPF_TC_NP"
     for dir in "$np" ""; do
         pj="$CPF_TC_ROOT/${dir}package.json"
-        if [[ -z "$pm" && -f "$pj" ]]; then
-            text="$(<"$pj")"
+        if [[ -z "$pm" ]] && _cpf_tc_read "$pj"; then
+            text="$_CPF_TC_TEXT"
             if [[ "$text" =~ \"packageManager\"[[:space:]]*:[[:space:]]*\"(npm|pnpm|yarn|bun)@([^\"]*)\" ]]; then
                 pm="${BASH_REMATCH[1]}"
                 CPF_TC_NODE_PM_SPEC="${BASH_REMATCH[1]}@${BASH_REMATCH[2]}"
@@ -265,47 +273,42 @@ _cpf_tc_node_manager() {
         [[ -z "$np" ]] && break
     done
     for dir in "$np" ""; do
-        for cand in npm pnpm yarn bun; do
+        for f in package-lock.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+            case "$f" in
+                package*) cand=npm ;;
+                *) cand="${f%%[-.]*}" ;;
+            esac
             [[ -z "$pm" || "$pm" == "$cand" ]] || continue
             # npm keeps its historic rule: package-lock.json at the node
             # root only.
             [[ "$cand" == npm && "$dir" != "$np" ]] && continue
-            while IFS= read -r f; do
-                if [[ -f "$CPF_TC_ROOT/${dir}$f" ]]; then
-                    CPF_TC_NODE_PM="$cand"
-                    CPF_TC_NODE_LOCK="${dir}$f"
-                    CPF_TC_NODE_LOCKDIR="${dir%/}"
-                    CPF_TC_NODE_LOCKDIR="${CPF_TC_NODE_LOCKDIR:-.}"
-                    return 0
-                fi
-            done < <(_cpf_tc_lockfiles_of "$cand")
+            if [[ -f "$CPF_TC_ROOT/${dir}$f" ]]; then
+                CPF_TC_NODE_PM="$cand"
+                CPF_TC_NODE_LOCK="${dir}$f"
+                CPF_TC_NODE_LOCKDIR="${dir%/}"
+                CPF_TC_NODE_LOCKDIR="${CPF_TC_NODE_LOCKDIR:-.}"
+                _CPF_TC_LP="$dir"
+                return 0
+            fi
         done
         [[ -z "$np" ]] && break
     done
     return 0
 }
 
-# <lockdir>/ as a path prefix.
-_cpf_tc_lp() {
-    if [[ "$CPF_TC_NODE_LOCKDIR" == "." ]]; then
-        printf ''
-    else
-        printf '%s/' "$CPF_TC_NODE_LOCKDIR"
-    fi
-}
-
 # yarn 2+ (berry): packageManager yarn@2+, a .yarnrc.yml, or a berry
 # lockfile (__metadata).
 _cpf_tc_yarn_berry() {
     local lp
-    lp="$(_cpf_tc_lp)"
+    lp="$_CPF_TC_LP"
     [[ "$CPF_TC_NODE_PM_SPEC" =~ ^yarn@([2-9]|[1-9][0-9]) ]] && return 0
     [[ -f "$CPF_TC_ROOT/${lp}.yarnrc.yml" ]] && return 0
     grep -q '^__metadata:' "$CPF_TC_ROOT/${lp}yarn.lock" 2>/dev/null
 }
 
-# The command line of one step, for messages and the log.
-cpf_toolchain_step_cmd() {
+# The command line of one step, for messages and the log; for uv, that of the
+# project in <dir>.
+cpf_toolchain_step_cmd() { # <step> [dir]
     case "$1" in
         mise)
             if [[ -n "$(cpf_mise_lock_file)" ]]; then
@@ -325,8 +328,9 @@ cpf_toolchain_step_cmd() {
             ;;
         bun) printf 'bun install --frozen-lockfile (in %s)\n' "$CPF_TC_NODE_LOCKDIR" ;;
         uv)
-            _cpf_tc_uv_flags
-            printf 'uv sync --frozen --inexact%s\n' "${CPF_TC_UV_FLAGS[*]:+ ${CPF_TC_UV_FLAGS[*]}}"
+            _cpf_tc_uv_flags "${2:-.}"
+            printf 'uv sync --frozen --inexact%s%s\n' "${CPF_TC_UV_FLAGS[*]:+ ${CPF_TC_UV_FLAGS[*]}}" \
+                "$([[ "${2:-.}" == . ]] || echo " (in $2)")"
             ;;
         custom) printf '%s\n' "$CPF_TC_SYNC_CMD" ;;
     esac
@@ -353,7 +357,7 @@ _cpf_tc_mise_overrides() {
 # keep those that exist).
 _cpf_tc_step_sources() {
     local np
-    np="$(_cpf_tc_np)"
+    np="$_CPF_TC_NP"
     case "$1" in
         mise)
             # Every committed project config (lib/cpf-mise.sh lists them)
@@ -376,7 +380,7 @@ _cpf_tc_step_sources() {
             ;;
         pnpm | yarn | bun)
             local lp
-            lp="$(_cpf_tc_lp)"
+            lp="$_CPF_TC_LP"
             printf '%s\n' "${np}package.json" "${lp}package.json" "$CPF_TC_NODE_LOCK" \
                 "${np}.npmrc" "${lp}.npmrc" .npmrc
             case "$1" in
@@ -387,8 +391,10 @@ _cpf_tc_step_sources() {
             _cpf_tc_workspace_manifests "$lp"
             ;;
         uv)
-            printf '%s\n' uv.lock pyproject.toml .python-version .python-versions uv.toml
-            _cpf_tc_uv_members
+            local dir
+            for dir in ${CPF_TC_UV_DIRS[@]+"${CPF_TC_UV_DIRS[@]}"}; do
+                _cpf_tc_uv_sources "$dir"
+            done
             ;;
         custom)
             _cpf_tc_step_sources mise
@@ -397,6 +403,7 @@ _cpf_tc_step_sources() {
             for cpm in pnpm yarn bun; do
                 [[ "$CPF_TC_NODE_PM" == "$cpm" ]] && _cpf_tc_step_sources "$cpm"
             done
+            _cpf_tc_uv_sources .
             _cpf_tc_step_sources uv
             printf '%s\n' go.sum Cargo.lock
             ;;
@@ -415,7 +422,7 @@ _cpf_tc_workspace_manifests() {
     if [[ "$_CPF_TC_WS_KEY" != "$dir" ]]; then
         _CPF_TC_WS_KEY="$dir"
         _CPF_TC_WS=""
-        [[ -f "${dir}package.json" ]] && text="$(<"${dir}package.json")"
+        ! _cpf_tc_read "${dir}package.json" || text="$_CPF_TC_TEXT"
         if [[ "$text" == *'"workspaces"'* || -f "${dir}pnpm-workspace.yaml" ]]; then
             while IFS= read -r pat; do
                 pat="${pat#./}"
@@ -450,20 +457,122 @@ _cpf_tc_workspace_globs() { # <directory with its slash>
         }' "$1pnpm-workspace.yaml"
 }
 
-# The pyproject.toml files of a uv workspace's members and local sources, as
-# uv.lock names them.
-_cpf_tc_uv_members() {
-    local text="" dir
-    [[ -f "$CPF_TC_ROOT/pyproject.toml" && -f "$CPF_TC_ROOT/uv.lock" ]] || return 0
-    text="$(<"$CPF_TC_ROOT/pyproject.toml")"
-    [[ "$text" == *workspace* || "$text" == *path* ]] || return 0
-    while IFS= read -r dir; do
-        [[ -n "$dir" && "$dir" != . && "$dir" != /* ]] || continue
-        printf '%s\n' "$dir/pyproject.toml"
-    done < <(awk '
-        /^source *= *\{ *(editable|virtual|directory) *= *"/ {
-            sub(/^[^"]*"/, ""); sub(/".*$/, ""); if (!seen[$0]++) print
-        }' "$CPF_TC_ROOT/uv.lock")
+# The uv projects of the checkout, as CPF_TC_UV_DIRS: the root, and every
+# directory below it with a uv.lock in git's index, as the CI templates sync
+# them. Not: what is not the project's own (cpf_foreign_dir), a project below
+# another cpf project, whose toolchain it is part of, a workspace member with a
+# lockfile that uv does not read, and one whose [tool.cpf.hooks] skip names
+# every tool cpf would run from it. On the hot path: the number of processes
+# does not depend on the number of projects.
+_CPF_TC_UV_LOCAL=""
+_cpf_tc_uv_projects() {
+    local f dir up kind name dirs=() locks=() opted="" members=""
+    CPF_TC_UV_DIRS=()
+    _CPF_TC_UV_LOCAL=""
+    [[ ! -f "$CPF_TC_ROOT/uv.lock" ]] || dirs=(.)
+    while IFS= read -r -d '' f; do
+        dir="${f%/uv.lock}"
+        [[ "$dir" != *[[:cntrl:]]* && -f "$CPF_TC_ROOT/$f" && -f "$CPF_TC_ROOT/$dir/pyproject.toml" ]] || continue
+        # An unmerged path is listed once per stage.
+        [[ "${#dirs[@]}" -eq 0 || "${dirs[${#dirs[@]} - 1]}" != "$dir" ]] || continue
+        ! cpf_foreign_dir "$dir" || continue
+        up="$dir"
+        while [[ ! -d "$CPF_TC_ROOT/$up/.cpf" ]]; do
+            [[ "$up" == */* ]] || { dirs+=("$dir") && break; }
+            up="${up%/*}"
+        done
+    done < <(
+        # In a commit hook the index can be another file (GIT_INDEX_FILE).
+        unset GIT_DIR GIT_WORK_TREE GIT_PREFIX GIT_COMMON_DIR
+        exec git -C "$CPF_TC_ROOT" ls-files -z --cached -- '*/uv.lock' 2>/dev/null
+    )
+    [[ "${#dirs[@]}" -gt 0 ]] || return 0
+    # What the manifests say: a workspace or a local source, an opt-out.
+    for dir in "${dirs[@]}"; do
+        _cpf_tc_read "$CPF_TC_ROOT/$dir/pyproject.toml" || continue
+        f="$_CPF_TC_TEXT"
+        # "./": awk takes a name with a "=" for an assignment.
+        [[ "$f" != *workspace* && "$f" != *path* ]] || locks+=("./$dir/uv.lock")
+        [[ "$f" != *tool.cpf.hooks* || "$dir" == . ]] || ! _cpf_tc_uv_opted_out "$dir" || opted+=$'\n'"$dir"$'\n'
+    done
+    # The members and local sources, as uv.lock names them.
+    if [[ "${#locks[@]}" -gt 0 ]]; then
+        while IFS=$'\x1f' read -r f kind name; do
+            dir="${f#./}"
+            dir="${dir%/uv.lock}"
+            _cpf_tc_join "$dir" "$name" || continue
+            _CPF_TC_UV_LOCAL+="$dir"$'\x1f'"$_CPF_TC_JOINED"$'\n'
+            [[ "$kind" != member ]] || members+=$'\n'"$_CPF_TC_JOINED"$'\n'
+        done < <(cd "$CPF_TC_ROOT" && awk '
+            { sub(/\r$/, "") }
+            FNR == 1 { split("", member); split("", seen); on = 0; list = 0 }
+            /^\[/ { on = ($0 == "[manifest]"); list = 0; name = "" }
+            on && /^members *=/ { list = 1 }
+            list {
+                s = $0
+                while (match(s, /"[^"]*"/)) { member[substr(s, RSTART + 1, RLENGTH - 2)] = 1; s = substr(s, RSTART + RLENGTH) }
+                if ($0 ~ /\]/) list = 0
+                next
+            }
+            /^name *= *"/ { name = $0; sub(/^[^"]*"/, "", name); sub(/".*$/, "", name) }
+            /^source *= *\{ *(editable|virtual|directory) *= *"/ {
+                sub(/^[^"]*"/, ""); sub(/".*$/, "")
+                if (!seen[$0]++) print FILENAME "\037" (name in member ? "member" : "source") "\037" $0
+            }' "${locks[@]}")
+    fi
+    for dir in "${dirs[@]}"; do
+        [[ "$opted$members" != *$'\n'"$dir"$'\n'* ]] || continue
+        CPF_TC_UV_DIRS+=("$dir")
+    done
+    return 0
+}
+
+# _cpf_tc_join <dir> <path>: <path>, relative to <dir>, from the checkout root,
+# as _CPF_TC_JOINED. Returns 1 for the directory itself and an absolute path.
+_CPF_TC_JOINED=""
+_cpf_tc_join() {
+    local dir="$1" path="${2%/}"
+    [[ -n "$path" && "$path" != . && "$path" != /* ]] || return 1
+    [[ "$dir" != . ]] || dir=""
+    while [[ "$path" == ../* || "$path" == .. || "$path" == ./* ]]; do
+        if [[ "$path" == ./* ]]; then
+            path="${path#./}"
+            continue
+        fi
+        # Outside the checkout.
+        [[ -n "$dir" ]] || break
+        if [[ "$dir" == */* ]]; then dir="${dir%/*}"; else dir=""; fi
+        path="${path#..}"
+        path="${path#/}"
+    done
+    path="$dir${dir:+${path:+/}}$path"
+    _CPF_TC_JOINED="${path:-.}"
+}
+
+# Return 0 when the uv project in <dir> opts out of every tool cpf would run
+# from its uv.lock.
+_cpf_tc_uv_opted_out() {
+    local skip tool
+    skip="$(cpf_pyproject_skip_list "$CPF_TC_ROOT/$1")"
+    [[ -n "$skip" ]] || return 1
+    for tool in ruff black mypy pytest; do
+        [[ $'\n'"$skip"$'\n' == *$'\n'"$tool"$'\n'* ]] \
+            || [[ -z "$(cpf_uv_lock_version "$tool" "$CPF_TC_ROOT/$1/uv.lock")" ]] || return 1
+    done
+}
+
+# The inputs of the uv project in <dir>.
+_cpf_tc_uv_sources() {
+    local p="$1/" key=$'\n'"$1"$'\x1f' rest=$'\n'"$_CPF_TC_UV_LOCAL" line
+    [[ "$1" != . ]] || p=""
+    printf '%s\n' "${p}uv.lock" "${p}pyproject.toml" "${p}.python-version" "${p}.python-versions" "${p}uv.toml"
+    while [[ "$rest" == *"$key"* ]]; do
+        rest="${rest#*"$key"}"
+        line="${rest%%$'\n'*}/pyproject.toml"
+        rest=$'\n'"${rest#*$'\n'}"
+        printf '%s\n' "${line#./}"
+    done
+    return 0
 }
 
 # Every input of the steps that apply (the git hooks diff these).
@@ -477,9 +586,9 @@ cpf_toolchain_sources() {
 
 _cpf_tc_step_markers() {
     local lp
-    lp="$(_cpf_tc_lp)"
+    lp="$_CPF_TC_LP"
     case "$1" in
-        npm) printf '%snode_modules/.package-lock.json\n' "$(_cpf_tc_np)" ;;
+        npm) printf '%snode_modules/.package-lock.json\n' "$_CPF_TC_NP" ;;
         pnpm) printf '%s\n' "${lp}node_modules/.modules.yaml" "${lp}node_modules/.pnpm/lock.yaml" ;;
         yarn)
             if _cpf_tc_yarn_berry; then
@@ -492,14 +601,20 @@ _cpf_tc_step_markers() {
         # bun writes no install record cpf knows of: the node_modules
         # directory itself (its mtime) is the marker.
         bun) printf '%s\n' "${lp}node_modules/" ;;
-        uv) printf '.venv/pyvenv.cfg\n' ;;
+        uv)
+            local dir
+            for dir in "${CPF_TC_UV_DIRS[@]}"; do
+                dir="$dir/.venv/pyvenv.cfg"
+                printf '%s\n' "${dir#./}"
+            done
+            ;;
     esac
 }
 
 # Compute CPF_TC_ENTRIES (the stamp key) and CPF_TC_PINS (its part that is
 # not about the installed state). One git hash-object over every file that exists.
 _cpf_tc_state() {
-    local files=() tags=() f s hashes="" h i=0 version steps missing="" seen
+    local files=() tags=() f s hashes="" h i=0 version steps missing="" seen venvs=() times=() v=0
     for s in "${CPF_TC_STEPS[@]:-}"; do
         [[ -n "$s" ]] || continue
         seen=$'\n'
@@ -523,13 +638,21 @@ _cpf_tc_state() {
             elif [[ -f "$CPF_TC_ROOT/$f" ]]; then
                 files+=("$f")
                 tags+=("$s|mark")
+                [[ "$s" != uv ]] || venvs+=("$f")
             else
                 missing+="$s|mark:$f=-"$'\n'
             fi
         done < <(_cpf_tc_step_markers "$s")
     done
     if [[ "${#files[@]}" -gt 0 ]]; then
-        hashes="$(cd "$CPF_TC_ROOT" && git hash-object --no-filters -- "${files[@]}" 2>/dev/null)" || return 1
+        hashes="$(git -C "$CPF_TC_ROOT" hash-object --no-filters -- "${files[@]}" 2>/dev/null)" || return 1
+    fi
+    # A recreated venv can have the same pyvenv.cfg: add mtime and size (GNU
+    # stat, else BSD stat; content only without stat).
+    if [[ "${#venvs[@]}" -gt 0 ]]; then
+        while IFS= read -r h; do times+=("$h"); done < <(cd "$CPF_TC_ROOT" \
+            && { stat -c '%Y.%s' "${venvs[@]}" 2>/dev/null || stat -f '%m.%z' "${venvs[@]}" 2>/dev/null; })
+        [[ "${#times[@]}" -eq "${#venvs[@]}" ]] || times=()
     fi
     CPF_TC_ENTRIES=""
     CPF_TC_PINS=""
@@ -540,11 +663,9 @@ _cpf_tc_state() {
             CPF_TC_ENTRIES+="${tags[$i]}:$f=$h"$'\n'
             CPF_TC_PINS+="${tags[$i]}:$f=$h"$'\n'
         else
-            # A recreated venv can have the same pyvenv.cfg: add mtime and
-            # size (GNU stat, else BSD stat; content only without stat).
-            if [[ "$f" == .venv/pyvenv.cfg ]]; then
-                h+=":$(stat -c '%Y.%s' "$CPF_TC_ROOT/$f" 2>/dev/null \
-                    || stat -f '%m.%z' "$CPF_TC_ROOT/$f" 2>/dev/null || true)"
+            if [[ "${tags[$i]}" == "uv|mark" ]]; then
+                h+=":${times[$v]:-}"
+                v=$((v + 1))
             fi
             CPF_TC_ENTRIES+="${tags[$i]}:$f=$h"$'\n'
         fi
@@ -553,7 +674,7 @@ _cpf_tc_state() {
     CPF_TC_ENTRIES+="$missing"
     steps="${CPF_TC_STEPS[*]:-}"
     version=unknown
-    [[ -f "$CPF_RUNTIME_DIR/VERSION" ]] && version="$(<"$CPF_RUNTIME_DIR/VERSION")"
+    ! _cpf_tc_read "$CPF_RUNTIME_DIR/VERSION" || version="${_CPF_TC_TEXT%$'\n'}"
     CPF_TC_ENTRIES+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'"runtime=$version"$'\n'
     CPF_TC_PINS+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'
     if [[ -n "$CPF_TC_SUB" ]]; then
@@ -640,8 +761,7 @@ _cpf_tc_holder_live() { # <lock> <pid> <start>
 # process that took it, or an install it left behind. A lock without a pid
 # younger than a minute is being taken: held.
 cpf_toolchain_locked() {
-    local lock pid="" start="" work=""
-    lock="$(cpf_toolchain_lock_dir)"
+    local lock="$CPF_TC_GIT_DIR/cpf-toolchain$CPF_TC_SUFFIX.lock" pid="" start="" work=""
     CPF_TC_LOCK_PID=""
     [[ -d "$lock" ]] || return 1
     # The files can go away between a test and a read.
@@ -698,27 +818,21 @@ _cpf_tc_mise_missing() {
     return 0
 }
 
-# The entries on one line, as the stamp's "key" holds them: compared with
-# a bash pattern, no jq on the hot path.
-_cpf_tc_key() {
-    local k="${CPF_TC_ENTRIES%$'\n'}"
-    printf '%s\n' "${k//$'\n'/|}"
-}
-
 # Write the stamp for the current state. Args: adopted (true|false).
 cpf_toolchain_write_stamp() {
     local adopted="${1:-false}" stamp version
     stamp="$(cpf_toolchain_stamp_file)"
     version="$(cat "$CPF_RUNTIME_DIR/VERSION" 2>/dev/null || echo unknown)"
-    jq -n --arg version "$version" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
+    # The entries by stdin: an argument has a size limit.
+    jq -Rs --arg version "$version" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
         --argjson adopted "$adopted" --arg commit "$(git -C "$CPF_TC_ROOT" rev-parse -q --verify HEAD 2>/dev/null || true)" \
-        --arg steps "${CPF_TC_STEPS[*]:-}" --arg entries "$CPF_TC_ENTRIES" \
-        --arg key "$(_cpf_tc_key)" \
-        '{schema: 2, key: $key, runtime_version: $version, written_at: $at, adopted: $adopted,
+        --arg steps "${CPF_TC_STEPS[*]:-}" \
+        '(split("\n") | map(select(length > 0))) as $entries
+        | {schema: 2, key: ($entries | join("|")), runtime_version: $version, written_at: $at, adopted: $adopted,
           commit: $commit,
           steps: ($steps | split(" ") | map(select(length > 0))),
-          entries: ($entries | split("\n") | map(select(length > 0)))}' \
-        >"$stamp.tmp" 2>/dev/null && mv -f "$stamp.tmp" "$stamp"
+          entries: $entries}' \
+        <<<"$CPF_TC_ENTRIES" >"$stamp.tmp" 2>/dev/null && mv -f "$stamp.tmp" "$stamp"
 }
 
 # --- accurate checks of the installed state -----------------------------------
@@ -757,7 +871,7 @@ _cpf_tc_declared() { # <prefix> [peers]
 # lock's entries for them.
 _cpf_tc_npm_installed() {
     local np d hid
-    np="$(_cpf_tc_np)"
+    np="$_CPF_TC_NP"
     d="$CPF_TC_ROOT/${np}"
     [[ -f "${d}package-lock.json" && -f "${d}package.json" ]] || return 1
     hid="${d}node_modules/.package-lock.json"
@@ -803,11 +917,11 @@ _cpf_tc_npm_installed() {
 # is not run. None when the lock declares conflicts between them: which ones
 # go together is the project's to say (toolchain.sync_command).
 CPF_TC_UV_FLAGS=()
-_cpf_tc_uv_flags() {
-    local d have="" flag
+_cpf_tc_uv_flags() { # <dir>
+    local d have="" flag at="$CPF_TC_ROOT/$1"
     CPF_TC_UV_FLAGS=()
-    [[ -f "$CPF_TC_ROOT/uv.lock" ]] || return 0
-    for d in "$CPF_TC_ROOT"/.venv/lib/python*/site-packages/*.dist-info; do
+    [[ -f "$at/uv.lock" ]] || return 0
+    for d in "$at"/.venv/lib/python*/site-packages/*.dist-info; do
         [[ -d "$d" ]] || continue
         d="${d##*/}"
         have+="${d%%-*} "
@@ -859,7 +973,7 @@ _cpf_tc_uv_flags() {
             next
         }
         key != "" { reqs($0) }
-        END { finish(); if (!conflict) printf "%s", out }' "$CPF_TC_ROOT/uv.lock" 2>/dev/null)
+        END { finish(); if (!conflict) printf "%s", out }' "$at/uv.lock" 2>/dev/null)
     return 0
 }
 
@@ -867,7 +981,7 @@ _cpf_tc_uv_flags() {
 # one line; nothing when there are none. The CI templates call this.
 cpf_toolchain_uv_flags() {
     local CPF_TC_ROOT="$1"
-    _cpf_tc_uv_flags || return 0
+    _cpf_tc_uv_flags . || return 0
     [[ "${#CPF_TC_UV_FLAGS[@]}" -eq 0 ]] || printf '%s\n' "${CPF_TC_UV_FLAGS[*]}"
 }
 
@@ -875,12 +989,12 @@ cpf_toolchain_uv_flags() {
 # uv, or an older uv without --check (usage error), the marker rule. Extras
 # and groups cpf does not know about are not a reason to call the
 # environment stale (--inexact), and never removed by the sync.
-_cpf_tc_uv_installed() {
-    local v="$CPF_TC_ROOT/.venv/pyvenv.cfg" out rc=0
+_cpf_tc_uv_installed() { # <dir>
+    local at="$CPF_TC_ROOT/$1" v="$CPF_TC_ROOT/$1/.venv/pyvenv.cfg" out rc=0
     [[ -f "$v" ]] || return 1
     if command -v uv >/dev/null 2>&1; then
-        _cpf_tc_uv_flags
-        out="$(cd "$CPF_TC_ROOT" && uv sync --frozen --inexact ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} \
+        _cpf_tc_uv_flags "$1"
+        out="$(cd "$at" && uv sync --frozen --inexact ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} \
             --check </dev/null 2>&1)" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
             grep -qi 'would create' <<<"$out" && return 1
@@ -888,11 +1002,38 @@ _cpf_tc_uv_installed() {
         fi
         [[ "$rc" -eq 2 ]] || return 1
     fi
-    [[ "$v" -nt "$CPF_TC_ROOT/uv.lock" ]] || return 1
-    if [[ -f "$CPF_TC_ROOT/pyproject.toml" ]]; then
-        [[ "$v" -nt "$CPF_TC_ROOT/pyproject.toml" ]] || return 1
+    [[ "$v" -nt "$at/uv.lock" ]] || return 1
+    if [[ -f "$at/pyproject.toml" ]]; then
+        [[ "$v" -nt "$at/pyproject.toml" ]] || return 1
     fi
     return 0
+}
+
+# The uv projects that one of the changed files <names> (one per line; "*":
+# all) is about: installed? Sets CPF_TC_UV_STALE to those that are not. uv is
+# asked only when none lacks its .venv.
+CPF_TC_UV_STALE=""
+_cpf_tc_uv_all_installed() { # <names>
+    local dir f check=() names=$'\n'"$1"$'\n'
+    CPF_TC_UV_STALE=""
+    for dir in "${CPF_TC_UV_DIRS[@]}"; do
+        if [[ "$1" != "*" ]]; then
+            f="$dir/.venv/pyvenv.cfg"
+            if [[ "$names" != *$'\n'"${f#./}"$'\n'* ]]; then
+                while IFS= read -r f; do
+                    [[ "$names" != *$'\n'"$f"$'\n'* ]] || break
+                done < <(_cpf_tc_uv_sources "$dir")
+                [[ -n "$f" ]] || continue
+            fi
+        fi
+        check+=("$dir")
+        [[ -f "$CPF_TC_ROOT/$dir/.venv/pyvenv.cfg" ]] || CPF_TC_UV_STALE+="${CPF_TC_UV_STALE:+, }$dir"
+    done
+    [[ -z "$CPF_TC_UV_STALE" ]] || return 1
+    for dir in ${check[@]+"${check[@]}"}; do
+        _cpf_tc_uv_installed "$dir" || CPF_TC_UV_STALE+="${CPF_TC_UV_STALE:+, }$dir"
+    done
+    [[ -z "$CPF_TC_UV_STALE" ]]
 }
 
 # What a pnpm-lock.yaml was made for, in the form of _cpf_tc_declared:
@@ -961,7 +1102,7 @@ _cpf_tc_manifests_match() { # <prefix> <wanted> [names]
 # marker exists, and the manifests ask for what the lockfile holds.
 _cpf_tc_pnpm_installed() {
     local lp cur h
-    lp="$(_cpf_tc_lp)"
+    lp="$_CPF_TC_LP"
     cur="$CPF_TC_ROOT/${lp}node_modules/.pnpm/lock.yaml"
     [[ -f "$CPF_TC_ROOT/${lp}node_modules/.modules.yaml" && -f "$cur" ]] || return 1
     h="$(git hash-object --no-filters -- "$cur" "$CPF_TC_ROOT/$CPF_TC_NODE_LOCK" 2>/dev/null)" || return 1
@@ -976,7 +1117,7 @@ _cpf_tc_pnpm_installed() {
 # the "<package>@<range>" patterns the manifests asked for.
 _cpf_tc_yarn1_installed() {
     local lp rec f
-    lp="$(_cpf_tc_lp)"
+    lp="$_CPF_TC_LP"
     rec="$CPF_TC_ROOT/${lp}node_modules/.yarn-integrity"
     [[ -f "$rec" ]] || return 1
     [[ "$(jq -r '.lockfileEntries // {} | to_entries[] | "\(.key)\t\(.value)"' "$rec" 2>/dev/null | LC_ALL=C sort)" \
@@ -1044,7 +1185,7 @@ _cpf_tc_bun_json() { # <lockfile>
 # package.json.
 _cpf_tc_marker_installed() {
     local m mt lp wanted lock="$CPF_TC_ROOT/$CPF_TC_NODE_LOCK"
-    lp="$(_cpf_tc_lp)"
+    lp="$_CPF_TC_LP"
     m="$(_cpf_tc_step_markers "$1" | head -n 1)"
     m="$CPF_TC_ROOT/${m%/}"
     [[ -e "$m" ]] || return 1
@@ -1071,8 +1212,9 @@ _cpf_tc_marker_installed() {
     fi
 }
 
-# One step's installed state. Returns 0 installed, 1 not.
-_cpf_tc_step_installed() {
+# One step's installed state. Returns 0 installed, 1 not. <names>: the files
+# of the step that changed; "*" when that is not known.
+_cpf_tc_step_installed() { # <step> <names>
     case "$1" in
         npm) _cpf_tc_npm_installed ;;
         pnpm) _cpf_tc_pnpm_installed ;;
@@ -1080,7 +1222,7 @@ _cpf_tc_step_installed() {
             if _cpf_tc_yarn_berry; then _cpf_tc_marker_installed yarn; else _cpf_tc_yarn1_installed; fi
             ;;
         bun) _cpf_tc_marker_installed bun ;;
-        uv) _cpf_tc_uv_installed ;;
+        uv) _cpf_tc_uv_all_installed "$2" ;;
         mise)
             # mise is optional: without it there is nothing to check.
             command -v mise >/dev/null 2>&1 || return 0
@@ -1114,13 +1256,13 @@ _cpf_tc_changed_names() { # <old> <new>
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         [[ $'\n'"$1"$'\n' == *$'\n'"$line"$'\n'* ]] && continue
-        name="${line%%=*}"
+        name="${line%=*}"
         changed+="${name#*:}"$'\n'
     done <<<"$2"
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         [[ $'\n'"$2"$'\n' == *$'\n'"$line"$'\n'* ]] && continue
-        name="${line%%=*}"
+        name="${line%=*}"
         changed+="${name#*:}"$'\n'
     done <<<"$1"
     printf '%s' "$changed"
@@ -1143,16 +1285,19 @@ cpf_toolchain_status() {
     fi
     [[ "${#CPF_TC_STEPS[@]}" -gt 0 ]] || return 0
     _cpf_tc_state || return 0
-    local stamp text="" key old="" have_stamp=0 s step_old step_new
-    local has_mise=0 changed_steps="" stale_steps="" names="" reasons=""
+    local stamp text="" key="" old="" have_stamp=0 s step_old step_new
+    local has_mise=0 changed_steps="" stale_steps="" names="" reasons="" known=1 what
     for s in "${CPF_TC_STEPS[@]}"; do
         [[ "$s" == mise ]] && has_mise=1
     done
-    stamp="$(cpf_toolchain_stamp_file)"
-    if [[ -f "$stamp" ]]; then
+    stamp="$CPF_TC_GIT_DIR/cpf-toolchain$CPF_TC_SUFFIX.stamp"
+    if _cpf_tc_read "$stamp"; then
         have_stamp=1
-        text="$(<"$stamp")"
-        key="$(_cpf_tc_key)"
+        text="$_CPF_TC_TEXT"
+        # The entries on one line, as the stamp holds them, compared with a
+        # bash pattern: no jq on the hot path.
+        while IFS= read -r s; do key+="|$s"; done <<<"${CPF_TC_ENTRIES%$'\n'}"
+        key="${key#|}"
         if [[ "$text" == *"\"key\": \"$key\""* ]]; then
             # Current by the cheap key. mise installs are not in the key:
             # ask mise (verify.sh has the answer already).
@@ -1172,6 +1317,7 @@ cpf_toolchain_status() {
     # entry (steps, node root, sync command) or the stamp format changed.
     if [[ -z "$old" || "$(_cpf_tc_block "$old" global)" != "$(_cpf_tc_block "$CPF_TC_ENTRIES" global)" ]]; then
         changed_steps="${CPF_TC_STEPS[*]}"
+        known=0
     else
         for s in "${CPF_TC_STEPS[@]}"; do
             step_old="$(_cpf_tc_block "$old" "$s")"
@@ -1187,7 +1333,9 @@ cpf_toolchain_status() {
         fi
     fi
     for s in $changed_steps; do
-        _cpf_tc_step_installed "$s" && continue
+        what="*"
+        [[ "$known" -eq 0 ]] || what="$names"
+        _cpf_tc_step_installed "$s" "$what" && continue
         stale_steps+="$s "
         if [[ "$s" == mise && -n "${_CPF_TC_MISE_MISSING_LIST:-}" ]]; then
             reasons+="${reasons:+; }mise tools not installed: $_CPF_TC_MISE_MISSING_LIST"
@@ -1213,6 +1361,9 @@ cpf_toolchain_status() {
         CPF_TC_REASON="changed: $CPF_TC_CHANGED"
     else
         CPF_TC_REASON="$CPF_TC_STALE_STEPS not installed as pinned"
+        if [[ -n "$CPF_TC_UV_STALE" && "$CPF_TC_UV_STALE" != . ]]; then
+            CPF_TC_REASON="$CPF_TC_REASON (uv: $CPF_TC_UV_STALE)"
+        fi
     fi
     return 1
 }

@@ -160,6 +160,49 @@ if [[ "$OUT" != *"a ::error::x"* ]]; then
 else
     pass "carriage returns are replaced in tool output"
 fi
+# A long output: the first errors and the end, and where the rest is.
+new_project long '{"verify-quality": {"severity": "error", "orchestrator": "custom", "custom_command": "bash long.sh"}}'
+cat >"$P/long.sh" <<'EOF'
+echo "task: [lint:web] eslint ."
+echo "Checked 40 files, 0 errors"
+i=0; while [ "$i" -lt 30 ]; do echo "quiet $i"; i=$((i + 1)); done
+echo "src/first.ts"
+printf '  \033[2m3:5\033[22m  \033[31merror\033[39m  the first one  no-undef\n'
+echo "app/a.py:7:1: F401 unused"
+echo "app/b.sh:7:1: note: only a note"
+i=0; while [ "$i" -lt 400 ]; do echo "more $i"; echo "x$i.ts(1,1): error TS1"; i=$((i + 1)); done
+i=0; while [ "$i" -lt 40 ]; do echo "end $i"; i=$((i + 1)); done
+exit 1
+EOF
+verify agent
+want "a long output: its first errors, its end, and where all of it is" 2 "[... 32 line(s)]" "| src/first.ts" "the first one" \
+    "app/a.py:7:1: F401" "x0.ts(1,1): error TS1" "| end 39" "all of the output: $P/.git/cpf-verify-output.agent.log"
+not_in_out "and not what says that there are no errors" "0 errors"
+not_in_out "nor the middle" "more 200"
+n="$(grep -c '^      | ' <<<"$OUT")"
+if [[ "$n" -le 51 ]]; then pass "the excerpt is bounded ($n lines)"; else fail "excerpt of $n lines"; fi
+if [[ "$(grep -c . "$P/.git/cpf-verify-output.agent.log")" -eq 877 ]] && grep -q '^more 200$' "$P/.git/cpf-verify-output.agent.log"; then
+    pass "the file holds all of it"
+else
+    fail "kept output: $(wc -l "$P/.git/cpf-verify-output.agent.log" 2>&1)"
+fi
+if [[ "$(jq -r '.gates[] | select(.id == "project") | .detail' "$P/.git/cpf-verify-report.json")" == *"the first one"*"end 39"* ]]; then
+    pass "the record has the first error too"
+else
+    fail "the record lacks the first error"
+fi
+# Only places in files, no line that says "error": those then.
+# shellcheck disable=SC2016  # expanded by the script it writes
+printf 'i=0; while [ "$i" -lt 50 ]; do echo "a$i.sh:1:1: note: quote"; i=$((i + 1)); done; exit 1\n' >"$P/long.sh"
+verify agent
+want "places in files stand in for errors" 2 "| a0.sh:1:1" "| a9.sh:1:1" "[... 20 line(s)]" "| a49.sh:1:1"
+if [[ "$(grep -c . "$P/.git/cpf-verify-output.agent.log")" -eq 51 ]]; then pass "the next run begins the file anew"; else fail "the file was not begun anew"; fi
+# shellcheck disable=SC2016  # expanded by the script it writes
+printf 'i=0; while [ "$i" -lt 30 ]; do echo "line $i"; i=$((i + 1)); done; exit 1\n' >"$P/long.sh"
+verify agent
+want "an output that fits is shown as it is" 2 "| line 0" "| line 29"
+not_in_out "without a file" "all of the output"
+
 # A directory whose name holds a newline and a workflow command.
 new_project inject "{$OFF}"
 dir=$'x\n::error::injected'
@@ -967,8 +1010,8 @@ EOF
 stub "$WORK/uvbin/ruff" <<<'echo "ruff from PATH"; exit 1'
 stub "$WORK/uvbin/pytest" <<<'echo "pytest from PATH"; exit 1'
 export CPF_TEST_LOG="$WORK/uv.log"
-# In a subdirectory: a uv.lock at the root is the toolchain's input, and the
-# agent and git boundaries would ask for a sync first.
+# With a .venv, which the uv stub calls current: the agent and git boundaries
+# would ask for a sync first.
 uv_project() { # <name> <pyproject text> [<locked package>]
     new_project "$1" "{$NONE}"
     mkdir "$P/svc"
@@ -976,6 +1019,8 @@ uv_project() { # <name> <pyproject text> [<locked package>]
     printf 'version = 1\n' >"$P/svc/uv.lock"
     [[ -z "${3:-}" ]] || printf '\n[[package]]\nname = "%s"\nversion = "1.0.0"\n' "$3" >>"$P/svc/uv.lock"
     echo 'import os' >"$P/svc/a.py"
+    mkdir "$P/svc/.venv"
+    echo "home = /x" >"$P/svc/.venv/pyvenv.cfg"
     git -C "$P" add -A
 }
 uv_project uvplain 'dependencies = []'
@@ -999,14 +1044,56 @@ for args in "agent" "git --staged" "ci"; do
     # shellcheck disable=SC2086  # boundary and option
     TEST_PATH="$WORK/uvbin:$SYS_PATH" verify $args
     want "$args: locked but not installed by uv: fails, not the PATH copy" 2 \
-        "ruff not found in .venv or through uv.lock" "uv.lock lists it" "1 file(s) not checked"
+        "ruff not found: svc/uv.lock lists it, but it is not installed in svc/.venv; 1 file(s) not checked" \
+        "run: (cd svc && uv sync --frozen --inexact)"
     not_in_out "$args: and no copy from PATH runs" "from PATH"
 done
+# The cause and the command, by what is there. The ci boundary has no toolchain
+# gate before it.
+rm -rf "$P/svc/.venv"
+TEST_PATH="$WORK/uvbin:$SYS_PATH" verify ci
+want "no .venv: named" 2 "ruff not found: there is no svc/.venv (svc/uv.lock lists it); 1 file(s)" "run: (cd svc && uv sync --frozen --inexact)"
+NOUV="$WORK/nouv"
+mkdir -p "$NOUV"
+TEST_PATH="$NOUV:$SYS_PATH" verify ci
+want "no uv: named" 2 "there is no svc/.venv (svc/uv.lock lists it); uv is not installed"
+mkdir "$P/svc/.venv"
+holder() { # <label> <the project's part of uv.lock> <cause> <command>
+    printf 'version = 1\n\n[[package]]\nname = "ruff"\nversion = "1.0.0"\n\n%s\n' "$2" >"$P/svc/uv.lock"
+    TEST_PATH="$WORK/uvbin:$SYS_PATH" verify ci
+    want "$1" 2 "ruff not found: svc/uv.lock $3 svc/.venv; 1 file(s)" "run: (cd svc && $4)"
+}
+X=$'[[package]]\nname = "x"\nversion = "0"\nsource = { virtual = "." }\n'
+# What the metadata says is not where it is installed from.
+META=$'\n\n[package.metadata]\nrequires-dist = [{ name = "ruff", marker = "extra == '"'no'"'" }]'
+holder "in an extra" "$X"$'\n[package.optional-dependencies]\ndocs = [\n    { name = "furo" },\n]\nqa = [\n    { name = "ruff" },\n]'"$META" \
+    'has it in the extra "qa", which is not installed in' "uv sync --frozen --inexact --extra qa"
+holder "in a group" "$X"$'\n[package.dev-dependencies]\nlint = [{ name = "ruff" }]' \
+    'has it in the group "lint", which is not installed in' "uv sync --frozen --inexact --group lint"
+holder "in a group of a root without [project]" $'[manifest.dependency-groups]\nlint = [{ name = "ruff", specifier = "==1" }]' \
+    'has it in the group "lint", which is not installed in' "uv sync --frozen --inexact --group lint"
+holder "in a workspace member" "$X"$'\n[[package]]\nname = "m"\nversion = "0"\nsource = { editable = "m" }\n\n[package.dev-dependencies]\ndev = [{ name = "ruff" }]' \
+    'has it in the group "dev" of m, which is not installed in' "uv sync --frozen --inexact --package m --group dev"
+holder "a dependency" "$X"$'dependencies = [\n    { name = "ruff" },\n]' \
+    'lists it, but it is not installed in' "uv sync --frozen --inexact"
+new_project uvnolock "{$NONE}"
+printf '[project]\nname = "x"\n[tool.ruff]\n' >"$P/pyproject.toml"
+echo 'import os' >"$P/a.py"
+git -C "$P" add -A
+TEST_PATH="$WORK/uvbin:$SYS_PATH" verify git --staged
+want "no .venv and no uv.lock: named" 2 "ruff not found: there is no .venv and no uv.lock; 1 file(s)" "    run: uv add --dev ruff, or set"
+rm "$P/pyproject.toml"
+echo 'ruff==1.0.0' >"$P/requirements.txt"
+git -C "$P" add -A
+TEST_PATH="$WORK/uvbin:$SYS_PATH" verify git --staged
+want "only a requirements.txt: pip" 2 "run: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt, or set"
+
 uv_project uvconfigured "$(printf 'dependencies = []\n[tool.ruff]')"
 for args in "agent" "git --staged" "ci"; do
     # shellcheck disable=SC2086  # boundary and option
     TEST_PATH="$WORK/uvbin:$SYS_PATH" verify $args
-    want "$args: configured but not in the lock follows on_missing_runner" 2 "Ruff lint (svc): ruff not found"
+    want "$args: configured but not in the lock follows on_missing_runner" 2 \
+        "Ruff lint (svc): ruff not found: svc/uv.lock does not list it" "(cd svc && uv add --dev ruff)"
 done
 echo '{"hooks": {"verify-quality": {"severity": "error", "orchestrator": "none", "on_missing_runner": "skip"}}}' >"$P/.cpf/policy.json"
 TEST_PATH="$WORK/uvbin:$SYS_PATH" verify ci
@@ -1255,6 +1342,10 @@ new_project config '{"prettier": {"include": ["**/*.json5"], "severity": "error"
 mkdir -p "$P/app/sub"
 printf '[project]\nname = "app"\ndependencies = [\n  "requests>=2",\n]\n\n[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\naddopts = "-q"\n' >"$P/app/pyproject.toml"
 printf 'version = 1\n\n[[package]]\nname = "requests"\nversion = "2.0.0"\n\n[[package]]\nname = "ruff"\nversion = "0.9.0"\n' >"$P/app/uv.lock"
+# An environment newer than every lockfile these cases write: the toolchain gate,
+# which comes first, has nothing to say.
+mkdir -p "$P/app/.venv"
+touch -t 203001010000 "$P/app/.venv/pyvenv.cfg"
 echo '{"name": "app", "version": "1.0.0", "scripts": {"build": "x"}, "devDependencies": {"eslint": "9.0.0", "prettier": "3.0.0"}}' >"$P/app/package.json"
 printf 'lockfileVersion: "9.0"\npackages:\n  lodash@4.0.0:\n    resolution: {}\n    engines: {}\n    x: 1\n  prettier@3.0.0:\n    resolution: {}\n' >"$P/app/pnpm-lock.yaml"
 echo '[]' >"$P/app/eslint.config.js"

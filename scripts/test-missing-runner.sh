@@ -193,7 +193,11 @@ for t in prettier markdownlint-cli2; do printf '#!/bin/sh\nexit 0\n' >"$WORK/bin
 project tools
 mkdir -p "$P/svc/tests" "$P/web"
 printf '[project]\nname = "svc"\nversion = "1"\n[tool.ruff]\n[tool.mypy]\n' >"$P/svc/pyproject.toml"
-touch "$P/svc/uv.lock"
+# An environment newer than the lockfile, so the toolchain counts as current.
+touch -t 202001010000 "$P/svc/uv.lock" "$P/svc/pyproject.toml"
+mkdir "$P/svc/.venv"
+touch "$P/svc/.venv/pyvenv.cfg"
+echo '.venv' >>"$P/.gitignore"
 echo 'x = 1' >"$P/svc/app.py"
 echo 'def test_a(): pass' >"$P/svc/tests/test_app.py"
 echo '{"name": "web", "scripts": {"test": "touch ran"}}' >"$P/web/package.json"

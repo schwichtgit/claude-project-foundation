@@ -82,6 +82,39 @@ cpf_pyproject_has_section() {
     grep -qE "^\[tool\.${section}(\..*)?\]" "$pyproject"
 }
 
+# Read the per-service opt-out list from `[tool.cpf.hooks] skip = [...]` in
+# the given service's pyproject.toml, one tool name per line. awk only -- no
+# Python or jq. Missing file or missing section => empty output.
+cpf_pyproject_skip_list() {
+    local pyproject="$1/pyproject.toml"
+    [[ -f "$pyproject" ]] || return 0
+    awk -v sq="'" '
+        !in_list && /^[ \t]*\[/ { in_section = ($0 ~ /^[ \t]*\[tool\.cpf\.hooks\]/); next }
+        in_section && !in_list && /^[ \t]*skip[ \t]*=/ { in_list = 1; first = 1; sub(/^[^=]*=/, "") }
+        in_list {
+            sub(/#.*$/, "")
+            if ($0 ~ /\]/ || (first && $0 !~ /\[/)) in_list = 0
+            first = 0
+            n = split($0, parts, ",")
+            for (i = 1; i <= n; i++) {
+                gsub("[][ \t\r\"" sq "]", "", parts[i])
+                if (parts[i] != "") print parts[i]
+            }
+        }
+    ' "$pyproject"
+}
+
+# Return 0 for a directory (project-relative) whose projects are not this
+# project's: dependencies, test fixtures, and what cpf and Claude Code keep.
+# The built-in walk and the toolchain (cpf-toolchain.sh) leave them out.
+cpf_foreign_dir() {
+    case "/$1/" in
+        */node_modules/* | */vendor/* | */testdata/* | */fixtures/* | */__fixtures__/*) return 0 ;;
+        /.cpf/* | /.claude/*) return 0 ;;
+    esac
+    return 1
+}
+
 # Which configuration files a linter searches for in the parents of a file.
 # _cpf_has_config <tool> <dir>: is there one in <dir>? The first is enough.
 _cpf_has_config() {
@@ -732,9 +765,33 @@ cpf_node_lock() {
     return 0
 }
 
-# The command that installs what the lockfile says, for messages.
+# The command that installs what the lockfile of the node root says, for
+# messages.
 cpf_node_install_cmd() {
     cpf_node_lock
+    _cpf_node_lock_cmd
+}
+
+# The same for the nearest lockfile from <dir> up, as ESLint and TypeScript are
+# looked for. Nothing when there is none.
+cpf_node_dir_install_cmd() { # <dir>
+    local dir="$1" f
+    while :; do
+        for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+            if [[ -f "$CPF_PROJECT_ROOT/$dir/$f" ]]; then
+                CPF_NODE_LOCK="$dir/$f"
+                CPF_NODE_LOCK_DIR="$dir"
+                _cpf_node_lock_cmd
+                return 0
+            fi
+        done
+        [[ "$dir" != . ]] || return 0
+        if [[ "$dir" == */* ]]; then dir="${dir%/*}"; else dir=.; fi
+    done
+}
+
+# For the lockfile in CPF_NODE_LOCK.
+_cpf_node_lock_cmd() {
     local dir="$CPF_NODE_LOCK_DIR" at=""
     [[ "$dir" == . ]] || at=" $dir"
     case "${CPF_NODE_LOCK##*/}" in

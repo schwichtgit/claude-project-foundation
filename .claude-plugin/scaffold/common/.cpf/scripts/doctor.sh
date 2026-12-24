@@ -6,6 +6,7 @@ set -euo pipefail
 
 OUTPUT_FORMAT="text"
 REGISTRY_PATH=""
+REGISTRY_MISSING=""
 PROJECT_DIR=""
 
 parse_args() {
@@ -39,11 +40,27 @@ parse_args() {
     # via cpf-resolve-asset.sh, which checks
     # .cpf/overrides/.specify/doctor-registry.json first and then
     # falls back to the bundled copy in the plugin install dir.
-    REGISTRY_PATH="$(resolve_registry_path "$PROJECT_DIR")" \
-      || { echo "ERROR: cannot locate doctor-registry.json (set CLAUDE_PLUGIN_ROOT or pass --registry <path>)" >&2; exit 1; }
+    # Without it the tools cannot be checked; the project still can.
+    REGISTRY_PATH="$(resolve_registry_path "$PROJECT_DIR")" || missing_registry
   elif [[ "$REGISTRY_PATH" != /* ]]; then
     REGISTRY_PATH="$PROJECT_DIR/$REGISTRY_PATH"
   fi
+}
+
+# The list of tools comes with the plugin. Say why it is not there, as
+# REGISTRY_MISSING.
+missing_registry() {
+  REGISTRY_PATH=""
+  if [[ -n "${CLAUDE_PLUGIN_ROOT:-}" ]]; then
+    REGISTRY_MISSING="no cpf plugin with a doctor-registry.json in CLAUDE_PLUGIN_ROOT ($CLAUDE_PLUGIN_ROOT)"
+  elif ! command -v claude >/dev/null 2>&1; then
+    REGISTRY_MISSING="the cpf plugin was not found: the claude command, which knows where it is, is not on PATH"
+  elif ! _cpf_installed_plugin_root "$PROJECT_DIR" >/dev/null; then
+    REGISTRY_MISSING="the cpf plugin is not enabled for this project (claude plugin list); enable it (/plugin in Claude Code)"
+  else
+    REGISTRY_MISSING="the cpf plugin enabled for this project has no doctor-registry.json; update or reinstall it"
+  fi
+  REGISTRY_MISSING+=", or pass --registry <doctor-registry.json>"
 }
 
 # installPath of the cpf plugin enabled for <project_dir>, from
@@ -238,7 +255,9 @@ output_text() {
   fi
   echo ""
   echo "Summary: $passed passed, $warnings warning, $failures failure"
-  if [[ $failures -eq 0 ]]; then
+  if [[ $failures -eq 0 && -n "$REGISTRY_MISSING" ]]; then
+    echo "Status: UNKNOWN (tools not checked)"
+  elif [[ $failures -eq 0 ]]; then
     echo "Status: READY"
   else
     echo "Status: NOT READY (missing: $missing_required)"
@@ -252,7 +271,7 @@ output_json() {
   local ptypes_json="[]"
   [[ -n "$project_types_str" ]] && ptypes_json="$(echo "$project_types_str" | tr ' ' '\n' | jq -R . | jq -s .)"
   local ready_val="true"
-  [[ $failures -gt 0 ]] && ready_val="false"
+  [[ $failures -gt 0 || -n "$REGISTRY_MISSING" ]] && ready_val="false"
   jq -n --arg platform "$platform" --argjson ptypes "$ptypes_json" \
     --argjson tools "$results" --argjson passed "$passed" \
     --argjson warnings "$warnings" --argjson failures "$failures" \
@@ -274,11 +293,14 @@ main() {
   local platform project_types_str
   platform="$(detect_platform)"
   project_types_str="$(detect_project_types "$PROJECT_DIR")"
-  if [[ ! -f "$REGISTRY_PATH" ]]; then
+  local registry='{"tools": []}' tool_count
+  if [[ -n "$REGISTRY_MISSING" ]]; then
+    echo "WARN: tools not checked: $REGISTRY_MISSING" >&2
+  elif [[ ! -f "$REGISTRY_PATH" ]]; then
     echo "Registry not found: $REGISTRY_PATH" >&2; exit 1
+  else
+    registry="$(cat "$REGISTRY_PATH")"
   fi
-  local registry tool_count
-  registry="$(cat "$REGISTRY_PATH")"
   tool_count="$(echo "$registry" | jq '.tools | length')"
   local results="[]" passed=0 warnings=0 failures=0 missing_required=""
   local i=0
@@ -366,7 +388,8 @@ main() {
     fi
     output_json "$platform" "$project_types_str" "$results" "$passed" "$warnings" "$failures" "$policy_present" \
       | jq --argjson p "${pins_json:-null}" --argjson d "$duplicate_task_hook" --argjson h "$hooks_active" --argjson k "$kept_json" \
-        '. + {pins: $p} | .checks.duplicate_task_stop_hook = $d | .checks.git_hooks_active = $h | .checks.kept_files = $k'
+        --arg r "$REGISTRY_MISSING" \
+        '. + {pins: $p} | .checks.tools_not_checked = (if $r == "" then null else $r end) | .checks.duplicate_task_stop_hook = $d | .checks.git_hooks_active = $h | .checks.kept_files = $k'
   else
     output_text "$platform" "$project_types_str" "$results" "$passed" "$warnings" "$failures" "$missing_required" "$policy_warn_msg"
     if [[ -f "$pins_sh" ]]; then
@@ -374,7 +397,7 @@ main() {
       CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$pins_sh" report 2>/dev/null || true
     fi
   fi
-  [[ $failures -gt 0 ]] && exit 1
+  [[ $failures -gt 0 || -n "$REGISTRY_MISSING" ]] && exit 1
   exit 0
 }
 

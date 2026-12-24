@@ -71,6 +71,23 @@ else
     fail "typescript: exit $RC; $(grep -E 'TypeScript|npx' <<<"$OUT" | head -2)"
 fi
 
+# The command is that of the package's own lockfile, not of the node root.
+P="$(project second '{"name": "x"}')"
+mkdir -p "$P/web/src"
+echo '{"name": "web", "devDependencies": {"typescript": "5.0.0", "eslint": "9.0.0"}}' >"$P/web/package.json"
+echo '{"lockfileVersion": 3, "packages": {}}' >"$P/web/package-lock.json"
+echo '{}' >"$P/web/tsconfig.json"
+echo 'export default []' >"$P/web/eslint.config.mjs"
+echo 'x' >"$P/web/src/a.ts"
+git -C "$P" add -A
+run "$P"
+if [[ "$RC" -eq 2 && "$(grep -A1 -E 'FAIL: (TypeScript|ESLint) \(web\)' <<<"$OUT" | grep -c 'run: npm ci --prefix web, or set')" -eq 2 ]]; then
+    pass "a second package with its own lockfile: the message has its command"
+else
+    fail "second package: exit $RC; $(grep -A1 -E 'TypeScript|ESLint' <<<"$OUT")"
+fi
+
+P="$WORK/ts"
 # hooks.verify-quality.on_missing_runner decides, as for the other tools.
 mkdir -p "$P/.cpf"
 for mode in warn skip; do

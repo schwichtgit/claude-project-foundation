@@ -583,6 +583,11 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     `package.json`, lockfiles, `.tool-versions`, or `uv.lock`
     yourself; the project chooses its pins.
 
+    A fix that begins with `set "node": {"root": "<dir>"}` means that the
+    node linters are pinned in that directory and the policy does not say
+    so. Ask the user, and on yes add the setting to `.cpf/policy.json` and
+    run `pins.sh report` again.
+
     A project with a node lockfile (npm, pnpm, yarn, or bun) must
     declare the node linters its policy uses, `prettier` and
     `markdownlint-cli2`, in `package.json`: CI installs what the
@@ -898,6 +903,8 @@ not require a host-projected copy.
 3. If the script exits with code 1 (missing required
    tools), summarize which required tools are missing
    and provide the install commands from the output.
+   With "Status: UNKNOWN" the list of tools was not found:
+   relay the reason in the "tools not checked" line.
 4. If the script exits with code 0, confirm the
    environment is ready.
 5. List the cpf files that are still on an older version because the
@@ -1491,6 +1498,11 @@ host).
     ```bash
     cd "${CLAUDE_PROJECT_DIR}" && bash .cpf/runtime/pins.sh report
     ```
+
+    For a fix that begins with `set "node": {"root": "<dir>"}`, ask the user
+    and on yes add the setting to `.cpf/policy.json`, as in init step 14.
+    Then run the report and `pins.sh status` (step 17) again: the toolchain
+    then includes that directory.
 
 21. **Project checks:** Run the doctor command of init step 14 and relay
     its "Checks" section. In particular, when a project Stop hook in

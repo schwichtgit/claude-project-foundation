@@ -686,6 +686,56 @@ else
     fail "CRLF .tool-versions: $(field "$H" '.tools[0]')"
 fi
 
+# --- node linters pinned below the root, and no node root in the policy.
+H="$(new_host pinnedbelow)"
+node_pkg "$H/web app" prettier 3.9.9 3.9.9 3.9.9
+node_pkg "$H/web app" markdownlint-cli2 0.13.0 0.13.0 0.13.0
+node_pkg "$H/docs" prettier 3.9.9 3.9.9 3.9.9
+mkdir -p "$H/tests/fixtures/x"
+cp "$H/web app/package.json" "$H/tests/fixtures/x/"
+printf 'node_modules\n' >"$H/.gitignore"
+echo '# x' >"$H/a.md"
+echo '{}' >"$H/package.json"
+fixes() { field "$1" '.findings[] | select(.subject == "prettier" or .subject == "markdownlint-cli2") | .fix'; }
+if [[ "$(fixes "$H" | grep -c '^set "node": {"root":"web app"} in .cpf/policy.json (web app/package.json declares')" -eq 2 ]]; then
+    pass "linters pinned in one directory below the root: the fix names it"
+else
+    fail "node root fix: $(fixes "$H")"
+fi
+jq '.node = {root: "web app"}' "$H/.cpf/policy.json" >"$WORKDIR/pj" && cp "$WORKDIR/pj" "$H/.cpf/policy.json"
+if [[ "$(field "$H" '[.tools[] | select(.tool != "shellcheck") | .status] | join(" ")')" == "pinned pinned" ]]; then
+    pass "and with it both are pinned"
+else
+    fail "with node.root: $(field "$H" .tools)"
+fi
+jq 'del(.node)' "$H/.cpf/policy.json" >"$WORKDIR/pj" && cp "$WORKDIR/pj" "$H/.cpf/policy.json"
+node_pkg "$H/docs" markdownlint-cli2 0.13.0 0.13.0 0.13.0
+if ! grep -q '^set ' <<<"$(fixes "$H")" && [[ "$(fixes "$H" | grep -c 'declared in: docs, web app)')" -eq 2 ]]; then
+    pass "two such directories: both named, none chosen"
+else
+    fail "two node roots: $(fixes "$H")"
+fi
+
+# --- CI files of a platform the project does not use.
+H="$(new_host platform)"
+mkdir -p "$H/.github/workflows" "$H/ci/gitlab"
+echo '      - run: npm install -g prettier' >"$H/.github/workflows/ci.yml"
+echo '    - npm install -g prettier' >"$H/ci/gitlab/x.yml"
+echo '    - npm install -g prettier' >"$H/.gitlab-ci.yml"
+echo '  sh "npm install -g prettier"' >"$H/Jenkinsfile"
+ci_files() { field "$H" '[.findings[].subject | select(test(":1$"))] | sort | join(" ")'; }
+for want in "github=.github/workflows/ci.yml:1" "gitlab=.gitlab-ci.yml:1 ci/gitlab/x.yml:1" "jenkins=Jenkinsfile:1" \
+    "other=.github/workflows/ci.yml:1 .gitlab-ci.yml:1 Jenkinsfile:1 ci/gitlab/x.yml:1" \
+    "=.github/workflows/ci.yml:1 .gitlab-ci.yml:1 Jenkinsfile:1 ci/gitlab/x.yml:1"; do
+    rm -f "$H/.specforge-ci-platform"
+    [[ -z "${want%%=*}" ]] || printf '%s\r\n' "${want%%=*}" >"$H/.specforge-ci-platform"
+    if [[ "$(ci_files)" == "${want#*=}" ]]; then
+        pass "CI files scanned, platform '${want%%=*}'"
+    else
+        fail "CI files, platform '${want%%=*}': $(ci_files)"
+    fi
+done
+
 # --- CDPATH: cd then prints the directory into $(cd ... && pwd).
 H="$(new_host cdpath)"
 echo "shellcheck 0.11.0" >"$H/.tool-versions"

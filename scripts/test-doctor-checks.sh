@@ -95,6 +95,36 @@ if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "a declined chan
 rm "$H/.cpf/kept-files.txt"
 if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "no record, no warning"; else fail "kept files without a record"; fi
 
+# Without the plugin there is no list of tools. The rest is checked.
+mkdir "$WORKDIR/fake"
+bare() { # <what claude lists>: sets RC and OUT
+    printf '#!/bin/sh\necho '"'%s'"'\n' "$1" >"$WORKDIR/fake/claude"
+    chmod +x "$WORKDIR/fake/claude"
+    RC=0
+    OUT="$(unset CLAUDE_PLUGIN_ROOT && PATH="$WORKDIR/fake:$PATH" bash "$DOCTOR" --project-dir "$H" "${@:2}" 2>&1)" || RC=$?
+}
+H="$(host bare task 'task lint')"
+bare '[]'
+if [[ "$RC" -eq 1 ]] && grep -q 'WARN: tools not checked: the cpf plugin is not enabled for this project' <<<"$OUT" \
+    && grep -q 'also runs task lint/test' <<<"$OUT" && grep -q '^Status: UNKNOWN' <<<"$OUT"; then
+    pass "cpf not enabled: said, and the project is checked all the same"
+else
+    fail "cpf not enabled (rc=$RC): $OUT"
+fi
+bare '[]' --output=json
+if jq -e '.ready == false and (.checks.tools_not_checked | test("not enabled")) and .checks.duplicate_task_stop_hook' \
+    <<<"$(grep -v '^WARN: ' <<<"$OUT")" >/dev/null 2>&1; then
+    pass "and in the JSON output"
+else
+    fail "JSON without the plugin: $OUT"
+fi
+bare "[{\"id\": \"cpf@x\", \"enabled\": true, \"scope\": \"user\", \"installPath\": \"$REPO_ROOT\"}]"
+if grep -q '^Status: ' <<<"$OUT" && ! grep -q 'not checked' <<<"$OUT"; then
+    pass "cpf enabled: its registry is found"
+else
+    fail "cpf enabled (rc=$RC): $OUT"
+fi
+
 echo
 echo "Results: $PASSED passed, $FAILED failed"
 [[ "$FAILED" -eq 0 ]]
