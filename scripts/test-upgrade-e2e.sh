@@ -39,15 +39,16 @@ fail() {
 }
 
 if ! git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$FROM_TAG" >/dev/null; then
-    echo "SKIP: tag $FROM_TAG not available (git fetch --tags)"
-    exit 0
+    cpf_test_skip "tag $FROM_TAG not available (git fetch --tags)"
 fi
 
 WORKDIR=""
 trap '[[ -n "$WORKDIR" && -d "$WORKDIR" ]] && rm -rf "$WORKDIR"' EXIT
 WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'cpf-e2e')"
 HOST="$WORKDIR/host"
-mkdir -p "$HOST"
+mkdir -p "$HOST" "$WORKDIR/bin"
+ln -s "$(cpf_test_pinned_shellcheck)" "$WORKDIR/bin/shellcheck"
+export PATH="$WORKDIR/bin:$PATH"
 
 # --- 1. Project the alpha.10 scaffold (common + github) -----------------
 while IFS= read -r src; do
@@ -216,6 +217,10 @@ fi
     git config user.email t@e
     git config user.name t
     git checkout -q -b feat/upgrade
+    # Remove the old copies the upgrade said can go (alpha.10's doctor.sh
+    # fails shellcheck 0.12).
+    sed -nE 's/^(adopted|leftover): ([^ ]+) .*/\2/p' "$WORKDIR/run1.log" | sort -u |
+        while IFS= read -r old; do rm -f "$old"; done
     bash .cpf/scripts/install-hooks.sh >/dev/null
     git add -A >/dev/null
     git commit -q --no-verify -m "chore: baseline after upgrade"

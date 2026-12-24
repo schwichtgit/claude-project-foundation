@@ -172,8 +172,9 @@ copy when the project has no `.cpf/runtime/verify.sh`.
    **GitLab base variant:** the GitLab scaffold has two CI bases and a
    project gets exactly one. Run
    `V="$(bash "$CPF/lib/cpf-gitlab-variant.sh" detect "$CLAUDE_PROJECT_DIR")"`:
-   `mise` when the project root has `mise.toml` or `.mise.toml`,
-   otherwise `default`. mise is optional; without a mise config nothing
+   `mise` when the project has a mise config (`mise.toml`,
+   `.mise.toml`, or one under `mise/`, `.mise/`, `.config/`), otherwise
+   `default`. mise is optional; without a mise config nothing
    below changes. Do not project
    `$(bash "$CPF/lib/cpf-gitlab-variant.sh" other "$V")`. For `default`,
    project `ci/gitlab/gitlab-ci-base.yml` and the `.gitlab-ci.yml`
@@ -182,8 +183,16 @@ copy when the project has no `.cpf/runtime/verify.sh`.
    `bash "$CPF/lib/cpf-gitlab-variant.sh" host-ci "$CPF/scaffold/gitlab/.gitlab-ci.yml"`
    instead of the template: the include names the mise base, and
    `default: image:` is a `jdxcode/mise` image pinned by tag and
-   digest. Tell the user the mise config must provide node, jq,
-   shellcheck, and python (and uv when there is a `uv.lock`).
+   digest. Tell the user the mise config must provide node, jq, and
+   shellcheck (and uv when there is a `uv.lock`, go when there is a
+   `go.mod`).
+   **GitLab, default base, Go:** when `V` is `default` and
+   `git ls-files go.mod '*/go.mod'` finds one, say that the base's node
+   image has no go, so the `checks` job fails on the go checks
+   (`on_missing_runner` is `fail` in new projects). Recommend a mise
+   config with go and the mise base; else a `checks: image:` with node
+   and go in `.gitlab-ci.yml`, or `on_missing_runner: "warn"` in
+   `.cpf/policy.json`. Do not change any of them without asking.
    After steps 6 and 7, seed the upgrade baseline for every
    overwrite-tier path in `upgrade-tiers.json` that was projected
    (`<src>` is `common` or the platform directory the file came from):
@@ -225,9 +234,11 @@ copy when the project has no `.cpf/runtime/verify.sh`.
       still presented (for visibility) with the same options.
 
    3. **Default path (Y).** All recommended values are written
-      to `.cpf/policy.json` via a `jq` mutation against
-      `.hooks["verify-quality"].orchestrator` with a temp-file
-      swap. Single keystroke is enough.
+      to `.cpf/policy.json` with
+      `bash "$CPF/lib/cpf-set-orchestrator.sh" .cpf/policy.json
+<none|task>` (or `custom "<command>"` from the drill-in
+      path). Do not rewrite the file with `jq`: its layout fails
+      the project's prettier gate. Single keystroke is enough.
    4. **Drill-in path.** Walk each tool one at a time. For
       `verify-quality` offer `none | task | custom`. If the user
       picks `custom`, prompt for the `custom_command` string and
@@ -296,9 +307,18 @@ copy when the project has no `.cpf/runtime/verify.sh`.
 
 12. **Make .sh files executable:** Run `chmod +x` on all copied `.sh` files.
 13. **Auto-run install-hooks.sh:** Execute
-    `.cpf/scripts/install-hooks.sh`. It copies the git hook sources
-    `.cpf/scripts/hooks/pre-commit` and `.cpf/scripts/hooks/commit-msg`
-    into `.git/hooks/`; both call the checks runtime in `.cpf/runtime/`.
+    `.cpf/scripts/install-hooks.sh`. It copies the git hook sources in
+    `.cpf/scripts/hooks/` into `.git/hooks/`: `pre-commit` and
+    `commit-msg` call the checks runtime in `.cpf/runtime/`;
+    `post-checkout`, `post-merge`, and `post-rewrite` keep each worktree
+    on its pinned toolchain (`.cpf/runtime/pins.sh trigger`). A hook
+    another tool installed (git-lfs) is kept as `<hook>.cpf-chained` and
+    runs first. It also records `.cpf/runtime/` as the trusted runtime
+    (`cpf-runtime-trusted` in the shared git dir): the automatic
+    toolchain triggers (those three hooks and the session hook) run the
+    runtime only when the checked-out copy matches, so a fetched branch
+    cannot get its own runtime run by a checkout. Relay what the script
+    reports.
 14. **Doctor check:** Run `.cpf/scripts/doctor.sh` to validate
     prerequisites. Display the compliance report. Doctor
     failures do not block init -- the report is
@@ -697,9 +717,10 @@ host).
    less-than-or-equal-to the plugin version (semver compare) AND is not
    already listed in the host's `.specforge-migrations-applied` file,
    invoke the matching script from the plugin's `lib/` directory. The
-   alpha.12 guide is `cpf-migrate-alpha12.sh`; future versions get
-   their own scripts (naming convention
-   `cpf-migrate-<version-suffix>.sh`). Run as
+   alpha.12 guide (key `0.1.0-alpha.12`) is `cpf-migrate-alpha12.sh`,
+   without a dot; future versions get their own scripts named the same
+   way. A project set up at or after that version needs no migration:
+   the script records it and prints one line. Run as
    `bash "$CPF/lib/cpf-migrate-alpha12.sh"`. Run without a TTY (as
    here), the script never picks an answer itself: when it needs the
    policy-seed answer it prints the question with a recommendation and
@@ -738,7 +759,9 @@ host).
    `scripts/hooks/pre-commit` before alpha.12), run
    `bash "$MF" adopt "$CLAUDE_PROJECT_DIR" <path> <legacy-path>`. It copies
    the host's legacy file to the new path when the new path is missing,
-   so local edits are kept. Then run
+   so local edits are kept. Relay every `adopted:` and `leftover:`
+   line it prints in the summary: the old copy is dead and still fails
+   the project's linters. Never delete it yourself. Then run
    `bash "$MF" status "$CLAUDE_PROJECT_DIR" <path> "$NEW"`. Without a
    cached baseline, a file that matches any released cpf version
    (`lib/cpf-known-upstream.json`) reports `clean`:
@@ -773,11 +796,13 @@ host).
    answer), change nothing. On yes, run `bash "$MF" apply` for the mise
    base, write the `host-ci` output to `.gitlab-ci.yml` (the user
    accepted that diff; `.gitlab-ci.yml` is otherwise skip tier), relay
-   any note `host-ci` prints on stderr (the host already sets
-   `default:`, whose image must then be a `jdxcode/mise` image), and
+   any note `host-ci` prints on stderr (the host already sets `image:`
+   or `default: image:`, which must then be a `jdxcode/mise` image), and
    list `ci/gitlab/gitlab-ci-base.yml` in the summary as "no longer
    included; remove after checking nothing else includes it". Do not
-   delete it.
+   delete it. When `host-ci` exits 1, it cannot switch this file safely:
+   write nothing, stay on the current base, and relay its message, which
+   gives the reason and the change to make by hand.
 
 10. **Review tier:** For each file in the "review" list, handle upgrade
     review. The `Jenkinsfile` entry has a dedicated flow (step 10a);
@@ -858,7 +883,17 @@ host).
 16. **Make .sh files executable:** Run `chmod +x` on all copied `.sh`
     files.
 17. **Re-run install-hooks.sh:** Execute `.cpf/scripts/install-hooks.sh`
-    to copy the current `.cpf/scripts/hooks/` sources into `.git/hooks/`.
+    to copy the current `.cpf/scripts/hooks/` sources into `.git/hooks/`
+    (it chains hooks other tools installed instead of overwriting them,
+    and records the upgraded `.cpf/runtime/` as trusted).
+    Then run `bash .cpf/runtime/pins.sh status`. When it reports the
+    toolchain stale, tell the user the Stop hook and pre-commit stop
+    with one line until it is synced, and that the command is
+    `bash .cpf/runtime/pins.sh ensure` (inside Claude Code it runs the
+    sync in the background and waits; never run `npm ci`, `uv sync`, or
+    `mise install` inline yourself). A project that carried a local mise
+    patch in `.cpf/runtime/` gets the new runtime in `.cpf/pending/`:
+    say to take the new version and drop the patch.
 18. **Update version tracking:** Write the new plugin version to
     `.specforge-version`. Update `.specforge-ci-platform` if the user
     switched platforms.
@@ -888,10 +923,15 @@ host).
     ```
 
     If the host `.gitlab-ci.yml` sets or references `NODE_VERSION`, say
-    the default base no longer defines or reads it (its node image is
-    pinned by digest): a host job that uses `${NODE_VERSION}` must set
-    the variable itself, and a different node image goes in
-    `default: image:` in `.gitlab-ci.yml`.
+    the default base still defines it for host jobs, but it no longer
+    selects the image (pinned by digest): a different node image goes in
+    `default: image:` in `.gitlab-ci.yml`. The mise base does not define
+    it; a host job there must set it itself.
+    For GitHub, compare the host `ci.yml` (skip tier, never updated) with
+    the template: when its `concurrency.group` ends in `github.ref`, say
+    that GitHub then cancels a waiting run on the default branch when a
+    newer push arrives, and recommend
+    `ci-${{ github.event.pull_request.number || github.run_id }}`.
 
 20. **Pin report:** Run `bash .cpf/runtime/pins.sh report` and show
     it: which linters are pinned and by what, which are not, and linter

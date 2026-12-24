@@ -195,7 +195,12 @@ else
     fail "adopted hook not reported unknown"
 fi
 printf 'different\n' >"$P/scripts/hooks/pre-commit"
-bash "$MF" adopt "$P" "$NEWREL" scripts/hooks/pre-commit >/dev/null
+OUT="$(bash "$MF" adopt "$P" "$NEWREL" scripts/hooks/pre-commit)"
+if grep -q "^leftover: scripts/hooks/pre-commit " <<<"$OUT"; then
+    pass "a later adopt names the dead old copy"
+else
+    fail "a later adopt does not mention the old copy: $OUT"
+fi
 if ! grep -q different "$P/$NEWREL"; then
     pass "adopt never overwrites an existing new-path file"
 else

@@ -134,6 +134,19 @@ _mig_mark_applied() {
     fi
 }
 
+# Return 0 when .specforge-version is <version> or later and the project
+# has a policy. Without the policy the guide still runs: that is what it
+# asks about. Only 0.1.0-alpha.N versions are compared.
+_mig_set_up_since() {
+    local project_dir="$1" version="$2" have re='^0\.1\.0-alpha\.([0-9]+)([.].*)?$' have_n
+    [[ -f "$project_dir/.cpf/policy.json" && -f "$project_dir/.specforge-version" ]] || return 1
+    have="$(<"$project_dir/.specforge-version")"
+    [[ "$have" =~ $re ]] || return 1
+    have_n="${BASH_REMATCH[1]}"
+    [[ "$version" =~ $re ]] || return 1
+    [[ "$have_n" -ge "${BASH_REMATCH[1]}" ]]
+}
+
 _mig_unmark_applied() {
     local project_dir="$1" version="$2"
     local file
@@ -496,6 +509,14 @@ cpf_migrate_alpha12() {
 
     # Idempotence: skip entirely if already applied.
     if _mig_is_applied "$project_dir" "$version"; then
+        return 0
+    fi
+
+    # Set up at or after this version: init already produced the new
+    # layout, so record the migration instead of showing its guide.
+    if _mig_set_up_since "$project_dir" "$version"; then
+        echo "cpf-migrate: set up at $(<"$project_dir/.specforge-version"); no migration needed for $version."
+        _mig_mark_applied "$project_dir" "$version"
         return 0
     fi
 

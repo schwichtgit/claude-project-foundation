@@ -158,7 +158,12 @@ cpf_mf_adopt() {
     local project_dir="$1" rel="$2" legacy="$3"
     _cpf_mf_paths "$project_dir" "$rel"
     local legacy_path="$project_dir/$legacy"
-    if [[ -f "$MF_HOST" || ! -f "$legacy_path" ]]; then
+    [[ -f "$legacy_path" ]] || return 0
+    if [[ -f "$MF_HOST" ]]; then
+        # Adopted by an earlier upgrade. Say it every time: a dead copy
+        # keeps failing the project's linters and looks like cpf's own.
+        echo "leftover: $legacy (cpf uses $rel; remove $legacy unless" \
+            "something of yours still calls it)"
         return 0
     fi
     _cpf_mf_install "$legacy_path" "$MF_HOST"

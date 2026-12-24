@@ -246,9 +246,9 @@ echo "=== rerun-migration leaves accepted files untouched ==="
 
 FIX_RERUN="$(make_fixture rerun)"
 CPF_MIGRATE_ANSWER=defaults run_migrate "$FIX_RERUN" >/dev/null 2>&1
-BEFORE="$(shasum -a 256 "$FIX_RERUN/.cpf/policy.json" | awk '{print $1}')"
+BEFORE="$(git hash-object "$FIX_RERUN/.cpf/policy.json")"
 RERUN_OUT="$(run_migrate "$FIX_RERUN" --rerun-migration 0.1.0-alpha.12 2>&1)"
-AFTER="$(shasum -a 256 "$FIX_RERUN/.cpf/policy.json" | awk '{print $1}')"
+AFTER="$(git hash-object "$FIX_RERUN/.cpf/policy.json")"
 if [[ "$BEFORE" == "$AFTER" ]]; then
     pass "rerun-migration left .cpf/policy.json unchanged"
 else
