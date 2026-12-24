@@ -104,6 +104,22 @@ ln -s "$PRIMARY" "$WORK/link"
 expect_eq "root: a symlinked CLAUDE_PROJECT_DIR keeps its spelling" \
     "$(root_of "$WORK/link" "$WORK/link")" "$WORK/link"
 
+# A project below the toplevel, with a .cpf of its own.
+MONO="$WORK/mono"
+mkdir -p "$MONO/svc/.cpf" "$MONO/svc/src" "$MONO/other"
+printf '{}\n' >"$MONO/svc/.cpf/policy.json"
+printf 'x\n' >"$MONO/svc/src/a" && printf 'x\n' >"$MONO/other/a"
+g -C "$MONO" init -q -b main
+g -C "$MONO" add -A
+g -C "$MONO" commit -q -m init
+g -C "$MONO" worktree add -q "$MONO/svc/wt" -b mono-wt
+expect_eq "root: a subproject with its own .cpf is the project" "$(root_of "$MONO/svc" "$MONO/svc")" "$MONO/svc"
+expect_eq "root: also from a directory inside it" "$(root_of "$MONO/svc" "$MONO/svc/src")" "$MONO/svc"
+expect_eq "root: outside the subproject the toplevel is used" "$(root_of "$MONO/svc" "$MONO/other")" "$MONO"
+expect_eq "root: in a worktree the same subproject is used" "$(root_of "$MONO/svc" "$MONO/svc/wt/svc/src")" "$MONO/svc/wt/svc"
+expect_eq "root: at the worktree's top the worktree is used" "$(root_of "$MONO/svc" "$MONO/svc/wt")" "$MONO/svc/wt"
+expect_eq "root: a subdirectory without .cpf resolves to the toplevel" "$(root_of "$MONO/other" "$MONO/other")" "$MONO"
+
 # --- format-changed.sh ---------------------------------------------------
 primary_before="$(cat "$PRIMARY/main.go")"
 : >"$FORMAT_LOG"

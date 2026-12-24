@@ -1,13 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 
-# PreToolUse hook for Bash commands that run `gh pr create`.
-# Checks PR title/body for AI-isms, emoji, Co-Authored-By.
+# PreToolUse hook for Bash commands that run `gh pr create`, `gh pr new` or
+# `gh pr edit`. Applies the commit and PR rules of the checks runtime
+# (commit-check.sh, the same rules commit-msg and CI enforce) to the title
+# and the body the command passes to gh.
 # Exit 0 = allow or not a PR command, Exit 2 = block (Claude Code convention).
 #
-# Until the command is known to run `gh pr create`, any failure allows
-# (no jq, malformed input). After that, an internal error blocks: a broken
-# check must not let an unchecked PR through.
+# _pr-texts.py finds the titles and bodies; its header says how. A command
+# that only mentions `gh pr create` is not checked.
+#
+# Until the input is known to name a gh pr command, any failure allows
+# (malformed input). After that, an internal error blocks: a broken check
+# must not let an unchecked PR through. A missing or failing jq or python3
+# is not an internal error: another copy on PATH is tried, then the whole
+# text is checked instead of its parts, and the user is told.
 
 PR_COMMAND=0
 WORK=""
@@ -17,7 +24,7 @@ _rc=0
 # LINENO is read on the trap's first line: later lines add their offset.
 trap '_line=$LINENO
     if [[ "$PR_COMMAND" -eq 1 ]]; then
-        echo "cpf: validate-pr internal error; blocking (line $_line)" >&2
+        echo "cpf: validate-pr internal error; blocking (line $_line)" >&2 || true
         exit 2
     fi
     exit 0' ERR
@@ -30,7 +37,7 @@ trap '
     fi
     if [[ "$_rc" -ne 0 && "$_rc" -ne 2 ]]; then
         if [[ "$PR_COMMAND" -eq 1 ]]; then
-            echo "cpf: validate-pr internal error; blocking (exit $_rc)" >&2
+            echo "cpf: validate-pr internal error; blocking (exit $_rc)" >&2 || true
             _rc=2
         else
             _rc=0
@@ -38,231 +45,62 @@ trap '
     fi
     exit "$_rc"' EXIT
 
-if ! command -v jq >/dev/null 2>&1; then
-    echo "cpf: jq not found, skipping hook" \
-        "(run /cpf:specforge doctor)" >&2
-    exit 0
-fi
+# With stdin closed, the pipe of $(cat) would become cat's own stdin, and it
+# would wait for itself.
+{ : 3<&0; } 2>/dev/null || {
+    echo "cpf: validate-pr: the hook input could not be read (stdin is closed); blocking" >&2 || true
+    exit 2
+}
+INPUT="$(cat)" || {
+    echo "cpf: validate-pr: the hook input could not be read; blocking" >&2 || true
+    exit 2
+}
+[[ "$INPUT" == *gh* && "$INPUT" == *pr* ]] || exit 0
 
-INPUT=$(cat /dev/stdin)
-COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty' 2>/dev/null || echo "")
-
-# Only check gh pr create commands
-if ! grep -qE 'gh\s+pr\s+create' <<<"$COMMAND"; then
+# A cheap look at the raw JSON, so that the usual command costs nothing
+# more: quotes, backslashes and escaped newlines read as spaces, then gh,
+# pr and the verb, each followed by options.
+FLAT="$(LC_ALL=C sed -e 's/\\u[0-9a-fA-F]\{4\}/ /g' -e 's/\\[nrt]/ /g' <<<"$INPUT" \
+    | LC_ALL=C tr '\n\042\047\134' '    ')"
+OPTS='(-[^ ]+ +([^ -][^ ]* +)?)*'
+if ! LC_ALL=C grep -qE "(^|[^[:alnum:]_-])gh +${OPTS}pr +${OPTS}(create|new|edit)([^[:alnum:]_-]|\$)" <<<"$FLAT"; then
     exit 0
 fi
 PR_COMMAND=1
 
-# Extract the titles and bodies from the command, then apply the shared
-# commit/PR rules from the cpf checks runtime (the same rules commit-msg
-# and CI enforce).
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "cpf: python3 not found, skipping PR validation" \
-        "(run /cpf:specforge doctor)" >&2
-    exit 0
-fi
-WORK="$(mktemp -d)"
-# The command goes through a file, not argv: Linux caps one argument at
-# 128 KB.
-printf '%s' "$COMMAND" >"$WORK/command"
-# Writes title.N and body.N files into $WORK, one per text to check.
-# Parsing rules:
-# - heredoc bodies are cut out before tokenizing and put back into the
-#   values they belong to; every heredoc is also checked as body text;
-# - the command is tokenized with shlex (POSIX rules) and split into
-#   simple commands at ; & && | || ( ) and newlines;
-# - in each `gh pr create` invocation: --title/-t, --body/-b and
-#   --body-file/-F, as separate words, --flag=value or -tvalue;
-# - a word that itself contains `gh pr create` (bash -c '...') is parsed
-#   the same way;
-# - --body-file is read relative to the working directory; - (stdin) and
-#   unreadable files are reported and not checked;
-# - if the command cannot be tokenized, its whole text is checked as body.
-python3 - "$WORK" <<'PYTHON_SCRIPT'
-import os
-import re
-import shlex
-import sys
-
-work = sys.argv[1]
-with open(os.path.join(work, "command"), encoding="utf-8", errors="replace") as f:
-    command = f.read()
-
-GH_RE = re.compile(r"gh\s+pr\s+create")
-HEREDOC_RE = re.compile(
-    r"(?<!<)<<(?!<)(-?)[ \t]*"
-    r"(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))"
-)
-PLACEHOLDER_RE = re.compile(r"__CPF_HEREDOC_(\d+)__")
-PUNCT = ";&|()<>\n"
-FLAGS = {
-    "--title": "title", "-t": "title",
-    "--body": "body", "-b": "body",
-    "--body-file": "file", "-F": "file",
-}
-
-heredocs = []
-used = set()
-titles = []
-bodies = []
-files = []
-
-
-def note(msg):
-    print(f"cpf: {msg}", file=sys.stderr)
-
-
-def strip_heredocs(text):
-    """Replace each heredoc body with a placeholder word."""
-    out = []
-    pos = 0
-    while True:
-        m = HEREDOC_RE.search(text, pos)
-        if not m:
-            out.append(text[pos:])
-            break
-        nl = text.find("\n", m.end())
-        if nl < 0:
-            out.append(text[pos:])
-            break
-        delim = m.group(2) or m.group(3) or m.group(4)
-        strip_tabs = m.group(1) == "-"
-        start = nl + 1
-        end_body = resume = len(text)
-        cur = start
-        while cur < len(text):
-            e = text.find("\n", cur)
-            line_end = len(text) if e < 0 else e
-            line = text[cur:line_end]
-            if strip_tabs:
-                line = line.lstrip("\t")
-            if line.rstrip() == delim or re.match(re.escape(delim) + r"\s*\)", line):
-                end_body = resume = cur
-                break
-            if e < 0:
-                break
-            cur = e + 1
-        heredocs.append(text[start:end_body])
-        out.append(text[pos:start])
-        out.append(f"__CPF_HEREDOC_{len(heredocs) - 1}__\n")
-        pos = resume
-    return "".join(out)
-
-
-def restore(value, mark=True):
-    """Put heredoc bodies back; mark them as checked through this value."""
-    def put_back(m):
-        idx = int(m.group(1))
-        if idx >= len(heredocs):
-            return m.group(0)
-        if mark:
-            used.add(idx)
-        return heredocs[idx]
-    return PLACEHOLDER_RE.sub(put_back, value)
-
-
-def tokenize(text):
-    lex = shlex.shlex(text, posix=True, punctuation_chars=PUNCT)
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
-    return list(lex)
-
-
-def is_separator(tok):
-    if not tok or any(c not in PUNCT for c in tok):
-        return False
-    return any(c in ";|()\n" for c in tok) or tok in ("&", "&&")
-
-
-def handle_args(args):
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        i += 1
-        kind = value = None
-        if arg.startswith("--") and "=" in arg:
-            name, value = arg.split("=", 1)
-            kind = FLAGS.get(name)
-        elif arg in FLAGS:
-            kind = FLAGS[arg]
-            if i < len(args):
-                value = args[i]
-                i += 1
-        elif len(arg) > 2 and not arg.startswith("--") and arg[:2] in FLAGS:
-            kind = FLAGS[arg[:2]]
-            value = arg[2:]
-        if kind is None or value is None:
-            continue
-        value = restore(value)
-        if kind == "title":
-            titles.append(value)
-        elif kind == "body":
-            bodies.append(value)
-        else:
-            files.append(value)
-
-
-def parse(text, depth=0):
-    tokens = tokenize(strip_heredocs(text))
-    segment = []
-    for tok in tokens + ["\n"]:
-        if not is_separator(tok):
-            segment.append(tok)
-            continue
-        rest = segment
-        for i in range(len(segment) - 2):
-            if (os.path.basename(segment[i]) == "gh"
-                    and segment[i + 1] == "pr" and segment[i + 2] == "create"):
-                handle_args(segment[i + 3:])
-                rest = segment[:i]
-                break
-        if depth < 3:
-            for word in rest:
-                word = restore(word, mark=False)
-                if GH_RE.search(word):
-                    parse(word, depth + 1)
-        segment = []
-
-
-try:
-    parse(command)
-except ValueError:
-    note("could not parse the gh pr create command; checking its whole text")
-    titles = []
-    bodies = [command]
-    files = []
-else:
-    for path in files:
-        if path == "-":
-            if not heredocs:
-                note("PR body read from stdin was not checked"
-                     " (CI commit-standards still checks the PR)")
-            continue
-        full = os.path.expandvars(os.path.expanduser(path))
-        try:
-            with open(full, encoding="utf-8", errors="replace") as f:
-                bodies.append(f.read())
-        except OSError as e:
-            note(f"could not read PR body file {path} ({e.strerror});"
-                 " body not checked (CI commit-standards still checks the PR)")
-    # Every heredoc is checked: it may feed --body-file - or a body file
-    # this same command writes before gh runs.
-    for idx, text in enumerate(heredocs):
-        if idx not in used:
-            bodies.append(text)
-
-for n, title in enumerate(titles):
-    with open(os.path.join(work, f"title.{n}"), "w", encoding="utf-8") as f:
-        f.write(title)
-for n, body in enumerate(bodies):
-    with open(os.path.join(work, f"body.{n}"), "w", encoding="utf-8") as f:
-        f.write(body)
-PYTHON_SCRIPT
-
+HOOK_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=_runtime.sh
 # shellcheck disable=SC1091
-source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
+source "$HOOK_DIR/_runtime.sh"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/cpf-pr.XXXXXX")"
+printf '%s' "$INPUT" >"$WORK/input"
+NOTE=""
+
+# Everything goes through files, not argv: Linux caps one argument at
+# 128 KB.
+RC=0
+cpf_hook_fields "$WORK/input" command >"$WORK/command" || RC=$?
+if [[ "$RC" -eq 1 || ("$RC" -eq 0 && ! -s "$WORK/command") ]]; then
+    echo "cpf: validate-pr: the command in the hook input could not be read; blocking" >&2 || true
+    exit 2
+elif [[ "$RC" -ne 0 ]]; then
+    NOTE="no working jq or python3: the whole input was checked as PR text, and the title format was not checked (run /cpf:specforge doctor)"
+    # Enough JSON decoding to keep the words apart.
+    printf '%s\n' "$FLAT" >"$WORK/body.0"
+elif ! python3 "$HOOK_DIR/_pr-texts.py" "$WORK" 2>"$WORK/notes"; then
+    rm -f "$WORK"/title.* "$WORK"/body.* "$WORK"/number.*
+    if PY="$(cpf_working_tool python3)"; then
+        "$PY" "$HOOK_DIR/_pr-texts.py" "$WORK" 2>"$WORK/notes"
+    else
+        NOTE="no working python3: the whole command was checked as PR text, and the title format was not checked (run /cpf:specforge doctor)"
+        cp "$WORK/command" "$WORK/body.0"
+    fi
+fi
+if [[ -z "$NOTE" && -s "$WORK/notes" ]]; then
+    NOTE="$(sed 's/^cpf: //' "$WORK/notes")"
+fi
+
 PROJECT_ROOT="$(cpf_hook_project_root)"
 CHECK="$(cpf_runtime_dir "$PROJECT_ROOT")/commit-check.sh"
 if [[ ! -f "$CHECK" ]]; then
@@ -271,19 +109,40 @@ if [[ ! -f "$CHECK" ]]; then
     exit 2
 fi
 
+# GitHub appends " (#N)" to the title of a squash merge, and CI leaves room
+# for it. N of a new PR is not known yet: assume one a little above the
+# newest PR in the history, and at least three digits.
+next_pr_number() {
+    local last
+    last="$(git -C "$PROJECT_ROOT" log -n 300 --format=%s HEAD --remotes 2>/dev/null \
+        | sed -n 's/.*(#\([0-9]\{1,9\}\))$/\1/p' | sed -n 1p || true)"
+    last=$((10#${last:-0} + 20))
+    [[ "$last" -ge 100 ]] || last=100
+    printf '%s\n' "$last"
+}
+
 RC=0
 for FILE in "$WORK"/title.*; do
     [[ -e "$FILE" ]] || continue
     TITLE="$(cat "$FILE")"
     [[ -n "$TITLE" ]] || continue
-    OUT="$(bash "$CHECK" --title "$TITLE" 2>&1)" || { RC=1; echo "$OUT" >&2; }
+    if [[ -f "$WORK/number.${FILE##*.}" ]]; then
+        NUMBER="$(cat "$WORK/number.${FILE##*.}")"
+    else
+        NUMBER="$(next_pr_number)"
+    fi
+    OUT="$(bash "$CHECK" --title "$TITLE" --pr "$NUMBER" 2>&1)" || { RC=1; echo "$OUT" >&2 || true; }
 done
 for FILE in "$WORK"/body.*; do
     [[ -s "$FILE" ]] || continue
-    OUT="$(bash "$CHECK" --text-file "$FILE" 2>&1)" || { RC=1; echo "$OUT" >&2; }
+    OUT="$(bash "$CHECK" --text-file "$FILE" 2>&1)" || { RC=1; echo "$OUT" >&2 || true; }
 done
 if [[ "$RC" -ne 0 ]]; then
-    echo "PR validation failed." >&2
+    [[ -z "$NOTE" ]] || echo "cpf: $NOTE" >&2 || true
+    echo "PR validation failed." >&2 || true
     exit 2
+fi
+if [[ -n "$NOTE" ]]; then
+    cpf_hook_user_note "$NOTE"
 fi
 exit 0

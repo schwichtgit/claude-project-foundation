@@ -86,6 +86,9 @@ fi
 # --- pre-commit secret scan: AWS key on line 1 of a 400 KB staged file ---
 REPO="$WORK/repo"
 git init -q -b feat "$REPO"
+# The secret rules are in the projected runtime.
+mkdir -p "$REPO/.cpf"
+cp -R "$RUNTIME" "$REPO/.cpf/runtime"
 {
     # Built from two parts so this file itself holds no key pattern.
     echo "aws_access_key_id = AKIA""ABCDEFGHIJKLMNOP"

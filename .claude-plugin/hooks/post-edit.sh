@@ -17,28 +17,30 @@ set -uo pipefail
 #     (no exclude filter, errors swallowed). All fallback branches carry
 #     `# REMOVE AT v0.2.0`.
 
-if ! command -v jq >/dev/null 2>&1; then
-    echo "cpf: jq not found, skipping hook" \
-        "(run /cpf:specforge doctor)" >&2
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=_runtime.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_runtime.sh"
+
+INPUT_FILE="$(mktemp)" || exit 0
+trap 'rm -f "$INPUT_FILE"' EXIT
+cat >"$INPUT_FILE"
+RC=0
+FILE_PATH="$(cpf_hook_fields "$INPUT_FILE" file_path)" || RC=$?
+if [[ "$RC" -eq 3 ]]; then
+    cpf_hook_user_note "no working jq or python3; the edited file was not formatted (run /cpf:specforge doctor)"
     exit 0
 fi
-
-INPUT=$(cat /dev/stdin)
-FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev/null || echo "")
 
 if [[ -z "$FILE_PATH" ]] || [[ ! -f "$FILE_PATH" ]]; then
     exit 0
 fi
 
-SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 CPF_HOOK_LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 
 # Policy, excludes and tool pins come from the checkout that holds the
 # edited file, which in a git worktree is not CLAUDE_PROJECT_DIR.
-# shellcheck source=_runtime.sh
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/_runtime.sh"
 CLAUDE_PROJECT_DIR="$(cpf_hook_project_root "$(dirname "$FILE_PATH")")"
 export CLAUDE_PROJECT_DIR
 

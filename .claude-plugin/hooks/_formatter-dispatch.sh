@@ -22,7 +22,9 @@
 find_prettier_root() {
     local file_path="$1"
     local dir
-    dir=$(dirname "$file_path")
+    # Absolute and physical: dirname never gets from a relative path to /,
+    # and git prints the physical toplevel that ends the walk.
+    dir=$(cd -P "$(dirname "$file_path")" 2>/dev/null && pwd -P) || return 1
     local git_root
     # The file's own checkout, not the shell's: in a worktree they differ.
     git_root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo "")
@@ -79,6 +81,20 @@ source "$(cpf_runtime_dir "$(_cpf_dispatch_project_root)")/lib/cpf-tools.sh"
 if command -v cpf_mise_path_prefix >/dev/null 2>&1; then
     CPF_PROJECT_ROOT="$(_cpf_dispatch_project_root)" cpf_mise_path_prefix
 fi
+
+# Resolve a formatter from PATH: <binary> [<tool the mise config names>].
+# Returns 1 when there is none, or when the project pins the tool with mise
+# and the copy on PATH is not mise's (not installed, or mise refused the
+# config): another version would format differently from the gate.
+_cpf_path_formatter() {
+    command -v "$1" >/dev/null 2>&1 || return 1
+    command -v cpf_mise_path_ok >/dev/null 2>&1 || return 0
+    if ! CPF_PROJECT_ROOT="$(_cpf_dispatch_project_root)" cpf_mise_path_ok "$@"; then
+        echo "cpf: ${2:-$1} is pinned with mise but its copy is not available (mise install); not formatted with $1 from PATH" >&2
+        return 1
+    fi
+    return 0
+}
 
 # Resolve a pinned Python tool for <file>: the nearest directory with
 # pyproject.toml (up to the project root) is the service; its .venv, else
@@ -159,6 +175,9 @@ format_file() {
     local file_path="$1"
     [[ -z "$file_path" ]] && return 0
     [[ ! -f "$file_path" ]] && return 0
+    # The exclude globs match against the project root, and a name that
+    # starts with "-" must not reach a formatter as an option.
+    [[ "$file_path" == /* ]] || file_path="$PWD/${file_path#./}"
 
     local ext="${file_path##*.}"
     local rc=0
@@ -167,6 +186,12 @@ format_file() {
         ts | tsx | js | jsx | json | css | html | md | yaml | yml)
             # Prettier handles all of the above. .md additionally goes
             # through the markdownlint exclude list -- the two overlap.
+            # Lockfiles belong to their package manager. An older project
+            # runtime does not have this function.
+            if declare -F cpf_tool_skips_lockfile >/dev/null \
+                && cpf_tool_skips_lockfile prettier "$file_path"; then
+                return 0
+            fi
             if _cpf_path_excluded_for_tool prettier "$file_path"; then
                 return 0
             fi
@@ -186,7 +211,7 @@ format_file() {
                 # Declared but not installed: another version would format
                 # differently from the gate, so leave the file alone.
                 echo "cpf: prettier is pinned in $PRETTIER_ROOT/package.json but not installed (npm ci); $file_path not formatted" >&2
-            elif command -v prettier >/dev/null 2>&1; then
+            elif _cpf_path_formatter prettier; then
                 _cpf_run_tool prettier --write "$file_path" || rc=$?
             fi
             ;;
@@ -208,7 +233,7 @@ format_file() {
             fi
             ;;
         rs)
-            if command -v rustfmt >/dev/null 2>&1; then
+            if _cpf_path_formatter rustfmt rust; then
                 _cpf_run_tool rustfmt "$file_path" || rc=$?
             fi
             ;;
@@ -220,22 +245,22 @@ format_file() {
             if _cpf_path_excluded_for_tool shellcheck "$file_path"; then
                 return 0
             fi
-            if command -v shfmt >/dev/null 2>&1; then
+            if _cpf_path_formatter shfmt; then
                 _cpf_run_tool shfmt -w "$file_path" || rc=$?
             fi
             ;;
         go)
-            if command -v gofmt >/dev/null 2>&1; then
+            if _cpf_path_formatter gofmt go; then
                 _cpf_run_tool gofmt -w "$file_path" || rc=$?
             fi
             ;;
         rb)
-            if command -v rubocop >/dev/null 2>&1; then
+            if _cpf_path_formatter rubocop; then
                 _cpf_run_tool rubocop -a "$file_path" || rc=$?
             fi
             ;;
         java | kt)
-            if command -v google-java-format >/dev/null 2>&1; then
+            if _cpf_path_formatter google-java-format; then
                 _cpf_run_tool google-java-format --replace "$file_path" || rc=$?
             fi
             ;;

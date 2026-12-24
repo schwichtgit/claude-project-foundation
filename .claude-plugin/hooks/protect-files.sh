@@ -7,131 +7,104 @@ set -euo pipefail
 # Edit, .tool_input.edits[].new_string for multi-edits).
 # Exit 0 = allow, Exit 2 = block (message on stderr).
 #
-# Two checks, modelled on the git pre-commit hook:
-#  1. Name: strong-signal secret files are blocked outright (.env and
-#     .env.* except committed templates, SSH keys, key/cert extensions,
-#     credentials.json, service-account*.json, aws-credentials,
-#     gcloud-*.json, lock files). Paths under .ssh/.gnupg/.aws/.gcloud
-#     are blocked whatever the name. A name that merely contains
-#     "password", "token", "secret" ... (test_reset_password.py,
-#     tokenizer.ts) is not blocked by name.
-#  2. Content: every write, whatever its name, is scanned for secret
-#     material: the pre-commit's provider key formats, PEM private key
-#     headers, and credential assignments (password/secret/api_key/token
-#     = or : followed by a single- or double-quoted literal of 8+
-#     non-space characters that does not start with $, { or <, so
-#     "${DB_PASSWORD}" passes). Test fixtures with real-looking fake keys
-#     are blocked too; build them from concatenated parts.
+# Two checks, with the same rules as the git pre-commit hook: they are in
+# the checks runtime (lib/cpf-secrets.sh), the project's copy or else the
+# plugin's.
+#  1. Name: files that are secrets by name or directory (.env, SSH keys,
+#     *.pem, credentials.json, .aws/ ...) are blocked. Committed templates
+#     (.env.example, *.sample) are not, and neither is a name that merely
+#     contains "password" or "token". Lock files are blocked here only:
+#     tools write them, and they are committed.
+#  2. Content: every write, whatever its name, is scanned for provider
+#     tokens, private key headers and credential assignments. Test fixtures
+#     with real-looking fake keys are blocked too; build them from
+#     concatenated parts.
 #
-# Input that cannot be parsed (no jq, malformed JSON, no file_path) is
-# allowed. Once file_path is known, an internal error blocks.
+# Input that is not JSON or has no file_path is allowed. Once file_path is
+# known, an internal error blocks. Without a working jq, python3 reads the
+# input; without both, the raw input is checked.
 
 trap 'exit 0' ERR
 
-if ! command -v jq >/dev/null 2>&1; then
-    echo "cpf: jq not found, skipping hook" \
-        "(run /cpf:specforge doctor)" >&2
-    exit 0
-fi
+# shellcheck source=_runtime.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
 
-INPUT=$(cat /dev/stdin)
-FILE_PATH=$(jq -r '.tool_input.file_path // empty' <<<"$INPUT" 2>/dev/null || echo "")
-
-if [[ -z "$FILE_PATH" ]]; then
-    exit 0
-fi
-
-# From here on, fail closed.
-trap 'echo "cpf: protect-files internal error; blocking (line $LINENO)" >&2; exit 2' ERR
-
-block() {
-    echo "BLOCKED: $1" >&2
-    echo "File: $FILE_PATH" >&2
+WORK=""
+trap '[[ -z "$WORK" ]] || rm -rf "$WORK"' EXIT
+unreadable() {
+    echo "cpf: protect-files: $1; blocking" >&2 || true
     exit 2
 }
 
-# has <grep args...>: grep -q that blocks on grep errors (exit >1)
-# instead of reading them as "no match".
-has() {
-    local rc=0
-    grep -q "$@" || rc=$?
-    if [[ "$rc" -gt 1 ]]; then
-        echo "cpf: protect-files internal error; blocking (grep exit $rc)" >&2
-        exit 2
+# With stdin closed, the pipe of $(cat) would become cat's own stdin, and it
+# would wait for itself.
+{ : 3<&0; } 2>/dev/null || unreadable "the hook input could not be read (stdin is closed)"
+INPUT="$(cat)" || unreadable "the hook input could not be read"
+NO_JSON=0
+if [[ "$INPUT" != *'"file_path"'* ]]; then
+    if [[ "$INPUT" =~ ^[[:space:]]*\{ && ! "$INPUT" =~ \}[[:space:]]*$ ]]; then
+        unreadable "the hook input is cut off"
     fi
-    return "$rc"
+    exit 0
+fi
+# The input names a file: from here on, fail closed.
+trap 'echo "cpf: protect-files internal error; blocking (line $LINENO)" >&2 || true; exit 2' ERR
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/cpf-protect.XXXXXX")"
+printf '%s' "$INPUT" >"$WORK/input"
+RC=0
+FILE_PATH="$(cpf_hook_fields "$WORK/input" file_path)" || RC=$?
+if [[ "$RC" -eq 3 ]]; then
+    # Good enough to block a secret; the message says why it is coarse.
+    NO_JSON=1
+    cpf_hook_user_note "no working jq or python3; protect-files checks the raw input (run /cpf:specforge doctor)"
+    FILE_PATH="$(sed -n 's/.*"file_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$WORK/input" | head -n 1)"
+elif [[ "$RC" -ne 0 ]]; then
+    unreadable "the hook input is not valid JSON"
+fi
+
+if [[ -z "$FILE_PATH" ]]; then
+    unreadable "the file path in the hook input could not be read"
+fi
+
+block() {
+    # || true: with stderr closed, a failing echo would end the hook with 1,
+    # which does not block.
+    printf 'BLOCKED: %s\nFile: %s\n' "$1" "$FILE_PATH" >&2 || true
+    exit 2
 }
 
-BASENAME=$(basename "$FILE_PATH")
+PROJECT_ROOT="$(cpf_hook_project_root "$(dirname -- "$FILE_PATH")")"
+RULES="$(cpf_runtime_file "$PROJECT_ROOT" lib/cpf-secrets.sh)"
+# shellcheck source=../scaffold/common/.cpf/runtime/lib/cpf-secrets.sh
+# shellcheck disable=SC1091
+source "$RULES"
 
-# --- Name check (strong signals only) ---
-NAME_CHECK=1
-
-# Committed templates: name is safe, content is still scanned.
-case "$BASENAME" in
-    .env.sample | .env.example | .env.template | .env.dist | *.example | *.sample)
-        NAME_CHECK=0
+# --- Name ---
+if KIND="$(cpf_secret_forbidden_name "$FILE_PATH")"; then
+    block "$KIND"
+fi
+case "$(basename -- "$FILE_PATH")" in
+    package-lock.json | yarn.lock | pnpm-lock.yaml | Cargo.lock | poetry.lock)
+        block "Lock file (auto-generated)"
         ;;
 esac
 
-if [[ "$NAME_CHECK" == 1 ]]; then
-    case "$BASENAME" in
-        .env | .env.*)
-            block "Environment file"
-            ;;
-        id_rsa* | id_ed25519* | id_ecdsa* | authorized_keys | known_hosts)
-            block "SSH key/config file"
-            ;;
-        *.pem | *.key | *.crt | *.p12 | *.pfx | *.keystore)
-            block "Certificate/key file"
-            ;;
-        credentials.json | service-account*.json | aws-credentials | gcloud-*.json)
-            block "Cloud credentials file"
-            ;;
-        package-lock.json | yarn.lock | pnpm-lock.yaml | Cargo.lock | poetry.lock)
-            block "Lock file (auto-generated)"
-            ;;
-    esac
+# --- Content (every write) ---
+if [[ "$NO_JSON" -eq 1 ]]; then
+    cp "$WORK/input" "$WORK/content"
+else
+    cpf_hook_fields "$WORK/input" content >"$WORK/content"
 fi
-
-if has -E '(^|/)(\.ssh|\.gnupg|\.aws|\.gcloud)/' <<<"$FILE_PATH"; then
-    block "File in sensitive directory"
-fi
-
-# --- Content check (every write) ---
-# Written to a temp file: content can exceed the per-argument limit and
-# grep on a file has no pipefail/SIGPIPE race.
-CONTENT_FILE=$(mktemp "${TMPDIR:-/tmp}/cpf-protect.XXXXXX")
-trap 'rm -f "$CONTENT_FILE"' EXIT
-jq -r '[.tool_input.content, .tool_input.new_string,
-        (.tool_input.edits // [] | .[]? | .new_string)]
-       | map(select(type == "string")) | join("\n")' \
-    <<<"$INPUT" >"$CONTENT_FILE"
-
-if [[ -s "$CONTENT_FILE" ]]; then
-    if has -E 'AKIA[0-9A-Z]{16}' "$CONTENT_FILE"; then
-        block "Content contains an AWS key pattern"
-    fi
-    if has -E 'sk-[a-zA-Z0-9]{48}' "$CONTENT_FILE"; then
-        block "Content contains an OpenAI key pattern"
-    fi
-    if has -E '(ghp_|gho_)[a-zA-Z0-9]{36}' "$CONTENT_FILE"; then
-        block "Content contains a GitHub token pattern"
-    fi
-    if has -E 'glpat-[a-zA-Z0-9_-]{20}' "$CONTENT_FILE"; then
-        block "Content contains a GitLab token pattern"
-    fi
-    if has -E 'xoxb-[0-9]{10,}' "$CONTENT_FILE"; then
-        block "Content contains a Slack token pattern"
-    fi
-    if has -E -- '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----' "$CONTENT_FILE"; then
-        block "Content contains a private key"
-    fi
-    # The pre-commit's rule in POSIX classes (its \s and \x27 inside
-    # brackets are literal on BSD grep), minus $VAR/{{ }}/<...> values.
-    if has -iE '(password|secret|api_key|token)[[:space:]]*[=:][[:space:]]*["'\''][^[:space:]"'\''$<{][^[:space:]"'\'']{7,}' "$CONTENT_FILE"; then
-        block "Content contains a possible credential assignment"
-    fi
-fi
+RC=0
+KIND="$(cpf_secret_scan <"$WORK/content")" || RC=$?
+case "$RC" in
+    0) block "Content contains a secret: $KIND" ;;
+    1) ;;
+    *)
+        echo "cpf: protect-files internal error; blocking (secret scan exit $RC)" >&2 || true
+        exit 2
+        ;;
+esac
 
 exit 0

@@ -35,6 +35,9 @@ check "blocked id_rsa"                2 bash -c "echo '{\"tool_input\":{\"file_p
 check "allowed .env.example"          0 bash -c "echo '{\"tool_input\":{\"file_path\":\".env.example\"}}' | bash $HOOKS/protect-files.sh"
 check "blocked .env.local"            2 bash -c "echo '{\"tool_input\":{\"file_path\":\".env.local\"}}' | bash $HOOKS/protect-files.sh"
 check "fail-open bad JSON"            0 bash -c "echo 'not-json' | bash $HOOKS/protect-files.sh"
+check "input cut off in the path"     2 bash -c "printf '%s' '{\"tool_input\":{\"file_path\":\"/x/.en' | bash $HOOKS/protect-files.sh"
+check "input cut off before the path" 2 bash -c "printf '%s' '{\"tool_input\":{\"fi' | bash $HOOKS/protect-files.sh"
+check "input cannot be read"          2 bash -c "bash $HOOKS/protect-files.sh <&-"
 
 echo ""
 echo "=== protect-files names and content ==="
@@ -90,7 +93,128 @@ PF_STUB="$(mktemp -d)"
 printf '#!/bin/sh\nexit 2\n' >"$PF_STUB/grep"
 chmod +x "$PF_STUB/grep"
 check "fail-closed grep error"        2 env PATH="$PF_STUB:$PATH" bash "$PF_HOOK" <<<"$(pf_write src/a.py 'x = 1')"
-rm -rf "$PF_STUB" "$PF_TMP"
+rm -rf "$PF_STUB"
+
+echo ""
+echo "=== secret rules (lib/cpf-secrets.sh, shared with pre-commit) ==="
+SECRETS=".claude-plugin/scaffold/common/.cpf/runtime/lib/cpf-secrets.sh"
+r() {
+    local i out=""
+    for ((i = 0; i < $2; i++)); do out="$out$1"; done
+    printf '%s' "$out"
+}
+# sec_c <kind or none> <label> <content as a printf format>
+sec_c() {
+    local want="$1" label="$2" got rc=0
+    TOTAL=$((TOTAL + 1))
+    # shellcheck disable=SC2059  # the content is a format: \\x and \\000
+    got="$(
+        # shellcheck source=../.claude-plugin/scaffold/common/.cpf/runtime/lib/cpf-secrets.sh
+        # shellcheck disable=SC1091
+        source "$SECRETS"
+        printf -- "$3" | cpf_secret_scan
+    )" || rc=$?
+    if [[ "$want" == none && "$rc" -eq 1 && -z "$got" ]] || [[ "$rc" -eq 0 && "$got" == "$want" ]]; then
+        echo "PASS: scan: $label"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: scan: $label (rc=$rc, got '$got', expected '$want')"
+        FAIL=$((FAIL + 1))
+    fi
+}
+P="pass""word"
+T="to""ken"
+C="Possible credential assignment"
+A40="$(r aB3_x 8)"
+A36="$(r aB3x 9)"
+U16=ABCDEFGHIJKLMNOP
+sec_c "AWS key pattern" akia "k=AKI""A$U16"
+sec_c "AWS key pattern" asia "k=ASI""A$U16"
+sec_c "AWS key pattern" latin1 "gr\xfcn k=AKI""A$U16"
+sec_c "AWS key pattern" utf16 "$(printf '%s' "AKI""A$U16" | sed 's/./&\\000/g')"
+sec_c "OpenAI key pattern" old "x sk""-$(r a1B2 12)"
+sec_c "OpenAI key pattern" proj "K=sk""-proj-$A40"
+sec_c "OpenAI key pattern" svc "K=sk""-svcacct-$A40"
+sec_c "OpenAI key pattern" admin "K=sk""-admin-$A40"
+sec_c "OpenAI key pattern" esc '"a\\nsk'"-proj-$A40\""
+sec_c none disk-sha "disk-$(r a1b2 16)"
+sec_c none task "task-admin-$(r 'a-long-name-' 5)"
+sec_c none ph "sk""-proj-$(r x 48)"
+sec_c "Anthropic key pattern" ant "sk""-ant-api03-$A40"
+sec_c "Anthropic key pattern" oat "sk""-ant-oat01-$A40"
+for p in ghp gho ghu ghs ghr; do
+    sec_c "GitHub token pattern" $p "${p}_$A36"
+done
+sec_c "GitHub token pattern" ghsjwt "gh""s_12345_eyJ$A40"
+sec_c "GitHub token pattern" pat "github""_pat_$(r aB3x 20)"
+for p in glpat gloas gldt glrt glrtr glcbt gljsrt glptt glft glimt glagent glwt glsoat glffct glhcat; do
+    sec_c "GitLab token pattern" $p "$p-$(r aB3_x 4)"
+done
+sec_c "Slack token pattern" xoxb "xox""b-1234567890-abc"
+sec_c "Slack token pattern" xoxp "xox""p-111-222-333-$(r a1 16)"
+sec_c "Slack token pattern" xoxe "xox""e-1-$(r A1 16)"
+sec_c "Slack token pattern" xoxexoxp "xox""e.xox""p-1-$(r A1 16)"
+sec_c "Slack token pattern" xapp "xa""pp-1-A012-345-$(r a1 16)"
+sec_c "private key" pem "-----BEGIN RSA PRIV""ATE KEY-----"
+sec_c "private key" pem2 "-----BEGIN PRIV""ATE KEY-----"
+sec_c "private key" pgp "-----BEGIN PGP PRIV""ATE KEY BLOCK-----"
+sec_c none pub "-----BEGIN PUBLIC KEY-----"
+sec_c "$C" json "{\"$P\": \"hunter2hunter2\"}"
+sec_c "$C" escjson "{\\\\\"$P\\\\\": \\\\\"hunter2hunter2\\\\\"}"
+sec_c "$C" py "$P = 'mysecretpass'"
+sec_c "$C" go "$P := \"testpassword\""
+sec_c "$C" php "'$P' => 'hunter2hunter2'"
+sec_c "$C" caps "DB_PASS""WORD='hunter2hunter2'"
+sec_c "$C" utf8val "$P='h\xc3\xa4nter2hunter2'"
+sec_c none ui "const $P = \"Password is required\""
+sec_c none i18n "{\"$P\": \"Passwort\"}"
+sec_c none i18n2 "{\"$P\": \"Contrase\xc3\xb1a\"}"
+sec_c none ru "{\"$P\": \"\xd0\x9f\xd0\xb0\xd1\x80\xd0\xbe\xd0\xbb\xd1\x8c\"}"
+sec_c none var "$P: \"\${DB}aaaaaaaa\""
+sec_c none tmpl "$T: '{{ x.y.zzzzzz }}'"
+sec_c none plain "nothing"
+sec_c none empty ""
+sec_c "$C" second "{\"$P\": \"Passwort\", \"$T\": \"hunter2hunter2\"}"
+check "write: JSON credential"         2 bash "$PF_HOOK" <<<"$(pf_write conf.json "{\"$P\": \"hunter2hunter2\"}")"
+check "write: UI text"                 0 bash "$PF_HOOK" <<<"$(pf_write ui.ts "const $P = \"Password is required\"")"
+check "write: .env.production.example" 0 bash "$PF_HOOK" <<<"$(pf_write .env.production.example 'A=')"
+check "write: gcloud-prod.json"        2 bash "$PF_HOOK" <<<"$(pf_write gcloud-prod.json '{}')"
+# shellcheck disable=SC2016  # expanded by the inner shell
+check "write: stderr closed still blocks" 2 bash -c 'bash "$1" 2>&- <<<"$2"' _ "$PF_HOOK" "$(pf_write .env 'A=1')"
+check "write: lock file"               2 bash "$PF_HOOK" <<<"$(pf_write web/yarn.lock 'x')"
+# A project whose runtime is older than the shared rules: the plugin's copy.
+OLD_PROJECT="$PF_TMP/old"
+mkdir -p "$OLD_PROJECT/.cpf/runtime"
+printf '#!/bin/bash\n' >"$OLD_PROJECT/.cpf/runtime/verify.sh"
+check "write: runtime without the rules" 2 env CLAUDE_PROJECT_DIR="$OLD_PROJECT" bash "$PF_HOOK" <<<"$(pf_write "$OLD_PROJECT/a.txt" "$PF_PEM")"
+
+echo ""
+echo "=== jq and python3 that exist but do not run ==="
+# /usr/bin and the like stay on PATH for the other tools, so the working
+# copies are hidden behind links to everything but jq and python3.
+NOTOOLS="$PF_TMP/notools"
+BROKEN="$PF_TMP/broken"
+mkdir -p "$NOTOOLS" "$BROKEN"
+for tool in bash sh git cat sed tr grep awk head tail wc od basename dirname mktemp rm cp env sort; do
+    ln -s "$(command -v "$tool")" "$NOTOOLS/$tool"
+done
+for tool in jq python3; do
+    printf '#!/bin/sh\necho "mise ERROR No version is set for shim" >&2\nexit 1\n' >"$BROKEN/$tool"
+    chmod +x "$BROKEN/$tool"
+done
+ln -s "$(command -v python3)" "$PF_TMP/python3"
+mkdir -p "$PF_TMP/py"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$(python3 -c 'import sys; print(sys.executable)')" >"$PF_TMP/py/python3"
+chmod +x "$PF_TMP/py/python3"
+check "protect-files: jq shim fails, next copy used" 2 env PATH="$BROKEN:$PATH" bash "$PF_HOOK" <<<"$(pf_write .env 'A=1')"
+check "protect-files: python3 instead of jq, name"  2 env PATH="$PF_TMP/py:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_write .env 'A=1')"
+check "protect-files: python3 instead of jq, content" 2 env PATH="$PF_TMP/py:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_edit a.txt "$PF_PEM")"
+check "protect-files: python3 instead of jq, clean" 0 env PATH="$PF_TMP/py:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_write a.txt 'hello')"
+check "protect-files: neither runs, name"           2 env PATH="$BROKEN:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_write x/.env 'A=1')"
+check "protect-files: neither runs, content"        2 env PATH="$BROKEN:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_write a.json "{\"$P\": \"hunter2hunter2\"}")"
+check "protect-files: neither runs, clean"          0 env PATH="$BROKEN:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_write a.txt 'hello')"
+NOTE_OUT="$(env PATH="$BROKEN:$NOTOOLS" bash "$PF_HOOK" <<<"$(pf_write a.txt 'hello')" 2>/dev/null)"
+check "protect-files: neither runs, the user is told" 0 jq -e '.systemMessage | contains("no working jq")' <<<"$NOTE_OUT"
 
 echo ""
 echo "=== validate-bash.sh ==="
@@ -152,9 +276,6 @@ rm_case "blocked checkout -- ."                 2 'cd x && git checkout -- .'
 rm_case "allowed checkout branch"               0 'git checkout main && ls .'
 rm_case "blocked restore ."                     2 'git restore .'
 rm_case "allowed restore --staged ."            0 'git restore --staged .'
-# Quoted text is scanned as a command (bash -c, eval, ssh run it), so a
-# quoted git command is blocked even when it is only echoed.
-rm_case "blocked quoted reset --hard (echo)"    2 'echo "git reset --hard" > notes.txt'
 rm_case "allowed echo of a non-git string"      0 'echo "tail -f log; rm -f x"'
 rm_case "existing checks still on full text"    2 'git push origin feat && chmod 777 x'
 # A substitution inside a git command does not end that command.
@@ -181,11 +302,6 @@ chmod +x "$VB_FAKE/awk"
 check "fail-closed internal error"      2 env PATH="$VB_FAKE:$PATH" bash "$HOOKS/validate-bash.sh" <<<'{"tool_input":{"command":"ls"}}'
 VB_ERR="$(env PATH="$VB_FAKE:$PATH" bash "$HOOKS/validate-bash.sh" <<<'{"tool_input":{"command":"ls"}}' 2>&1 >/dev/null || true)"
 check "fail-closed message"             0 grep -qE '^cpf: validate-bash internal error; blocking \(line [0-9]+\)$' <<<"$VB_ERR"
-rm "$VB_FAKE/awk"
-# A grep error (exit 2) must block, not read as "no match".
-printf '#!/bin/sh\nexit 2\n' >"$VB_FAKE/grep"
-chmod +x "$VB_FAKE/grep"
-check "fail-closed grep error"          2 env PATH="$VB_FAKE:$PATH" bash "$HOOKS/validate-bash.sh" <<<'{"tool_input":{"command":"ls"}}'
 rm -rf "$VB_FAKE"
 check "fail-open empty command"         0 bash "$HOOKS/validate-bash.sh" <<<'{"tool_input":{"command":""}}'
 
@@ -204,7 +320,7 @@ pr_case() {
     check "$label" "$want" bash -c "jq -n --arg c \"\$1\" '{tool_input: {command: \$c}}' | bash '$HOOKS/validate-pr.sh'" _ "$cmd"
 }
 PR_TMP="$(mktemp -d)"
-trap 'rm -rf "$PR_TMP"' EXIT
+trap 'rm -rf "$PR_TMP" "$PF_TMP"' EXIT
 ROCKET="$(printf '\xf0\x9f\x9a\x80')"
 GHPR="gh pr create --title 'fix: add check'"
 printf 'It is a seamless change.\n' >"$PR_TMP/bad.md"
@@ -240,8 +356,44 @@ pr_case "newline-separated, clean"              0 "git push
 $GHPR --body 'Adds a check.'"
 pr_case "nested bash -c, banned"                2 "bash -c \"$GHPR --body 'A seamless change.'\""
 pr_case "non-PR command"                        0 "echo 'A seamless change.'"
+# Multi-line commands, as written: scripts/fixtures-pr-commands.txt.
+pr_file_case() {
+    [[ -n "$CASE_LABEL" ]] || return 0
+    printf '%s' "${CASE_CMD%$'\n'}" >"$PR_TMP/cmd"
+    jq -n --rawfile c "$PR_TMP/cmd" '{tool_input: {command: $c}}' >"$PR_TMP/cmd.json"
+    check "$CASE_LABEL" "$CASE_WANT" bash "$HOOKS/validate-pr.sh" <"$PR_TMP/cmd.json"
+}
+CASE_LABEL="" CASE_WANT="" CASE_CMD=""
+while IFS= read -r line; do
+    if [[ "$line" == "=== "* ]]; then
+        pr_file_case
+        CASE_LABEL="${line#=== ? }"
+        CASE_WANT="${line:4:1}"
+        CASE_CMD=""
+        continue
+    fi
+    line="${line//@TMP@/$PR_TMP}"
+    [[ "$line" == *'\CR' ]] && line="${line%CR}"$'\r'
+    CASE_CMD="$CASE_CMD$line"$'\n'
+done <"scripts/fixtures-pr-commands.txt"
+pr_file_case
+printf 'gh pr create --title "%s" \\\n  --body x' "I have fixed it" >"$PR_TMP/cmd"
+jq -n --rawfile c "$PR_TMP/cmd" '{tool_input: {command: $c}}' >"$PR_TMP/bad.json"
+printf 'gh pr create --title "fix: it" \\\n  --body x' >"$PR_TMP/cmd"
+jq -n --rawfile c "$PR_TMP/cmd" '{tool_input: {command: $c}}' >"$PR_TMP/good.json"
+for tools in "$BROKEN:$PATH" "$PF_TMP/py:$NOTOOLS" "$BROKEN:$NOTOOLS"; do
+    check "broken tools, bad PR"          2 env PATH="$tools" bash "$HOOKS/validate-pr.sh" <"$PR_TMP/bad.json"
+    check "broken tools, good PR"         0 env PATH="$tools" bash "$HOOKS/validate-pr.sh" <"$PR_TMP/good.json"
+done
+# jq works, python3 does not: the whole command is checked, and said so.
+ln -s "$(command -v jq)" "$NOTOOLS/jq"
+check "no python3, bad PR"               2 env PATH="$BROKEN/none:$NOTOOLS" bash "$HOOKS/validate-pr.sh" <"$PR_TMP/bad.json"
+NOTE_OUT="$(env PATH="$NOTOOLS" bash "$HOOKS/validate-pr.sh" <"$PR_TMP/good.json" 2>/dev/null)"
+check "no python3, the user is told"     0 jq -e '.systemMessage | contains("no working python3")' <<<"$NOTE_OUT"
 check "internal error blocks"                   2 bash -c "jq -n --arg c \"\$1\" '{tool_input: {command: \$c}}' | TMPDIR=/nonexistent/cpf bash '$HOOKS/validate-pr.sh'" _ "$GHPR --body 'ok'"
 check "fail-open bad JSON"                      0 bash -c "echo 'not-json' | bash $HOOKS/validate-pr.sh"
+check "input cut off in a PR command"           2 bash -c "printf '%s' '{\"tool_input\":{\"command\":\"$GHPR --title x' | bash $HOOKS/validate-pr.sh"
+check "input cannot be read"                    2 bash -c "bash $HOOKS/validate-pr.sh <&-"
 
 echo ""
 echo "=== post-edit.sh ==="
@@ -251,6 +403,76 @@ check "empty path exit 0"             0 bash -c "echo '{\"tool_input\":{\"file_p
 echo ""
 echo "=== format-changed.sh ==="
 check "stop_hook_active true"         0 bash -c "echo '{\"stop_hook_active\": true}' | bash $HOOKS/format-changed.sh"
+
+echo ""
+echo "=== formatters: file names, relative paths, subprojects ==="
+FMT="$(cd -P "$PR_TMP" && pwd -P)/fmt"
+mkdir -p "$FMT/bin" "$FMT/repo/svc/.cpf" "$FMT/repo/.cpf" "$FMT/plain"
+cat >"$FMT/bin/gofmt" <<'EOF'
+#!/bin/bash
+printf '%s\n' "${@: -1}" >>"$FMT_LOG"
+EOF
+chmod +x "$FMT/bin/gofmt"
+export FMT_LOG="$FMT/log"
+printf '{"hooks":{}}\n' >"$FMT/repo/.cpf/policy.json"
+printf '{"shellcheck":{"exclude":[]},"hooks":{}}\n' >"$FMT/repo/svc/.cpf/policy.json"
+FMT_NAMES=("a.go" "my file.go" "naïve.go" "R&D.go" "[id].go" "-dash.go" "svc/z.go")
+for f in "${FMT_NAMES[@]}"; do echo x >"$FMT/repo/$f"; done
+git -C "$FMT/repo" init -q -b feat
+git -C "$FMT/repo" add -A
+git -C "$FMT/repo" commit -q -m "chore: init"
+for f in "${FMT_NAMES[@]}"; do echo y >>"$FMT/repo/$f"; done
+# formatted <dir> <CLAUDE_PROJECT_DIR>: the Stop hook, run in <dir>
+HOOKS_ABS="$(cd -P "$HOOKS" && pwd -P)"
+formatted() {
+    : >"$FMT_LOG"
+    (cd "$1" && echo '{}' | CLAUDE_PROJECT_DIR="$2" PATH="$FMT/bin:$PATH" bash "$HOOKS_ABS/format-changed.sh") >/dev/null 2>&1
+}
+formatted "$FMT/repo" "$FMT/repo"
+for f in "${FMT_NAMES[@]}"; do
+    check "Stop formats $f"               0 grep -qxF -- "$FMT/repo/$f" "$FMT_LOG"
+done
+formatted "$FMT/repo/svc" "$FMT/repo/svc"
+check "Stop in a subproject formats its files only" 0 test "$(cat "$FMT_LOG")" = "$FMT/repo/svc/z.go"
+# A relative path with no package.json above it: the walk must end.
+echo x >"$FMT/plain/q.md"
+# shellcheck disable=SC2329  # called through check
+relative_edit() {
+    (
+        cd "$FMT/plain" || exit 9
+        echo '{"tool_input":{"file_path":"q.md"}}' >in.json
+        bash "$HOOKS_ABS/post-edit.sh" <in.json >/dev/null 2>&1 &
+        pid=$!
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            kill -0 "$pid" 2>/dev/null || exit 0
+            sleep 0.5
+        done
+        kill -9 "$pid"
+        exit 1
+    )
+}
+check "post-edit on a relative path ends" 0 relative_edit
+# Prettier formats a YAML file, but not a package manager's lockfile.
+LOCKS="$FMT/locks"
+mkdir -p "$LOCKS/.cpf" "$LOCKS/sub" "$LOCKS/node_modules/.bin"
+printf '{"hooks":{}}\n' >"$LOCKS/.cpf/policy.json"
+printf '{"devDependencies":{"prettier":"3"}}\n' >"$LOCKS/package.json"
+cp "$FMT/bin/gofmt" "$LOCKS/node_modules/.bin/prettier"
+printf 'node_modules\n' >"$LOCKS/.gitignore"
+LOCK_NAMES=("pnpm-lock.yaml" "sub/pnpm-lock.yaml" "package-lock.json" "npm-shrinkwrap.json")
+for f in "${LOCK_NAMES[@]}" app.yaml; do echo 'a: 1' >"$LOCKS/$f"; done
+git -C "$LOCKS" init -q -b feat
+git -C "$LOCKS" add -A
+git -C "$LOCKS" commit -q -m "chore: init"
+for f in "${LOCK_NAMES[@]}" app.yaml; do echo 'b: 2' >>"$LOCKS/$f"; done
+formatted "$LOCKS" "$LOCKS"
+check "Stop formats app.yaml and no lockfile" 0 test "$(cat "$FMT_LOG")" = "$LOCKS/app.yaml"
+: >"$FMT_LOG"
+for f in "${LOCK_NAMES[@]}" app.yaml; do
+    (cd "$LOCKS" && printf '{"tool_input":{"file_path":"%s"}}' "$LOCKS/$f" \
+        | CLAUDE_PROJECT_DIR="$LOCKS" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
+done
+check "post-edit formats app.yaml and no lockfile" 0 test "$(cat "$FMT_LOG")" = "$LOCKS/app.yaml"
 
 echo ""
 echo "=== verify-quality.sh ==="

@@ -9,10 +9,16 @@
 # without a projected runtime (set up before alpha.14) use the copy bundled
 # with the plugin.
 #
-# Exit 0 = allow stop, exit 2 = block stop.
+# Exit 0 = allow stop, exit 2 = block stop. A runtime that ends in any other
+# way did not finish its checks, so the stop is blocked: once, because the
+# next stop comes with stop_hook_active. Only an environment that cannot run
+# any check (no jq, no runtime) allows the stop.
 
 set -uo pipefail
 
+# With stdin closed, the pipe of $(cat) would become cat's own stdin, and it
+# would wait for itself.
+{ : 3<&0; } 2>/dev/null || exec </dev/null
 INPUT="$(cat 2>/dev/null || echo "{}")"
 
 # Prevent infinite loops: a Stop hook that already blocked once lets the
@@ -22,6 +28,8 @@ if command -v jq >/dev/null 2>&1; then
     if [[ "$STOP_ACTIVE" == "true" ]]; then
         exit 0
     fi
+elif [[ "$INPUT" =~ \"stop_hook_active\"[[:space:]]*:[[:space:]]*true ]]; then
+    exit 0
 fi
 
 # shellcheck source=_runtime.sh
@@ -39,8 +47,9 @@ fi
 
 CLAUDE_PROJECT_DIR="$PROJECT_ROOT" bash "$RUNTIME/verify.sh" --boundary agent
 rc=$?
-# Only a check failure (2) blocks the stop; anything else fails open.
-if [[ "$rc" -eq 2 ]]; then
-    exit 2
-fi
-exit 0
+case "$rc" in
+    0) exit 0 ;;
+    2) exit 2 ;;
+esac
+echo "cpf: internal error: $RUNTIME/verify.sh ended with status $rc before its checks finished" >&2
+exit 2

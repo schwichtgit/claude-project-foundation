@@ -1,0 +1,297 @@
+Cases for test-hooks.sh, validate-pr.sh. Each starts with
+"=== <expected exit> <label>"; the lines after it are the shell command.
+@TMP@ is a scratch directory, a CR before the line end is a carriage return.
+=== 2 simple bad
+gh pr create --title "I have fixed it" --body "x"
+=== 2 continuation lines bad title
+gh pr create \
+  --title "I have fixed it" \
+  --body "x"
+=== 2 continuation lines bad body
+gh pr create \
+  --title "feat: x" \
+  --body "This is a robust thing"
+=== 0 continuation lines ok
+gh pr create \
+  --title "feat: x" \
+  --body "ok"
+=== 2 gh pr new
+gh pr new --title "I have fixed it" --body "x"
+=== 2 gh -R pr create
+gh -R o/r pr create --title "I have fixed it" --body "x"
+=== 2 gh pr -R create
+gh pr -R o/r create --title "I have fixed it" --body "x"
+=== 2 gh pr create -R first
+gh pr create -R o/r --title "I have fixed it" --body "x"
+=== 2 -dt combined
+gh pr create -dt "I have fixed it" -b "x"
+=== 2 title var
+T="I have fixed it"
+gh pr create --title "$T" --body "x"
+=== 2 body var heredoc
+BODY=$(cat <<'EOF'
+This is a robust change.
+EOF
+)
+gh pr create --title "feat: x" --body "$BODY"
+=== 2 gh pr edit
+gh pr edit 5 --title "I have fixed it"
+=== 0 grep mention
+grep -rn "gh pr create" docs/
+=== 0 heredoc for other file with word robust plus pr create
+cat > @TMP@/notes.txt <<'EOF'
+robust and powerful
+EOF
+gh pr create --title "feat: x" --body "ok"
+=== 0 commit message mention of gh pr create w/ Claude
+git commit -m "docs: say when Claude runs gh pr create --title foo"
+=== 0 commit mention, then text
+echo "run gh pr create --title 'Add X' to open it" >> notes.txt
+=== 0 docs heredoc with sample invocation
+cat > docs/pr.md <<'EOF'
+Open it with:
+
+    gh pr create --title "Your title" --body "Text"
+EOF
+=== 0 docs heredoc mention robust, no PR opened
+cat > docs/pr.md <<'EOF'
+Robust workflow: use gh pr create.
+EOF
+=== 0 body wraps Claude Code across lines
+gh pr create --title "feat: x" --body "This documents how Claude
+Code runs hooks."
+=== 0 breaking change title
+gh pr create --title "feat!: drop node 18" --body "ok"
+=== 0 breaking change title scope
+gh pr create --title "feat(api)!: drop v1" --body "ok"
+=== 2 title with 70 chars: no room for the (#N) suffix
+gh pr create --title "feat: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" --body "ok"
+=== 0 body w/ apostrophe heredoc in subst
+gh pr create --title "fix: x" --body "$(cat <<'EOF'
+It's fine, don't worry
+EOF
+)"
+=== 2 body w/ apostrophe heredoc bad
+gh pr create --title "fix: x" --body "$(cat <<'EOF'
+It's a seamless thing
+EOF
+)"
+=== 0 comment w/ apostrophe before
+# don't forget the base
+gh pr create --title "fix: x" --body "ok"
+=== 2 comment w/ apostrophe before bad title
+# don't forget the base
+gh pr create --title "I have fixed" --body "ok"
+=== 0 comment w/ apostrophe and other robust word elsewhere
+# Claude's PR; don't forget
+echo robust && gh pr create --title "fix: x" --body "ok"
+=== 0 checkmark
+gh pr create --title "fix: x" --body "- ✓ tests pass"
+=== 2 star emoji
+gh pr create --title "fix: x" --body "⭐ new"
+=== 2 flag emoji
+gh pr create --title "fix: x" --body "🇩🇪 text"
+=== 2 possessive
+gh pr create --title "fix: x" --body "This is Claude's work"
+=== 2 markdown bold Claude
+gh pr create --title "fix: x" --body "Written by **Claude**"
+=== 2 generated w/ link
+gh pr create --title "fix: x" --body "Generated with [Claude](https://claude.ai)"
+=== 0 generated w/ Claude Code link
+gh pr create --title "fix: x" --body "Works in [Claude Code](https://claude.com/claude-code)"
+=== 0 dep bump
+gh pr create --title "chore: bump @anthropic-ai/sdk to 1.2" --body "ok"
+=== 0 openai dep
+gh pr create --title "chore: bump openai from 1.0 to 1.1" --body "ok"
+=== 0 GPT partition
+gh pr create --title "fix: read GPT partition tables" --body "ok"
+=== 0 body "What I have not tested"
+gh pr create --title "fix: x" --body "ok" --assignee "@me" --draft
+=== 0 inherit --title= empty fill
+gh pr create --fill
+=== 2 body-file proc subst
+gh pr create --title "fix: x" --body-file <(echo "a seamless thing")
+=== 2 printf pipe body-file -
+echo "a seamless thing" | gh pr create --title "fix: x" --body-file -
+=== 0 GitLab glab
+glab mr create --title "I have fixed it"
+=== 0 & in title
+gh pr create --title "fix: R&D && x | y" --body "a & b"
+=== 0 escaped dollar
+gh pr create --title "fix: cost \$5" --body "uses \`x\`"
+=== 2 title w/ cd subshell
+(cd sub && gh pr create -t "I have fixed it" -b x)
+=== 2 timeout wrap
+timeout 60 gh pr create -t "I have fixed it" -b x
+=== 2 URL capture
+URL=$(gh pr create --title "I have fixed it" --body x)
+=== 2 URL capture quoted
+URL="$(gh pr create --title "I have fixed it" --body x)"
+=== 0 URL capture quoted ok
+URL="$(gh pr create --title "feat: add the thing" --body "all good here")"
+=== 0 echo with quoted capture ok
+echo "PR: $(gh pr create --title "feat: add the thing" --body "$(cat <<'EOF'
+All good here, it's fine.
+EOF
+)")"
+=== 2 arrays
+ARGS=(--title "I have fixed it" --body x)
+gh pr create "${ARGS[@]}"
+=== 0 arrays ok
+ARGS=(--title "fix: it" --body x)
+ARGS+=(--draft)
+gh pr create "${ARGS[@]}"
+=== 0 declare array and unrelated text
+declare -a X=(robust "a b")
+gh pr create -t "fix: it" -b ok
+=== 2 read heredoc
+IFS= read -r -d '' BODY <<'EOF' || true
+A seamless thing
+EOF
+gh pr create -t "fix: it" -b "$BODY"
+=== 2 file written then used
+cat > @TMP@/cpfx-body.md <<'EOF'
+A seamless thing
+EOF
+gh pr create -t "fix: it" -F @TMP@/cpfx-body.md
+=== 2 mktemp file
+F=$(mktemp)
+cat <<'EOF' > "$F"
+A seamless thing
+EOF
+gh pr create -t "fix: it" --body-file "$F" && rm "$F"
+=== 0 file overwritten by unknown command
+echo "robust" > @TMP@/cpfx-b2.md
+git log -1 --format=%b > @TMP@/cpfx-b2.md
+gh pr create -t "fix: it" -F @TMP@/cpfx-b2.md
+=== 2 tee
+printf '%s\n' "A seamless thing" | tee @TMP@/cpfx-b3.md >/dev/null; gh pr create -t "fix: it" -F @TMP@/cpfx-b3.md
+=== 2 cd and relative
+mkdir -p @TMP@/cpfx; cd @TMP@/cpfx && echo robust > b.md && gh pr create -t "fix: it" -F ./b.md
+=== 2 group pipe
+{ echo "ok"; echo "robust"; echo "fine"; } | gh pr create -t "fix: it" -F -
+=== 2 herestring
+gh pr create -t "fix: it" -F - <<<"robust thing"
+=== 2 bash heredoc script
+bash <<'EOF'
+gh pr create --title "I have fixed" --body x
+EOF
+=== 2 eval
+eval "gh pr create --title 'I have fixed' --body x"
+=== 2 ssh
+ssh host "cd r && gh pr create --title 'I have fixed' --body x"
+=== 2 bash -lc
+bash -lc "gh pr create --title 'I have fixed' --body x"
+=== 2 if then
+if git push; then gh pr create --title "I have fixed" --body x; fi
+=== 2 function
+mk() { gh pr create --title "I have fixed" --body x; }
+mk
+=== 2 case
+case "$x" in
+  a|b) gh pr create --title "I have fixed" --body x ;;
+  *) echo no ;;
+esac
+=== 0 case ok, robust elsewhere
+case "$x" in (a) echo robust ;; *) gh pr create -t "fix: a" -b x ;; esac
+=== 0 arithmetic and tests
+if [[ "$a" =~ (robust|x) && $((1<<2)) -gt 3 ]]; then ((i++)); gh pr create -t "fix: a" -b x; fi
+=== 0 unknown title var
+gh pr create --title "$TITLE" --body ok
+=== 2 unknown title var with bad literal
+gh pr create --title "feat: robust $TITLE" --body ok
+=== 0 unquoted echo
+echo run gh pr create --title "I have fixed" now
+=== 0 known var title
+T="fix: it"; gh pr create --title "$T" --body ok
+=== 2 cluster value attached
+gh pr create -dt"I have fixed" -b x
+=== 2 edit body
+gh pr edit 12 -b "A robust thing"
+=== 2 edit no number
+gh pr edit --body "A robust thing"
+=== 0 edit labels
+gh pr edit 12 --add-label robust
+=== 0 other flag values are not text
+gh pr create -t "fix: a" -b ok -l robust --milestone "powerful" -B main
+=== 0 edit title 67 chars, one digit number
+gh pr edit 5 --title "fix: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+=== 2 title 67 chars, new
+gh pr create -b x --title "fix: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+=== 0 title 65 chars, new
+gh pr create -b x --title "fix: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+=== 2 CRLF continuation
+gh pr create \CR
+  --title "I have fixed" --body x
+=== 2 substitution between
+gh pr create -b x `# note` --title "I have fixed"
+=== 2 backtick capture
+URL=`gh pr create --title "I have fixed" --body x`
+=== 2 capture in test
+[ -n "$(gh pr create --title "I have fixed" --body x)" ] && echo ok
+=== 2 heredoc unquoted, substitution runs
+cat > n.txt <<EOF
+$(gh pr create --title "I have fixed" --body x)
+EOF
+=== 0 heredoc quoted, does not
+cat > n.txt <<'EOF'
+$(gh pr create --title "I have fixed" --body x)
+EOF
+=== 2 two heredocs
+paste - /dev/fd/3 <<'A' 3<<'B'
+one
+A
+two
+B
+gh pr create --title "I have fixed" --body x
+=== 2 strip tabs heredoc
+gh pr create -t "fix: a" -F - <<-EOF
+	robust
+	EOF
+=== 0 git commit then pr
+git commit -m "$(cat <<'EOF'
+docs: robust text about gh pr create --title 'I have'
+EOF
+)" && gh pr create -t "fix: a" -b "$(printf 'one\n\ntwo')"
+=== 2 printf body
+gh pr create -t "fix: a" -b "$(printf 'one\n\n%s' "robust")"
+=== 2 ansi c
+gh pr create -t "fix: a" -b $'one\nrobust'
+=== 2 env wrapper
+GH_TOKEN=x env FOO=1 gh pr create -t "I have fixed" -b x
+=== 2 absolute gh
+/opt/homebrew/bin/gh pr create -t "I have fixed" -b x
+=== 0 help
+gh pr create --help
+=== 0 pr view
+gh pr view 5 --json title; grep "gh pr create" x
+=== 2 stdin redirect file
+echo robust > @TMP@/cpfx-in; gh pr create -t "fix: a" -F - < @TMP@/cpfx-in
+=== 2 docker
+docker run --rm x sh -c 'gh pr create -t "I have fixed" -b x'
+=== 2 script file
+cat > @TMP@/cpfx.sh <<'EOF'
+gh pr create -t "I have fixed" -b x
+EOF
+bash @TMP@/cpfx.sh
+=== 0 gh issue body mentions it
+gh issue comment 3 --body "run gh pr create --title 'I have' robust"
+=== 0 apostrophe in heredoc for commit
+git commit -F - <<'EOF'
+docs: don't use gh pr create
+EOF
+=== 2 body emoji after newline
+gh pr create -t "fix: a" -b "Line one
+second 🚀"
+=== 2 while loop with pipe
+printf 'a\n' | while read -r x; do gh pr create -t "I have fixed" -b "$x"; done
+=== 0 comment holds a quote, extglob, param expansion
+shopt -s extglob; rm -f !(a|b) ${x:-"it's"} # don't
+gh pr create -t "fix: a" -b ok
+=== 2 newline in the flags of a chain
+git push && \
+  gh pr create \
+    --base main \
+    --draft \
+    -t "fix: a" \
+    -b "A robust thing"
