@@ -46,9 +46,10 @@ project() {
     git -C "$p" init -q -b feat
     printf '%s\n' "$p"
 }
+# As on a machine of a developer: in a CI job the messages differ.
 run() {
     RC=0
-    OUT="$(cd "$1" && CLAUDE_PROJECT_DIR="$1" bash "$VERIFY" --boundary agent 2>&1)" || RC=$?
+    OUT="$(cd "$1" && env -u GITHUB_ACTIONS -u GITLAB_CI -u JENKINS_URL CLAUDE_PROJECT_DIR="$1" bash "$VERIFY" --boundary agent 2>&1)" || RC=$?
 }
 
 P="$(project placeholder '{"name": "x", "scripts": {"test": "echo \"Error: no test specified\" && exit 1"}}')"
