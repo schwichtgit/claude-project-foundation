@@ -50,7 +50,7 @@ bad="$(grep -noE '\$\{[^{}]*\}' "$SKILL" \
     | grep -vE ':\$\{CLAUDE_(PLUGIN_ROOT|PROJECT_DIR|SKILL_DIR)\}$' || true)"
 if [[ -z "$bad" ]]; then pass "no variable that Claude Code does not replace"; else fail "other variables: $bad"; fi
 bad="$(grep -nF 'cpf-' "$SKILL" | grep -oE '[a-z0-9-]*cpf-[a-z0-9-]+[.]sh' | sort -u \
-    | while IFS= read -r f; do [[ -f "$CPF/lib/$f" ]] || echo "$f"; done)"
+    | while IFS= read -r f; do [[ -f "$CPF/lib/$f" || -f "$CPF/scaffold/common/.cpf/runtime/lib/$f" ]] || echo "$f"; done)"
 if [[ -z "$bad" ]]; then pass "every helper it names exists"; else fail "no such helper: $bad"; fi
 
 # Options named in running text ("--drop-ignores") exist somewhere.

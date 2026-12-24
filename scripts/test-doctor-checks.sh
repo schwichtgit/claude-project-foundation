@@ -90,6 +90,8 @@ if [[ "$(doctor "$H" --output=json | jq -c '.checks.kept_files')" == '["ci/a b.y
 else
     fail "kept files in JSON"
 fi
+printf '%s  review:.github/CODEOWNERS\n' "$SHA" >"$H/.cpf/kept-files.txt"
+if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "a declined change is no kept file"; else fail "a declined change is listed as kept"; fi
 rm "$H/.cpf/kept-files.txt"
 if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "no record, no warning"; else fail "kept files without a record"; fi
 

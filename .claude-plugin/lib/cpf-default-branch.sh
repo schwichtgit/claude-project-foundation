@@ -12,18 +12,25 @@
 # Usage:
 #   cpf-default-branch.sh detect <project_dir>
 #       print the name; the reason goes to stderr. In this order: origin/HEAD
-#       in this clone; gh, when it is installed and signed in for github.com
-#       and origin is there; the current branch, when it is the only one.
+#       in this clone, if that branch still exists; gh, when it is installed
+#       and signed in for github.com and origin is there; the current branch,
+#       when it is the only one.
 #       Exit 4: not known, ask the user.
 #   cpf-default-branch.sh add <project_dir> <branch> <relpath> <template>
 #       write the template with that name to <relpath>, unless it exists
 #   cpf-default-branch.sh diff <project_dir> <branch> <relpath> <template>
-#       what write would change, as a unified diff. Exit 1: it differs.
+#       what write would change, as a unified diff; the output and exit code
+#       of cpf-managed-file.sh review. Exit 1: ask.
+#   cpf-default-branch.sh decline <project_dir> <branch> <relpath> <template>
+#       the user says no to that: diff does not show it again until the
+#       template or the branch changes
 #   cpf-default-branch.sh write <project_dir> <branch> <relpath> <template>
 #       the same as add, and replaces an existing file
 #   cpf-default-branch.sh check <project_dir> <branch>
 #       report every workflow that runs cpf's checks or CodeQL and is
-#       limited to other branches. Writes nothing. Exit 1: there is one.
+#       limited to other branches ("never starts"), or has a filter this
+#       script does not read ("cannot tell"). Writes nothing. Exit 1: there
+#       is one.
 #
 # A template without the line `branches: [main]` is used as it is.
 #
@@ -43,7 +50,7 @@ trap '[[ -z "$TMP" ]] || rm -rf "${TMP:?}"' EXIT
 
 say() { echo "cpf-default-branch.sh: $*" >&2; }
 usage() {
-    echo "usage: cpf-default-branch.sh detect <project_dir> | check <project_dir> <branch> | add|diff|write <project_dir> <branch> <relpath> <template>" >&2
+    echo "usage: cpf-default-branch.sh detect <project_dir> | check <project_dir> <branch> | add|diff|decline|write <project_dir> <branch> <relpath> <template>" >&2
     exit 2
 }
 
@@ -81,7 +88,6 @@ gh_default() {
     repo="${repo%/}"
     repo="${repo%.git}"
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$repo" != -* ]] || return 1
-    TMP="$(mktemp -d)"
     gh_bounded auth status --hostname github.com || return 1
     gh_bounded repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name || return 1
     cat "$TMP/gh"
@@ -96,7 +102,11 @@ detect() {
         exit 2
     fi
     b="$(git -C "$DIR" symbolic-ref -q refs/remotes/origin/HEAD || true)"
+    # After a rename on the server the old name stays there.
+    [[ -z "$b" ]] || git -C "$DIR" show-ref --verify -q "$b" || b=""
     b="${b#refs/remotes/origin/}"
+    # Here, not in gh_default: that runs in a subshell of its own.
+    TMP="$(mktemp -d)"
     if [[ -n "$b" ]] && valid "$b"; then
         say "$b: origin/HEAD in this clone"
     elif b="$(gh_default)" && [[ -n "$b" ]] && valid "$b"; then
@@ -148,71 +158,104 @@ write() { # <relpath> <template>
 }
 
 # Print "<event> <branches>" for push and pull_request when the workflow
-# limits them to branches. Anything it cannot read is left out.
+# limits them to branches. It reads `branches:` with a list in brackets on
+# that line or with one item per line; for any other filter: "<event> :".
 filters() {
     awk '
         function flush() {
-            if (event != "" && list != "") print event list
+            if (inlist && list == "") odd = 1
+            if (event != "" && odd) print event " :"
+            else if (event != "" && list != "") print event list
             list = ""
-            inlist = 0
+            inlist = odd = 0
         }
         function add(v) {
             gsub(/^[ \t]+|[ \t\r]+$/, "", v)
+            # An alias, or an escape in double quotes.
+            if (v ~ /^[*&]/ || v ~ /^".*\\/) odd = 1
             gsub(/^["\047]|["\047]$/, "", v)
             gsub(/\047\047/, "\047", v)
             if (v != "") list = list " " v
         }
         /^[ \t]*(#|\r?$)/ { next }
         { sub(/[ \t]+#.*$/, "") }
-        /^["\047]?on["\047]?:/ { on = 1; next }
+        /^["\047]?on["\047]?:/ {
+            on = 1
+            if ($0 ~ /branches|: *[*&]/) print "on :"
+            next
+        }
         /^[^ \t]/ { flush(); on = 0; event = ""; next }
         !on { next }
         { match($0, /^ */); ind = RLENGTH }
         inlist && $0 ~ /^ *- / && ind >= list_ind { v = $0; sub(/^ *- /, "", v); add(v); next }
-        inlist { inlist = 0 }
-        $0 ~ /^ *[a-z_]+: *\r?$/ && (event_ind == 0 || ind <= event_ind) {
+        inlist { if (list == "") odd = 1; inlist = 0 }
+        $0 ~ /^ *[a-z_]+:/ && (event_ind == 0 || ind <= event_ind) {
             flush()
             event = $1
-            sub(/:$/, "", event)
+            sub(/:.*$/, "", event)
+            if ($0 ~ /branches|: *[*&]/) odd = 1
             if (event != "push" && event != "pull_request" && event != "pull_request_target") event = ""
             event_ind = ind
             next
         }
-        $0 ~ /^ *branches:/ {
+        /^ *["\047]?branches-ignore/ { odd = 1 }
+        /^ *["\047]?branches["\047]?:/ {
             v = $0
-            sub(/^ *branches: */, "", v)
-            if (v ~ /^\[.*\]/) {
+            sub(/^ *["\047]?branches["\047]?: */, "", v)
+            if (v ~ /^\[.*\] *\r?$/) {
                 gsub(/^\[|\] *\r?$/, "", v)
                 k = split(v, parts, ",")
                 for (i = 1; i <= k; i++) add(parts[i])
-            } else {
+            } else if (v ~ /^\r?$/) {
                 inlist = 1
                 list_ind = ind
-            }
+            } else odd = 1
         }
         END { flush() }
     ' "$1"
 }
 
+# Does a filter pattern of GitHub match the branch? 0 yes, 1 no, 2 not a
+# pattern. "**" is anything, "*" anything but a slash; ? + and [] have the
+# same meaning as in a regular expression, and so has a backslash.
+matches() { # <pattern>
+    local re
+    re="$(sed -e 's/[.(){}|^$]/\\&/g' -e 's/\*\*/~/g' -e 's#\*#[^/]*#g' -e 's/~/.*/g' <<<"$1")"
+    grep -qE -- "^($re)\$" 2>/dev/null <<<"$BRANCH"
+}
+
 check() {
-    local f rel event list p hit found=0
+    local f rel event list p hit rc found=0
     for f in "$DIR"/.github/workflows/*.yml "$DIR"/.github/workflows/*.yaml; do
         [[ -f "$f" ]] || continue
         grep -vE '^[[:space:]]*#' "$f" | grep -E 'workflows/ci-base\.yml|\.cpf/runtime/|github/codeql-action/' >/dev/null || continue
         rel="${f#"$DIR"/}"
         while read -r event list; do
+            # The last pattern that matches decides; "!x" takes away.
             hit=0
             set -f
             for p in $list; do
-                # "!x" takes away; "a+" (unescaped) cannot be compared here.
-                # shellcheck disable=SC2254  # a pattern on purpose
-                case "$p" in '!'*) continue ;; *[!\\]+*) hit=1 ;; esac
-                # shellcheck disable=SC2254
-                case "$BRANCH" in $p) hit=1 ;; esac
+                rc=0
+                case "$p" in
+                    :) rc=2 ;;
+                    '!'*) matches "${p#!}" || rc=$? ;;
+                    '\!'*) matches "${p#?}" || rc=$? ;;
+                    *) matches "$p" || rc=$? ;;
+                esac
+                case "$rc:$p" in
+                    0:!*) hit=0 ;;
+                    0:*) hit=1 ;;
+                    1:*) ;;
+                    *) hit=2; break ;;
+                esac
             done
             set +f
-            [[ "$hit" -eq 0 ]] || continue
+            [[ "$hit" -ne 1 ]] || continue
             found=1
+            if [[ "$hit" -eq 2 ]]; then
+                echo "$rel: $event: cannot tell whether it runs for the default branch, $BRANCH. Look at the branch filter in that file"
+                continue
+            fi
             echo "$rel: $event runs only for: $list. The default branch is $BRANCH: add it, or this workflow never starts for it"
         done < <(filters "$f")
     done
@@ -223,7 +266,7 @@ check() {
 [[ $# -ge 2 ]] || usage
 CMD="$1"
 case "$CMD:$#" in
-    detect:2 | check:3 | add:5 | diff:5 | write:5) ;;
+    detect:2 | check:3 | add:5 | diff:5 | decline:5 | write:5) ;;
     *) usage ;;
 esac
 cpf_require_project_dir cpf-default-branch.sh "$2" || exit 2
@@ -254,11 +297,10 @@ case "$CMD" in
         fi
         ;;
     write) write "$4" "$5" ;;
-    diff)
-        if [[ ! -f "$DIR/$4" ]]; then
-            echo "missing: $4"
-            exit 1
-        fi
-        render "$BRANCH" "$5" | diff -u "$DIR/$4" -
+    diff | decline)
+        [[ "$CMD" == decline ]] || CMD=review
+        TMP="$(mktemp -d)"
+        render "$BRANCH" "$5" >"$TMP/new"
+        "${BASH:-bash}" "$CPF_DB_LIB_DIR/cpf-managed-file.sh" "$CMD" "$DIR" "$4" "$TMP/new"
         ;;
 esac

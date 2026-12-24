@@ -18,11 +18,14 @@
 #   cpf-managed-file.sh keep     <project_dir> <relpath> <new_file>
 #   cpf-managed-file.sh accept   <project_dir> <relpath> <new_file>
 #   cpf-managed-file.sh resolved <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh review   <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh decline  <project_dir> <relpath> <new_file>
 #   cpf-managed-file.sh adopt    <project_dir> <relpath> <legacy_relpath>
 #   cpf-managed-file.sh kept     <project_dir> <scaffold_dir>
 #
 # The Jenkinsfile (review tier) goes through the same commands: it is one
-# file that cpf ships and the project extends.
+# file that cpf ships and the project extends. The other review-tier files
+# have no baseline; for them there are review and decline only.
 #
 # status prints one word on stdout:
 #   missing   host file does not exist
@@ -73,14 +76,22 @@
 #          file is left in place (no longer used by cpf) for the user to
 #          remove. A legacy file that never was cpf's (no released version,
 #          no cpf header) is the project's own and is left alone ("own:").
+# review   the difference between the host file and <new_file>, as a unified
+#          diff. Exit 1: there is one, or "missing:", the project has no such
+#          file. Exit 0: nothing to ask. The host file equals the new one, or
+#          what the project's prettier makes of it, or ("declined:") the user
+#          has already said no to this version. Writes nothing.
+# decline  the user says no to <new_file>: review does not ask again until cpf
+#          changes it.
 # kept     every file that is still kept, one line each. Recreates a missing
 #          pending copy (.cpf/pending/ is git-ignored, so a fresh clone has
 #          none) and writes nothing else.
 #
 # .cpf/kept-files.txt is committed with the project: "<sha256>  <relpath>"
-# of the new version that was not taken, one line per file.
+# of the new version that was not taken, one line per file. A version that was
+# declined has "review:" before its path.
 #
-# Exit codes: 0 ok, 1 write failed, 2 usage error, 3 refused.
+# Exit codes: 0 ok, 1 write failed (or see review), 2 usage error, 3 refused.
 
 CPF_MF_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPF_MF_KNOWN="${CPF_MF_KNOWN:-$CPF_MF_LIB_DIR/cpf-known-upstream.json}"
@@ -402,6 +413,30 @@ cpf_mf_resolved() {
     echo "resolved: $rel (file unchanged; no reminder until cpf changes it again)"
 }
 
+cpf_mf_review() {
+    local project_dir="$1" rel="$2" new="$3" host="$1/$2" tmp rc=0
+    ! cmp -s "$host" "$new" || return 0
+    if [[ "$(_cpf_mf_kept_sha "$project_dir" "review:$rel")" == "$(_cpf_mf_sha256 "$new")" ]]; then
+        echo "declined: $rel"
+        return 0
+    fi
+    if [[ ! -f "$host" ]]; then
+        echo "missing: $rel"
+        return 1
+    fi
+    tmp="$(mktemp)"
+    "${BASH:-bash}" "$CPF_MF_LIB_DIR/cpf-prettier-config.sh" print "$project_dir" "$rel" "$new" >"$tmp" \
+        || cat "$new" >"$tmp"
+    diff -u "$host" - <"$tmp" || rc=1
+    rm -f "$tmp"
+    return "$rc"
+}
+
+cpf_mf_decline() {
+    _cpf_mf_record_kept "$1" "review:$2" "$(_cpf_mf_sha256 "$3")" || return 1
+    echo "declined: $2 (not asked about again until cpf changes it)"
+}
+
 # One line for a file that is still kept. <new>: the version it was kept
 # against, or empty when the plugin has a newer one.
 _cpf_mf_kept_line() {
@@ -421,6 +456,7 @@ cpf_mf_kept() {
     if [[ -f "$project_dir/$CPF_MF_KEPT" ]]; then
         while read -r sha rel; do
             rel="${rel%$'\r'}"
+            [[ "$rel" != review:* ]] || continue
             cpf_path_in_project "$project_dir" ".cpf/pending/$rel" || continue
             [[ -e "$project_dir/$rel" || -L "$project_dir/$rel" ]] || continue
             new=""
@@ -499,7 +535,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
     fi
     if [[ $# -ne 4 ]]; then
         cat >&2 <<'USAGE'
-Usage: cpf-managed-file.sh <status|apply|preview|merge|keep|accept|resolved> <project_dir> <relpath> <new_file>
+Usage: cpf-managed-file.sh <status|apply|preview|merge|keep|accept|resolved|review|decline> <project_dir> <relpath> <new_file>
        cpf-managed-file.sh adopt <project_dir> <relpath> <legacy_relpath>
        cpf-managed-file.sh kept <project_dir> <scaffold_dir>
 USAGE
@@ -537,6 +573,8 @@ USAGE
         preview) cpf_mf_preview "$@" ;;
         merge) cpf_mf_merge "$@" ;;
         resolved) cpf_mf_resolved "$@" ;;
+        review) cpf_mf_review "$@" ;;
+        decline) cpf_mf_decline "$@" ;;
         *)
             echo "cpf-managed-file.sh: unknown command: $cmd" >&2
             exit 2

@@ -319,6 +319,34 @@ else
   FAILED=$((FAILED + 1))
 fi
 
+# --- 12b: what the prompts of upgrade say ---
+# The text without its line breaks.
+SKILL_TEXT="$(tr -s ' \n' ' ' <"$SKILL_FILE")"
+says() { # <label> <text>...
+  local label="$1" text
+  shift
+  TOTAL=$((TOTAL + 1))
+  for text in "$@"; do
+    if [[ "$SKILL_TEXT" != *"$text"* ]]; then
+      echo "FAIL: SKILL.md: $label (no \"$text\")"
+      FAILED=$((FAILED + 1))
+      return
+    fi
+  done
+  echo "PASS: SKILL.md: $label"
+  PASSED=$((PASSED + 1))
+}
+# shellcheck disable=SC2016  # backticks of Markdown
+says "an edited pre-commit: merge is recommended, and what keep means" \
+  'For `pre-commit` recommend merge, and say what keep means' 'the upgrade commit included'
+# shellcheck disable=SC2016
+says "the default image is asked about for every replaced or merged GitLab base" \
+  'or `modified`, `unknown` or `symlink` when the user wants it merged or replaced' \
+  'before anybody merges a kept base by hand'
+# shellcheck disable=SC2016
+says "a review-tier file the project does not have is asked about once, default no" \
+  '`missing:`: the project has no such file' '[y/N] (default no)' 'run the `decline` command'
+
 # --- 13: no projected tier entry is also a plugin-cache path ---
 echo ""
 echo "=== Tier / plugin-cache overlap ==="

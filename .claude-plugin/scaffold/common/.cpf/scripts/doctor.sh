@@ -344,10 +344,11 @@ main() {
     fi
   fi
   # Files that upgrade left as they are because the project has edited them:
-  # "<sha256 of the version not taken>  <path>" lines.
+  # "<sha256 of the version not taken>  <path>" lines. "review:<path>" is a
+  # change the user has said no to: nothing waits there.
   local kept="" kept_json="[]" line
   if [[ -f "$PROJECT_DIR/.cpf/kept-files.txt" ]]; then
-    kept="$(awk 'length($1) == 64 && NF > 1 { sub(/^[^ ]+ +/, ""); sub(/\r$/, ""); print }' "$PROJECT_DIR/.cpf/kept-files.txt")"
+    kept="$(awk 'length($1) == 64 && NF > 1 && $2 !~ /^review:/ { sub(/^[^ ]+ +/, ""); sub(/\r$/, ""); print }' "$PROJECT_DIR/.cpf/kept-files.txt")"
   fi
   if [[ -n "$kept" ]]; then
     kept_json="$(jq -R . <<<"$kept" | jq -s .)"

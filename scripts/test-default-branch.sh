@@ -40,9 +40,15 @@ trap 'rm -rf "$WORK"' EXIT
 
 # A PATH without the machine's gh, and one with a stub in front.
 mkdir -p "$WORK/sys" "$WORK/gh" "$WORK/home"
-for t in bash sh git grep sed tr cat mktemp rm mkdir sleep env dirname basename sort awk diff; do
+for t in bash sh git grep sed tr cat mktemp rm mkdir sleep env dirname basename sort awk diff jq cmp rm cut sha256sum shasum perl; do
     p="$(type -P "$t" 2>/dev/null)" && ln -sf "$p" "$WORK/sys/$t"
 done
+# Apple's mktemp -d ignores TMPDIR: a mktemp that makes everything in one place,
+# where a directory that is left over shows.
+mkdir -p "$WORK/temp"
+rm -f "$WORK/sys/mktemp"
+printf '#!/bin/sh\nexec "%s" "$@" "%s/tmp.XXXXXX"\n' "$(type -P mktemp)" "$WORK/temp" >"$WORK/sys/mktemp"
+chmod +x "$WORK/sys/mktemp"
 cat >"$WORK/gh/gh" <<STUB
 #!/bin/sh
 echo "gh \$*" >>"$WORK/gh.log"
@@ -100,8 +106,17 @@ git -C "$P" remote set-url origin git@gitlab.example.invalid:o/r.git
 WITH_GH=1 b detect "$P"
 expect "another host: gh is not called" "$RC $(cat "$WORK/gh.log")" "4 "
 git -C "$P" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/release/1.x
+git -C "$P" update-ref refs/remotes/origin/release/1.x HEAD
 WITH_GH=1 b detect "$P"
 expect "origin/HEAD goes first" "$RC $OUT $(cat "$WORK/gh.log")" "0 release/1.x "
+# A clone from before a rename on the server, after git fetch --prune.
+git -C "$P" update-ref -d refs/remotes/origin/release/1.x
+b detect "$P"
+expect "origin/HEAD names a branch that is gone: ask" "$RC $OUT" "4 "
+git -C "$P" remote set-url origin git@github.com:o/r.git
+WITH_GH=1 b detect "$P"
+expect "or gh knows the new name" "$RC $OUT" "0 develop"
+expect "no temporary directory is left" "$(ls "$WORK/temp")" ""
 
 echo ""
 echo "=== the workflows get the name ==="
@@ -136,6 +151,11 @@ b add "$P" main "$W/ci.yml" "$GH/$W/ci.yml"
 expect "add leaves an existing file" "$RC $(cat "$P/$W/ci.yml")" "0 # ours"
 b diff "$P" master "$W/ci.yml" "$GH/$W/ci.yml"
 if [[ "$RC" -eq 1 ]] && grep -q '^+    branches: \[master\]' <<<"$OUT"; then pass "diff shows a real difference, with the name in place"; else fail "diff: rc $RC"; fi
+b decline "$P" master "$W/ci.yml" "$GH/$W/ci.yml"
+b diff "$P" master "$W/ci.yml" "$GH/$W/ci.yml"
+expect "a no is remembered" "$RC $OUT" "0 declined: $W/ci.yml"
+b diff "$P" main "$W/ci.yml" "$GH/$W/ci.yml"
+expect "for this version and branch only" "$RC" 1
 b write "$P" master "$W/ci.yml" "$GH/$W/ci.yml"
 expect "write replaces it" "$RC $(grep -c 'branches: \[master\]' "$P/$W/ci.yml")" "0 2"
 ln -sf "$WORK/outside.yml" "$P/$W/codeql.yml"
@@ -213,6 +233,37 @@ jobs:
       - run: make pages
 YML
 silent "a workflow that has nothing to do with cpf" develop 0
+
+echo ""
+echo "=== check: filters ==="
+# filter <label> <branch> <covers|never|unknown>, the text below "on:" on stdin
+filter() {
+    { echo "on:"; cat; printf 'jobs:\n  base:\n    uses: ./.github/workflows/ci-base.yml\n'; } | wf ours.yml
+    b check "$P" "$2"
+    local got=covers
+    ! grep -q 'never starts' <<<"$OUT" || got=never
+    ! grep -q 'cannot tell' <<<"$OUT" || got=unknown
+    ! grep -q 'Every workflow' <<<"$OUT" || got+=" all"
+    expect "$1 ($2)" "$RC $got" "$([[ "$3" == covers ]] && echo "0 covers all" || echo "1 $3")"
+}
+filter "a name without a list" develop unknown <<<$'  push:\n    branches: main'
+filter "a list on the next line" develop unknown <<<$'  push:\n    branches:\n      [main]'
+filter "a list over several lines" develop unknown <<<$'  push:\n    branches: [\n      main]'
+filter "branches-ignore" develop unknown <<<$'  push:\n    branches-ignore: [develop]'
+filter "an event in braces" develop unknown <<<$'  push: {branches: [main]}\n  pull_request:'
+filter "an alias" develop unknown <<<$'  push:\n    branches: *names'
+filter "an event that is an alias" develop unknown <<<$'  push:\n    branches: [develop]\n  pull_request: *event'
+filter "* does not match a slash" team/main never <<<$'  push:\n    branches: ["*"]'
+filter "* matches a name" develop covers <<<$'  push:\n    branches: ["*"]'
+filter "** matches a slash" team/main covers <<<$'  push:\n    branches: ["**"]'
+filter "one that is taken away" develop never <<<$'  push:\n    branches: ["**", "!develop"]'
+filter "and added again" develop covers <<<$'  push:\n    branches: ["**", "!dev*", develop]'
+filter "a dot is a dot" 1x0 never <<<$'  push:\n    branches: [1.0]'
+filter "a class and a repetition" v12 covers <<<$'  push:\n    branches: ["v[0-9]+"]'
+filter "the same, no match" vx never <<<$'  push:\n    branches: ["v[0-9]+"]'
+filter "not a pattern" develop unknown <<<$'  push:\n    branches: ["v[0-9"]'
+filter "other keys of the event" develop covers <<<$'  push:\n    paths: [src/**]\n    branches: [develop]\n    tags:\n      - v1'
+filter "other events" develop covers <<<$'  schedule:\n    - cron: "0 1 * * 1"\n  pull_request:\n    branches: [develop]'
 
 echo ""
 echo "=== usage ==="

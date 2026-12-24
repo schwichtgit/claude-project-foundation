@@ -201,7 +201,6 @@ glab_bounded() { # <output file> <args...>
 glab_version() {
     local host="$1" v
     command -v glab >/dev/null 2>&1 || return 0
-    [[ -n "$TMP" ]] || TMP="$(mktemp -d)"
     # Fails without a request when glab is not signed in for this host.
     glab_bounded "$TMP/status" auth status --hostname "$host" || return 0
     glab_bounded "$TMP/version" api version --hostname "$host" || return 0
@@ -238,6 +237,8 @@ same_host() {
 resolve() {
     local write="$1" level version host known v
     LEVEL=safe
+    # Here, not in glab_version: that runs in a subshell of its own.
+    [[ -n "$TMP" ]] || TMP="$(mktemp -d)"
     if ! record_usable; then
         say "$RECORD is not a JSON object; fix or remove it. Using the safe level."
         return 3
@@ -315,8 +316,8 @@ resolve_several() {
         rec="$(other "$h")"
         if [[ "$h" == "$main" ]]; then
             further=""
-            rec=""
-            if same_host "$(field host)" "$h"; then rec="$(field version)"; fi
+            v="$(field version)"
+            if [[ -n "$v" ]] && same_host "$(field host)" "$h"; then rec="$v"; fi
         fi
         if [[ "$h" == gitlab.com ]]; then
             say "  gitlab.com always runs the newest version"
@@ -402,7 +403,8 @@ case "$CMD" in
         host="$(project_host "$(field host)")"
         further=""
         if [[ $# -eq 4 && "$4" != "$host" ]]; then
-            if ! grep -qxF -- "$4" <<<"$(project_hosts)"; then
+            # One under "others" may be there by mistake, as "none".
+            if ! grep -qxF -- "$4" <<<"$(project_hosts)" && [[ -z "$(other "$4")" ]]; then
                 say "no remote of this project is on \"$4\""
                 exit 2
             fi

@@ -167,6 +167,12 @@ mkdir -p "$WORK/sys" "$WORK/glab" "$WORK/home"
 for t in bash sh jq git grep sed tr cat mktemp rm mkdir sleep env dirname basename sort awk wc paste; do
     p="$(type -P "$t" 2>/dev/null)" && ln -sf "$p" "$WORK/sys/$t"
 done
+# Apple's mktemp -d ignores TMPDIR: a mktemp that makes everything in one place,
+# where a directory that is left over shows.
+mkdir -p "$WORK/temp"
+rm -f "$WORK/sys/mktemp"
+printf '#!/bin/sh\nexec "%s" "$@" "%s/tmp.XXXXXX"\n' "$(type -P mktemp)" "$WORK/temp" >"$WORK/sys/mktemp"
+chmod +x "$WORK/sys/mktemp"
 # The stub: signed in for the hosts in $WORK/hosts, one "host version" per
 # line. It logs its arguments and what it got from the environment.
 cat >"$WORK/glab/glab" <<STUB
@@ -371,6 +377,13 @@ lv plain detect "$P"
 expect "and is not asked about again" "$RC $OUT" "0 current"
 lv plain record "$P" 17.2 elsewhere.invalid
 expect "a host without a remote is refused" "$RC" 2
+lv plain record "$P" 14.2 git14.example.invalid
+expect "\"none\" was a mistake: the version replaces it" "$RC $OUT $(rec)" '0 safe {"others":{"git14.example.invalid":"14.2"}}'
+project mistake git@git14.example.invalid:g/p.git
+git -C "$P" remote add new git@gitlab.com:g/p.git
+lv plain record "$P" none git14.example.invalid
+lv plain record "$P" 14.2 git14.example.invalid
+expect "the same for the host of origin" "$RC $OUT" "0 safe"
 project pushurl git@gitlab.com:g/p.git
 git -C "$P" remote set-url --add --push origin git@gitlab.com:g/p.git
 git -C "$P" remote set-url --add --push origin git@git14.example.invalid:g/p.git
@@ -387,6 +400,7 @@ expect "glab was asked about these two only" "$(sed 's/.*--hostname //' "$WORK/g
 printf 'git.example.invalid 18.1.0\ngit14.example.invalid 16.10.2\n' >"$WORK/hosts"
 lv glab detect "$P"
 expect "after its upgrade: current" "$RC $OUT" "0 current"
+expect "no temporary directory is left" "$(ls "$WORK/temp")" ""
 project same https://git.example.invalid/g/p.git
 git -C "$P" remote add ssh git@git.example.invalid:g/p.git
 git -C "$P" remote add fork git@git.example.invalid:me/p.git

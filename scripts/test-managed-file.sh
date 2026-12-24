@@ -56,6 +56,56 @@ status_is() {
     fi
 }
 
+echo "=== review tier: asked once per version ==="
+P="$(new_project review)"
+T="$WORKDIR/template.yml"
+printf 'a:\n  b: 1\n' >"$T"
+F=.github/dependabot.yml
+review() { # <label> <expected exit code> <expected first line>
+    local rc=0 out
+    out="$(bash "$MF" review "$P" "$F" "$T" 2>&1)" || rc=$?
+    # Without the time in the header of a diff.
+    if [[ "$rc" -eq "$2" && "${out%%[$'\n\t']*}" == "$3" ]]; then pass "review: $1"; else fail "review: $1 (exit $rc): $out"; fi
+}
+review "a file the project does not have" 1 "missing: $F"
+bash "$MF" decline "$P" "$F" "$T" >/dev/null
+review "missing, and the answer was no" 0 "declined: $F"
+if [[ ! -e "$P/$F" && ! -e "$P/.cpf/pending" ]]; then pass "decline writes the record only"; else fail "decline wrote a file"; fi
+if [[ "$(bash "$MF" kept "$P" "$REPO_ROOT/.claude-plugin/scaffold")" == "No cpf file waits for a merge." ]]; then
+    pass "a declined file is no reminder to merge"
+else
+    fail "a declined file is listed as kept"
+fi
+printf 'a:\n  b: 2\n' >"$T"
+review "a new version is asked about" 1 "missing: $F"
+mkdir -p "$P/.github"
+cp "$T" "$P/$F"
+review "the same content" 0 ""
+printf 'a:\n  b: ours\n' >"$P/$F"
+review "an edited file" 1 "--- $P/$F"
+bash "$MF" decline "$P" "$F" "$T" >/dev/null
+review "and the answer was no" 0 "declined: $F"
+printf 'a:\n  b: 3\n' >"$T"
+review "until cpf changes it" 1 "--- $P/$F"
+# An accepted file in the style of a project with an indentation of four.
+mkdir -p "$P/node_modules/.bin"
+cat >"$P/node_modules/.bin/prettier" <<'EOF'
+#!/bin/sh
+case "$*" in *--stdin-filepath*.yml) exec sed 's/^  /    /' ;; esac
+exit 2
+EOF
+chmod +x "$P/node_modules/.bin/prettier"
+printf 'a:\n    b: 3\n' >"$P/$F"
+review "accepted, and formatted by the project's prettier" 0 ""
+printf 'a:\n    b: 3\n    c: 4\n' >"$P/$F"
+out="$(bash "$MF" review "$P" "$F" "$T")"
+if [[ "$(grep -c '^[-+][^-+]' <<<"$out")" -eq 1 ]]; then pass "review: the diff leaves the style out"; else fail "review: the diff has the style: $out"; fi
+F=.github/CODEOWNERS
+cp "$T" "$P/$F"
+echo "# ours" >>"$P/$F"
+review "a file prettier does not know" 1 "--- $P/$F"
+
+echo ""
 echo "=== fresh project: missing -> apply installs and seeds cache ==="
 P="$(new_project fresh)"
 status_is "fresh" "$P" "$WORKDIR/v1.yml" missing

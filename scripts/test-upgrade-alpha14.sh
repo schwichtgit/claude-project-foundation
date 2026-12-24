@@ -21,7 +21,10 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 #      other, with and without local edits
 #   4  plugin-only project (no .cpf/) on the bundled runtime
 #   5  git hooks reinstalled next to foreign post-checkout/post-merge
-#   6  a second upgrade changes nothing (run on hosts 1, 2, 3, 5)
+#   6  a second upgrade changes nothing (run on hosts 1, 2, 3, 5, 7)
+#   7  hosts with an edited pre-commit, kept and merged: the commit of the
+#      upgrade goes through the installed hook. One has a prettier style of
+#      its own: accepted files do not come back as a change
 #
 # Requires the release tags (git fetch --tags) and, for the verify
 # checks, node_modules (npm ci).
@@ -213,11 +216,13 @@ link_node() { ln -s "$REPO_ROOT/node_modules" "$1/node_modules"; }
 # scenario 5. The rest, in order. Two more answers come from variables:
 #   GL_ANSWER  the GitLab version the user names; empty: no answer
 #   MR_ANSWER  on_missing_runner: fail or warn; empty: no answer
+#   OV_ANSWER  a locally edited overwrite-tier file: keep or merge
 GL_ANSWER=""
 MR_ANSWER=warn
+OV_ANSWER=keep
 run_upgrade() {
     local host="$1" platform="$2" log="$3" review="$4" switch="$5"
-    local ver suffix path new legacy state skip_base="" active="" rel d rc
+    local ver suffix path new legacy state skip_base="" active="" rel d rc accepted=()
     : >"$log"
     # Step 5: migration guides not yet recorded as applied.
     while IFS= read -r ver; do
@@ -241,7 +246,8 @@ run_upgrade() {
             echo "gitlab level $GL_LEVEL answered" >>"$log"
         fi
     fi
-    # Step 9: overwrite tier; conflicts take the default answer, keep.
+    # Step 9: overwrite tier; conflicts take the default answer, keep, unless
+    # the scenario merges.
     while IFS= read -r path; do
         [[ "$path" == "$skip_base" ]] && continue
         new="$(src_of "$CPF" "$platform" "$path")" || continue
@@ -252,7 +258,7 @@ run_upgrade() {
         case "$state" in
             missing | current | clean | merged | unchanged) bash "$MF" apply "$host" "$path" "$new" >>"$log" ;;
             kept) ;;
-            modified | unknown | symlink | blocked) bash "$MF" keep "$host" "$path" "$new" >>"$log" ;;
+            modified | unknown | symlink | blocked) bash "$MF" "$OV_ANSWER" "$host" "$path" "$new" >>"$log" ;;
         esac
     done < <(jq -r '.tiers.overwrite[]' "$TIERS")
     # Step 9a: the switch to the mise base is offered, never applied
@@ -278,7 +284,12 @@ run_upgrade() {
         new="$(src_of "$CPF" "$platform" "$path")" || continue
         bash "$BRANCHES" diff "$host" "$branch" "$path" "$new" >/dev/null && continue
         echo "review $path differs" >>"$log"
-        [[ "$review" != accept ]] || bash "$BRANCHES" write "$host" "$branch" "$path" "$new" >>"$log"
+        if [[ "$review" == accept ]]; then
+            bash "$BRANCHES" write "$host" "$branch" "$path" "$new" >>"$log"
+            accepted+=("$path")
+        else
+            bash "$BRANCHES" decline "$host" "$branch" "$path" "$new" >>"$log"
+        fi
     done < <(jq -r '.tiers.review[]' "$TIERS")
     # Step 12: customizable tier, added only when missing.
     [[ -f "$host/.cpf/policy.json" ]] \
@@ -317,7 +328,10 @@ run_upgrade() {
         src_of "$CPF" jenkins "$path" >/dev/null && continue
         echo "deprecated $path" >>"$log"
     done < <(jq -r '.tiers.overwrite[], .tiers.review[]' "$TIERS")
-    # Step 16: .sh files executable.
+    # Step 16: the project's own prettier style, .sh files executable.
+    if [[ "${#accepted[@]}" -gt 0 && "$(bash "$CPF/lib/cpf-prettier-config.sh" find "$host")" != none ]]; then
+        bash "$CPF/lib/cpf-prettier-config.sh" format "$host" "${accepted[@]}" >>"$log"
+    fi
     find "$host" -name '*.sh' -not -path '*/.git/*' -not -path '*/node_modules/*' \
         -exec chmod +x {} +
     # Step 18: version tracking. Step 19: what still waits for a merge.
@@ -405,15 +419,18 @@ assert_idempotent() { # <label> <host> <platform> <review> <switch> [expected un
     host_sums "$host" >"$WORKDIR/$label.sum2"
     local states
     states="$(grep -E '^status ' "$log" | grep -vE ' (current|missing)$' || true)"
+    # What a merge leaves: the new version and the project's own lines.
+    [[ "$OV_ANSWER" != merge ]] || states="$(grep -v ' unchanged$' <<<"$states" || true)"
     local want="" p
     for p in "$@"; do want+="status $p kept"$'\n'; done
     if diff -q "$WORKDIR/$label.sum1" "$WORKDIR/$label.sum2" >/dev/null \
         && [[ "$states" == "${want%$'\n'}" ]] \
-        && ! grep -q '^status .* missing$' "$log"; then
+        && ! grep -qE '^(status .* missing|review .*)$' "$log"; then
         pass "$label: a second upgrade changes nothing and asks nothing"
     else
         fail "$label: second upgrade not idempotent"
         printf '%s\n' "$states" | indent
+        grep '^review ' "$log" | indent
         diff "$WORKDIR/$label.sum1" "$WORKDIR/$label.sum2" | head -10 | indent
     fi
 }
@@ -980,6 +997,62 @@ assert_idempotent s5 "$H5" github accept no
 
 }
 
+# =============================================================================
+scenario_7() {
+echo ""
+echo "=== 7. an edited pre-commit, kept and merged; a prettier style of its own ==="
+[[ "$HAVE_NODE" -eq 1 ]] || return 0
+local answer host log rc hook=.cpf/scripts/hooks/pre-commit
+for answer in keep merge; do
+    make_host "s7-$answer" github
+    host="$WORKDIR/hosts/s7-$answer"
+    log="$WORKDIR/logs/s7-$answer.log"
+    link_node "$host"
+    # Before the last line, "exit 0": it runs, and cpf changes nothing there.
+    { sed '$d' "$host/$hook"; printf 'echo "our own line"\nexit 0\n'; } >"$host/x"
+    cat "$host/x" >"$host/$hook" && rm "$host/x"
+    if [[ "$answer" == merge ]]; then
+        # As init sets it up: the overwrite-tier YAML file is excluded, the
+        # rest is in the project's style.
+        jq '.tabWidth = 4 | del(.overrides)' "$host/.prettierrc.json" >"$host/x" && mv "$host/x" "$host/.prettierrc.json"
+        jq '.hooks.prettier.exclude += [".github/workflows/ci-base.yml"]' "$host/.cpf/policy.json" >"$host/x" \
+            && mv "$host/x" "$host/.cpf/policy.json"
+        bash "$A14CPF/lib/cpf-generate-configs.sh" --project-dir "$host" >/dev/null 2>&1
+        (cd "$host" && git ls-files -z -- ':!.cpf/upstream-cache' | xargs -0 node_modules/.bin/prettier --log-level error --ignore-unknown --write)
+    fi
+    commit_all "$host" "chore: our own changes"
+    OV_ANSWER="$answer"
+    run_upgrade "$host" github "$log" accept no
+    if grep -qxF "status $hook modified" "$log" && grep -q 'our own line' "$host/$hook"; then
+        pass "s7 $answer: the edit is found and still there"
+    else
+        fail "s7 $answer: the edited hook"
+        grep -F "$hook" "$log" | indent
+    fi
+    rc=0
+    (cd "$host" && CLAUDE_PROJECT_DIR="$host" bash .cpf/scripts/install-hooks.sh && git add -A \
+        && git commit -m "chore: upgrade cpf") >"$log.commit" 2>&1 </dev/null || rc=$?
+    if [[ "$rc" -eq 0 ]] && grep -q 'our own line' "$log.commit"; then
+        pass "s7 $answer: the upgrade can be committed through the installed hook"
+    else
+        fail "s7 $answer: git commit (rc=$rc)"
+        tail -15 "$log.commit" | indent
+    fi
+    rc="$(verify_ci "$host" "$log.ci")"
+    if [[ "$rc" -eq 0 ]]; then
+        pass "s7 $answer: verify.sh --boundary ci passes"
+    else
+        fail "s7 $answer: verify.sh --boundary ci (rc=$rc)"
+        tail -15 "$log.ci" | indent
+    fi
+    if [[ "$answer" == keep ]]; then
+        assert_idempotent "s7-$answer" "$host" github accept no "$hook"
+    else
+        assert_idempotent "s7-$answer" "$host" github accept no
+    fi
+done
+}
+
 # The scenarios use separate hosts and log names: run them in parallel,
 # then print each one's output in order and count its results.
 { scenario_1; echo "END: scenario 1"; } >"$WORKDIR/logs/scenario-1.out" 2>&1 &
@@ -987,8 +1060,9 @@ assert_idempotent s5 "$H5" github accept no
 { scenario_3; echo "END: scenario 3"; } >"$WORKDIR/logs/scenario-3.out" 2>&1 &
 { scenario_4; echo "END: scenario 4"; } >"$WORKDIR/logs/scenario-4.out" 2>&1 &
 { scenario_5; echo "END: scenario 5"; } >"$WORKDIR/logs/scenario-5.out" 2>&1 &
+{ scenario_7; echo "END: scenario 7"; } >"$WORKDIR/logs/scenario-7.out" 2>&1 &
 wait
-for n in 1 2 3 4 5; do
+for n in 1 2 3 4 5 7; do
     cat "$WORKDIR/logs/scenario-$n.out"
     c="$(grep -c '^PASS: ' "$WORKDIR/logs/scenario-$n.out")"
     PASSED=$((PASSED + c))

@@ -561,8 +561,12 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     (`cpf-runtime-trusted` in the shared git dir): the automatic
     toolchain triggers (those three hooks and the session hook) run the
     runtime only when the checked-out copy matches, so a fetched branch
-    cannot get its own runtime run by a checkout. Relay what the script
-    reports.
+    cannot get its own runtime run by a checkout. The script also copies
+    `cpf-trigger.sh` into the shared git dir. With it, and with git alone,
+    the three hooks sync only a trusted branch: every commit that is not on
+    the default branch was made in this repository or synced here before.
+    For any other branch they print one line with `pins.sh ensure`, which
+    the user runs after a look at the branch. Relay what the script reports.
 
 14. **Doctor check:** Validate the prerequisites:
 
@@ -1104,7 +1108,13 @@ host).
      When it says `merge: possible`, ask "<path> has local changes.
      [merge/keep/replace] (default keep)", else "[keep/replace] (default
      keep)". Say that replace discards the project's own changes, and name
-     them. On merge:
+     them. For `pre-commit` recommend merge, and say what keep means: step 17
+     installs the kept file, so every commit goes on running the old hook.
+     Its older secret rules can refuse a file that cpf's checks accept, the
+     upgrade commit included, and a hook from alpha.13 or older runs its own
+     linter calls instead of `.cpf/runtime/`. When merge is not possible,
+     offer to put the project's lines into the new version by hand, before
+     the upgrade is committed. On merge:
 
      ```bash
      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" merge "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
@@ -1200,8 +1210,10 @@ host).
    `default: image:` for the whole pipeline; it no longer does, since GitLab
    rejects a project file with an `image:` beside it. Unless the
    project has just switched to the mise base, run this before step 9
-   replaces the default base (status `clean`, or `modified` and the user
-   wants it merged or replaced):
+   changes the default base: status `clean`, or `modified`, `unknown` or
+   `symlink` when the user wants it merged or replaced. Run it too before
+   anybody merges a kept base by hand; afterwards the old image can no longer
+   be read from it.
 
    ```bash
    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" image-diff "${CLAUDE_PROJECT_DIR}"
@@ -1234,9 +1246,11 @@ host).
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" check "${CLAUDE_PROJECT_DIR}" "<default branch>"
     ```
 
-    Exit 1 means that a workflow never starts for that branch: pull
-    requests to it are not checked at all. Relay each line and offer to
-    change the branch name in that file; do not change it without a yes.
+    Exit 1 means that there is something to look at; relay each line.
+    "never starts": pull requests to that branch are not checked at all.
+    Offer to change the branch name in that file; do not change it without a
+    yes. "cannot tell": the script does not read that kind of filter. Read
+    the `on:` block of the file yourself and say what you find.
 
     10a. **Jenkinsfile (ADR-008).** It is handled like a file of step 9,
     with `<path>` `Jenkinsfile` and `<src>` `jenkins`, because the project
@@ -1247,11 +1261,22 @@ host).
       says it is possible, else `keep`. Never offer replace: it would
       delete the project's stages.
 
-    10b. **Generic review flow.** For every other review-tier entry that
-    differs from the plugin version, show the diff and ask "Accept this
-    change? [y/n]". Skip files that are identical. For the workflows with a
-    branch name (init step 7) compare and write with the default branch in
-    place, or the template's `main` would show up as a change every time:
+    10b. **Generic review flow.** Compare every other review-tier entry with
+    the commands below. The output says what to do:
+    - nothing, or `declined:`: ask nothing. The file is up to date, also
+      when only the project's prettier style differs, or the user has said
+      no to this version before.
+    - `missing:`: the project has no such file; it may have been deleted on
+      purpose. Ask once "Add <path>? [y/N] (default no)".
+    - a diff: show it and ask "Accept this change? [y/n]".
+
+    On yes, write the file. On no, and for `missing:` also without an answer,
+    run the `decline` command: the question comes back only when cpf changes
+    the file. The record is in `.cpf/kept-files.txt`.
+
+    For the workflows with a branch name (init step 7) compare and write with
+    the default branch in place, or the template's `main` would show up as a
+    change every time:
 
     ```bash
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" diff "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
@@ -1261,10 +1286,18 @@ host).
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" write "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
     ```
 
-    For the other files:
+    ```bash
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" decline "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
+    ```
+
+    For the other files (copy the template on yes):
 
     ```bash
-    diff -u "${CLAUDE_PROJECT_DIR}/<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" review "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
+    ```
+
+    ```bash
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" decline "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
     ```
 
 11. **Skip tier:** Do nothing for files in the "skip" list.
@@ -1361,8 +1394,10 @@ host).
 17. **Re-run install-hooks.sh** to copy the current
     `.cpf/scripts/hooks/` sources into `.git/hooks/` (it chains hooks
     other tools installed instead of overwriting them, and records the
-    upgraded `.cpf/runtime/` as trusted; exit 3 with a hook manager means
-    the same as in init step 13), then ask for the toolchain state:
+    upgraded `.cpf/runtime/` as trusted, with the `cpf-trigger.sh` that
+    decides which branches sync by themselves; init step 13 explains both
+    and what exit 3 with a hook manager means). Then ask for the toolchain
+    state:
 
     ```bash
     cd "${CLAUDE_PROJECT_DIR}" && bash .cpf/scripts/install-hooks.sh
