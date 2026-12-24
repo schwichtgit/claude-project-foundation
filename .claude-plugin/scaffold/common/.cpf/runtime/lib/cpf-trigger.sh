@@ -17,14 +17,20 @@
 #   git rev-list HEAD --not <default branch> <commits synced before>
 # was made in this repository (at most 200 commits).
 #
-# Default branch: what the symbolic ref origin/HEAD names, and the local
-# branch of that name. Without origin/HEAD there is none. (A pushed branch
-# named HEAD can create a plain origin/HEAD; and where file names ignore
-# case, one named Main writes over main: _cpf_tr_ref_ok.)
+# Default branch: what the symbolic ref origin/HEAD names (of the only remote,
+# when none is called origin). Not the local branch of that name: anything
+# can have been merged there. Without origin/HEAD there is none. (A pushed
+# branch named HEAD can create a plain origin/HEAD; and where file names
+# ignore case, one named Main writes over main: _cpf_tr_ref_ok.)
 #
 # Synced before: <shared git dir>/cpf-toolchain-synced, one commit per line:
-# the HEAD of every `pins.sh ensure` somebody ran, and of every automatic
-# sync, which this file had found trusted.
+# the HEAD of every `pins.sh ensure` somebody ran, and those this file found
+# trusted: of every automatic sync, and after a rebase or fast-forward, whose
+# proof goes away with the worktree or branch it was made in.
+#
+# A checkout inside another one (.claude/worktrees/<name>): uv, yarn, pnpm and
+# others also read configuration from the directories above. So the outer
+# HEAD must be trusted too, and those files there must not be changed.
 #
 # Made here: the reflogs in the shared git dir say so (HEAD of every
 # checkout, and the local branches). Pushing changes neither reflogs nor
@@ -130,7 +136,8 @@ cpf_trigger_checkout() { # <dir>
 # Is <ref> there, under exactly this name? Where file names ignore case, the
 # file of a fetched "Main" is the one git reads for "main". Either its name
 # shows that, or, when it wrote over the file of "main", the reflog: an entry
-# that creates the ref a second time.
+# that creates the ref a second time (a fetch says "storing head" there, and
+# "fast-forward" or "forced-update" for a branch it knows).
 _cpf_tr_ref_ok() { # <ref>
     git show-ref --verify -q "$1" 2>/dev/null || return 1
     [[ "$CPF_TR_COMMON/HEAD" -ef "$CPF_TR_COMMON/head" ]] || return 0
@@ -140,7 +147,7 @@ _cpf_tr_ref_ok() { # <ref>
     fi
     # As it came with the clone.
     [[ -f "$CPF_TR_COMMON/logs/$1" ]] || return 0
-    awk 'NR > 1 && /^0+ / { bad = 1 } END { exit bad }' "$CPF_TR_COMMON/logs/$1"
+    awk 'NR > 1 && (/^0+ / || /: storing head$/) { bad = 1 } END { exit bad }' "$CPF_TR_COMMON/logs/$1"
 }
 
 # What the reflogs prove, one line each:
@@ -176,7 +183,9 @@ _cpf_tr_proofs() {
             }
             next
         }
-        act ~ /^(merge|pull)( |$)/ && rest ~ /^Merge made by / { print "made", new; next }
+        # Not in a rebase step ("pull --rebase (pick): <subject>"): there the
+        # rest is the subject of a commit.
+        step == "" && !rebasing && act ~ /^(merge|pull)( |$)/ && rest ~ /^Merge made by / { print "made", new; next }
         rebasing {
             if (step ~ /^(pick|reword|edit|squash|fixup|continue|merge)$/ || act ~ /^commit( \([a-z-]+\))?$/ \
                 || (act ~ /^(cherry-pick|revert)$/ && rest != "fast-forward")) copy[++n] = new
@@ -189,20 +198,26 @@ _cpf_tr_proofs() {
 
 # Return 0 when CPF_TR_HEAD is trusted, else 1 with CPF_TR_WHY.
 cpf_trigger_trusted() {
-    local def ref c list proofs graph have tips more hint="" n base=()
+    local def remote=origin c list proofs graph have tips more hint="" n base=()
     CPF_TR_WHY=""
-    def="$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)" || def=""
-    if [[ "$def" == refs/remotes/origin/?* ]]; then
-        for ref in "$def" "refs/heads/${def#refs/remotes/origin/}"; do
-            _cpf_tr_ref_ok "$ref" && base+=("^$ref")
-        done
-    elif [[ -n "$(git config remote.origin.url 2>/dev/null)" ]]; then
-        hint=" (the default branch is not known here: git remote set-head origin --auto)"
+    if [[ -z "$(git config remote.origin.url 2>/dev/null)" ]]; then
+        remote="$(git remote 2>/dev/null)" || remote=""
+        [[ "$remote" != *$'\n'* ]] || remote=""
+    fi
+    if [[ -n "$remote" ]]; then
+        def="$(git symbolic-ref -q "refs/remotes/$remote/HEAD" 2>/dev/null)" || def=""
+        if [[ "$def" != "refs/remotes/$remote/"?* ]]; then
+            hint=" (the default branch is not known here: git remote set-head $remote --auto)"
+        elif _cpf_tr_ref_ok "$def"; then
+            base+=("^$def")
+        else
+            hint=" (${def#refs/remotes/} is missing, or a branch whose name differs only in case wrote over it)"
+        fi
     fi
     if [[ -f "$CPF_TR_COMMON/cpf-toolchain-synced" ]]; then
         while IFS= read -r c; do
             [[ "$c" =~ ^[0-9a-f]{40,64}$ ]] && base+=("^$c")
-        done < <(tail -n 100 "$CPF_TR_COMMON/cpf-toolchain-synced")
+        done < <(tail -n 200 "$CPF_TR_COMMON/cpf-toolchain-synced")
     fi
     CPF_TR_WHY="git cannot list its commits"
     list="$(git rev-list --ignore-missing --max-count=201 "$CPF_TR_HEAD" ${base[@]+"${base[@]}"} 2>/dev/null)" || return 1
@@ -289,6 +304,45 @@ cpf_trigger_trusted() {
     return 1
 }
 
+# Keep the proof that <commit> is trusted.
+_cpf_tr_keep() { # <commit>
+    local file="$CPF_TR_COMMON/cpf-toolchain-synced"
+    grep -qxF -- "$1" "$file" 2>/dev/null || printf '%s\n' "$1" >>"$file" 2>/dev/null || true
+}
+
+# What package managers read from the directories above a project.
+_CPF_TR_OUTER_FILES=(package.json .npmrc pnpm-workspace.yaml .pnpmfile.cjs .yarnrc .yarnrc.yml yarn.lock pnpm-lock.yaml
+    bunfig.toml pyproject.toml uv.toml uv.lock .python-version .python-versions .venv '.yarn/**' .corepack.env
+    'mise*.toml' '.mise*.toml' .tool-versions)
+
+# Return 0 when no other checkout is around this one, or each is trusted, else
+# 1 with CPF_TR_WHY.
+_cpf_tr_outer_ok() {
+    local dir="$CPF_TR_TOP" top why head="$CPF_TR_HEAD" common="$CPF_TR_COMMON"
+    for _ in 1 2 3 4 5 6 7 8; do
+        dir="${dir%/*}"
+        [[ -n "$dir" ]] || return 0
+        top="$(git -C "$dir" rev-parse --path-format=absolute --show-toplevel 2>/dev/null)" || return 0
+        [[ -n "$top" ]] || return 0
+        why="$(
+            cpf_trigger_checkout "$top" || { echo "git cannot read it"; exit 0; }
+            # The same commit of the same repository has been decided.
+            if [[ "$CPF_TR_HEAD" != "$head" || ! "$CPF_TR_COMMON" -ef "$common" ]]; then
+                cpf_trigger_trusted || { echo "$CPF_TR_WHY"; exit 0; }
+            fi
+            out="$(git status --porcelain --untracked-files=all --ignore-submodules=all \
+                -- "${_CPF_TR_OUTER_FILES[@]/#/:(top,glob)}" 2>/dev/null)" || out="?"
+            [[ -z "$out" ]] || echo "it has uncommitted changes to files that package managers read"
+        )"
+        if [[ -n "$why" ]]; then
+            CPF_TR_WHY="the checkout around this one ($top) is not trusted: $why"
+            return 1
+        fi
+        dir="$top"
+    done
+    return 0
+}
+
 # Does this checkout hold changes that no commit has? An error counts. The
 # clean filters of the git config do not run: a file they changed counts too.
 _cpf_tr_dirty() {
@@ -373,7 +427,7 @@ cpf_trigger_project() { # <new|switch|session> <project root> <record> <suffix> 
     [[ -f "$5/pins.sh" && -f "$5/lib/cpf-toolchain.sh" ]] || return 0
     if [[ -z "$CPF_TR_TRUSTED" ]]; then
         CPF_TR_TRUSTED=yes
-        cpf_trigger_trusted || CPF_TR_TRUSTED=no
+        { cpf_trigger_trusted && _cpf_tr_outer_ok; } || CPF_TR_TRUSTED=no
     fi
     if [[ "$CPF_TR_TRUSTED" == yes ]]; then
         if [[ -n "$3" ]] && ! _cpf_tr_runtime_ok "$root" "$3"; then
@@ -408,6 +462,8 @@ cpf_trigger_git_hook() { # <hook file> <event> <the arguments of the hook>
         post-rewrite) [[ "${1:-}" == rebase ]] || return 0 ;;
     esac
     cpf_trigger_checkout . || return 0
+    # A rebase, a fast-forward: see "Synced before".
+    [[ "$event" == post-checkout ]] || ! cpf_trigger_trusted || _cpf_tr_keep "$CPF_TR_HEAD"
     # After a rebase its state files may still exist.
     [[ "$event" != post-rewrite ]] && _cpf_tr_busy && return 0
     if [[ "$event" == post-checkout && "${1:-}" =~ ^0+$ ]]; then

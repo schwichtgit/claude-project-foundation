@@ -1018,7 +1018,7 @@ new_server() { # <name>: sets SERVER, THEIRS, MINE
 trusted() { # <dir>: sets GOT (yes or no) and WHY
     # shellcheck disable=SC2016
     WHY="$(cd "$1" && bash -c '. "$1/lib/cpf-trigger.sh"; cpf_trigger_env && cpf_trigger_checkout . || exit 9
-        cpf_trigger_trusted && echo yes || echo "$CPF_TR_WHY"' _ "$RUNTIME_SRC" 2>&1)"
+        cpf_trigger_trusted && _cpf_tr_outer_ok && echo yes || echo "$CPF_TR_WHY"' _ "$RUNTIME_SRC" 2>&1)"
     if [[ "$WHY" == yes ]]; then GOT=yes; else GOT=no; fi
 }
 # on <branch> [start]: a fresh branch in MINE
@@ -1182,6 +1182,55 @@ if grep -q 'git remote set-head origin --auto' <<<"$WHY"; then
 else
     fail "unknown default branch: $WHY"
 fi
+# A pushed commit whose subject reads like a merge, copied by a rebase.
+new_server pr
+quiet git -C "$THEIRS" switch -C evil2 main
+put "$THEIRS" e2 "Merge made by the 'ort' strategy."
+quiet git -C "$THEIRS" push origin evil2
+quiet git -C "$THEIRS" switch main
+put "$THEIRS" m2 "feat: main moves"
+quiet git -C "$THEIRS" push origin main
+git -C "$MINE" fetch -q
+for how in "pull --rebase origin main" "rebase origin/main" "pull --rebase=merges origin main"; do
+    on pr1 origin/evil2
+    # shellcheck disable=SC2086
+    GIT_CONFIG_GLOBAL=/dev/null quiet git -C "$MINE" $how
+    is no "a commit titled 'Merge made by', after git $how"
+done
+# The local default branch: what was merged there is not trusted by its name.
+quiet git -C "$MINE" switch main
+quiet git -C "$MINE" merge --ff-only origin/main
+is yes "main after a pull"
+put "$MINE" own "feat: own work on main"
+is yes "own work on main"
+quiet git -C "$MINE" merge --no-edit origin/evil2
+is no "main with a foreign branch merged"
+quiet git -C "$MINE" worktree add --detach "$WORK/pr-wt" main
+trusted "$WORK/pr-wt"
+expect "and a worktree of it: not trusted" "$GOT" no
+# A worktree inside a checkout: tools read configuration from the outer one.
+quiet git -C "$MINE" switch -C outer origin/evil2
+quiet git -C "$MINE" worktree add --detach "$MINE/.claude/worktrees/w" origin/main
+trusted "$MINE/.claude/worktrees/w"
+expect "main inside a checkout of a foreign branch: not trusted" "$GOT" no
+if grep -q 'the checkout around this one' <<<"$WHY"; then pass "and says why"; else fail "outer checkout: $WHY"; fi
+quiet git -C "$MINE" switch -C outer origin/main
+echo work >"$MINE/base.txt"
+echo new >"$MINE/notes.txt"
+trusted "$MINE/.claude/worktrees/w"
+expect "inside a trusted one with ordinary work in progress: trusted" "$GOT" yes
+echo '[tool.uv.workspace]' >"$MINE/pyproject.toml"
+trusted "$MINE/.claude/worktrees/w"
+expect "with a changed pyproject.toml above: not trusted" "$GOT" no
+rm "$MINE/pyproject.toml" "$MINE/notes.txt"
+quiet git -C "$MINE" checkout -- base.txt
+# Another name for the only remote.
+git clone -q -o upstream "$SERVER" "$WORK/pr-up"
+quiet git -C "$WORK/pr-up" switch -c f
+put "$WORK/pr-up" u "feat: u"
+trusted "$WORK/pr-up"
+expect "a remote that is not called origin: trusted" "$GOT" yes
+
 # Where file names ignore case, a pushed "Main" is written into the file of
 # "main".
 new_server cs
@@ -1193,7 +1242,21 @@ if [[ "$MINE/.git/HEAD" -ef "$MINE/.git/head" ]]; then
     evil="$(git -C "$THEIRS" rev-parse evil)"
     on c1 origin/evil
     is no "(control: before the fetch of Main)"
-    # As the fetch does it, without a server that keeps both names.
+    git -C "$MINE" worktree add -q --detach "$WORK/cs-real" origin/main
+    # A real fetch: the server has both names in one packed file.
+    git clone -q "$SERVER" "$WORK/cs-mine2"
+    put "$THEIRS" n2 "feat: n2"
+    quiet git -C "$THEIRS" push origin main
+    git -C "$WORK/cs-mine2" fetch -q
+    git -C "$SERVER" pack-refs --all
+    awk -v e="$evil" '{ print } $2 == "refs/heads/evil" { print e, "refs/heads/Main" }' "$SERVER/packed-refs" \
+        | awk '/^#/ { print; next } { print $2, $1 }' | LC_ALL=C sort -k 1,1 \
+        | awk '/^#/ { print; next } { print $2, $1 }' >"$WORK/packed" && cp "$WORK/packed" "$SERVER/packed-refs"
+    git -C "$WORK/cs-mine2" fetch -q
+    quiet git -C "$WORK/cs-mine2" checkout -q --detach "$evil"
+    trusted "$WORK/cs-mine2"
+    expect "a real fetch of Main ($(git -C "$WORK/cs-mine2" rev-parse --short origin/main)): not trusted" "$GOT" no
+    # The same by hand, for a git that reports it in another way.
     quiet git -C "$MINE" update-ref -m "fetch: storing head" refs/remotes/origin/Main "$evil" ""
     [[ "$(git -C "$MINE" rev-parse origin/main)" == "$evil" ]] \
         || { echo "$evil" >"$MINE/.git/refs/remotes/origin/main"
