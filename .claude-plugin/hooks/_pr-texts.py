@@ -8,6 +8,7 @@ that `gh pr create`, `gh pr new` or `gh pr edit` would send:
   title.N   a title that is known in full (number.N: the PR number, for
             `gh pr edit 12`)
   body.N    a body, or the known part of a title
+  parsed    empty, written last: this script ran to its end
 
 The command is parsed the way a shell reads it: quotes, line
 continuations, comments, heredocs, $( ), backticks, pipes and
@@ -1154,6 +1155,7 @@ def main():
         if number:
             with open(os.path.join(work, "number.%d" % n), "w") as f:
                 f.write(number)
+    open(os.path.join(work, "parsed"), "w").close()
 
 
 if __name__ == "__main__":

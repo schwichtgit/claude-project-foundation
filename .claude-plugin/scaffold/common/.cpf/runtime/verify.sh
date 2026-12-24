@@ -888,7 +888,7 @@ _cpf_repo_top() {
 # repository, or its user-wide one? Sets _CPF_OUTSIDE. Kept for the run.
 _CPF_OUTSIDE_KNOWN=$'\001'
 _cpf_outside_config() {
-    local tool="$1" dir f user="${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}" key=$'\001'"$1="
+    local tool="$1" key=$'\001'"$1="
     if [[ "$_CPF_OUTSIDE_KNOWN" == *"$key"* ]]; then
         _CPF_OUTSIDE="${_CPF_OUTSIDE_KNOWN#*"$key"}"
         _CPF_OUTSIDE="${_CPF_OUTSIDE%%$'\001'*}"
@@ -897,23 +897,7 @@ _cpf_outside_config() {
     fi
     _CPF_CONFIG=""
     _cpf_repo_top
-    dir="$_CPF_REPO_TOP"
-    while [[ -n "$dir" ]]; do
-        dir="${dir%/*}"
-        ! _cpf_has_config "$tool" "$dir" || break
-    done
-    if [[ -z "$_CPF_CONFIG" ]]; then
-        case "$tool" in
-            shellcheck) set -- "${HOME:-/nonexistent}/.shellcheckrc" "$user/shellcheckrc" ;;
-            ruff) set -- "$user"/ruff/{ruff,.ruff,pyproject}.toml "${HOME:-/nonexistent}/Library/Application Support/ruff"/{ruff,.ruff,pyproject}.toml ;;
-            black) set -- "$user/black" ;;
-            golangci) set -- "${HOME:-/nonexistent}"/.golangci.{yml,yaml,toml,json} ;;
-            *) set -- ;;
-        esac
-        for f in "$@"; do
-            [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; break; }
-        done
-    fi
+    _cpf_config_outside "$tool" "$_CPF_REPO_TOP" || true
     _CPF_OUTSIDE="$_CPF_CONFIG"
     _CPF_OUTSIDE_KNOWN+="$tool=$_CPF_OUTSIDE"$'\001'
     [[ -n "$_CPF_OUTSIDE" ]]
@@ -941,7 +925,7 @@ _cpf_inside_config() {
 # Where a configuration outside the repository would apply, the files that
 # none inside covers run on their own, with the tool's defaults.
 _cpf_capture_linter() {
-    local tool="$1" dir="$2" list="$3" f at last="" inside=1 rc=0 out="" bar=()
+    local tool="$1" dir="$2" list="$3" f at last="" inside=1 rc=0 out=""
     shift 3
     if ! _cpf_outside_config "$tool"; then
         _cpf_capture_files "$dir" "$list" "$@"
@@ -963,12 +947,8 @@ _cpf_capture_linter() {
             printf '%s\0' "$f" >>"$list.outside"
         fi
     done <"$list"
-    case "$tool" in
-        prettier) printf '{}\n' >"$_CPF_TMP/empty.json" && bar=(--config "$_CPF_TMP/empty.json") ;;
-        shellcheck) bar=(--norc) ;;
-        ruff) bar=(--isolated) ;;
-        black) : >"$_CPF_TMP/empty.toml" && bar=(--config "$_CPF_TMP/empty.toml") ;;
-    esac
+    at="$CPF_LINT_ROOT/$dir"
+    _cpf_neutral_args "$tool" "${at%/.}" "$CPF_LINT_ROOT"
     _CPF_RC=0
     _CPF_OUT=""
     if [[ -s "$list.inside" ]]; then
@@ -977,7 +957,7 @@ _cpf_capture_linter() {
         out="$_CPF_OUT"
     fi
     if [[ -s "$list.outside" ]]; then
-        _cpf_capture_files "$dir" "$list.outside" "$@" "${bar[@]}"
+        _cpf_capture_files "$dir" "$list.outside" "$@" "${CPF_NEUTRAL[@]}"
         [[ "$rc" -ne 0 ]] || rc="$_CPF_RC"
         out+="${out:+$'\n'}$_CPF_OUT"
     fi
@@ -1132,15 +1112,6 @@ cpf_pyproject_skip_list() {
 _cpf_opted_out() {
     [[ -f "$1/pyproject.toml" && "$(<"$1/pyproject.toml")" == *tool.cpf.hooks* ]] || return 1
     grep -Fxq -- "$2" <<<"$(cpf_pyproject_skip_list "$1")"
-}
-
-# Return 0 if the given pyproject.toml has the `[tool.<name>]` section.
-cpf_pyproject_has_section() {
-    local svc_dir="$1" section="$2"
-    local pyproject="$svc_dir/pyproject.toml"
-    # Without a process for most: a repository can hold hundreds of services.
-    [[ -f "$pyproject" && "$(<"$pyproject")" == *"[tool.$section"* ]] || return 1
-    grep -qE "^\[tool\.${section}(\..*)?\]" "$pyproject"
 }
 
 # Resolve the runner for <tool> in <svc_dir>. Sets the global
@@ -2268,7 +2239,9 @@ _cpf_black_walk() {
     shift 2
     own="$(_cpf_black_include "$d" "$@")" || own=""
     if _cpf_outside_config black && ! _cpf_inside_config black "$CPF_LINT_ROOT/$d"; then
-        bar=(--config "$_CPF_TMP/empty.toml")
+        tail="$CPF_LINT_ROOT/$d"
+        _cpf_neutral_args black "${tail%/.}" "$CPF_LINT_ROOT"
+        bar=("${CPF_NEUTRAL[@]}")
     fi
     tail="$(cd "$PROJECT_ROOT" && git rev-parse --show-prefix 2>/dev/null)" || tail=""
     [[ "$d" == "." ]] || tail="$tail$d/"

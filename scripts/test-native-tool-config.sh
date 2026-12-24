@@ -215,6 +215,7 @@ echo "=== 5. severity=warning -> exit 0 with WARNING ==="
 FIX="$(new_fixture sevwarn)"
 write_policy "$FIX" '{
   "hooks": {
+    "prettier": { "include": ["**/*.md"] },
     "post-edit": { "severity": "warning" }
   }
 }'
@@ -247,6 +248,7 @@ echo "=== 6. severity=error -> exit 2 ==="
 FIX="$(new_fixture severr)"
 write_policy "$FIX" '{
   "hooks": {
+    "prettier": { "include": ["**/*.md"] },
     "post-edit": { "severity": "error" }
   }
 }'

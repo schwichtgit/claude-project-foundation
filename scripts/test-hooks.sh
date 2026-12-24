@@ -566,7 +566,7 @@ check "post-edit on a relative path ends" 0 relative_edit
 # Prettier formats a YAML file, but not a package manager's lockfile.
 LOCKS="$FMT/locks"
 mkdir -p "$LOCKS/.cpf" "$LOCKS/sub" "$LOCKS/node_modules/.bin"
-printf '{"hooks":{}}\n' >"$LOCKS/.cpf/policy.json"
+printf '{"hooks":{"prettier":{"include":["**/*.yaml","**/*.json"]}}}\n' >"$LOCKS/.cpf/policy.json"
 printf '{"devDependencies":{"prettier":"3"}}\n' >"$LOCKS/package.json"
 cp "$FMT/bin/gofmt" "$LOCKS/node_modules/.bin/prettier"
 printf 'node_modules\n' >"$LOCKS/.gitignore"
@@ -598,6 +598,59 @@ check "config above the repository: defaults" 0 test "$(args_for_app)" = "--conf
 printf '{"tabWidth":4}\n' >"$LOCKS/.prettierrc"
 check "config of the repository: used" 0 test "$(args_for_app)" = "--write $LOCKS/app.yaml"
 rm "$FMT/.prettierrc"
+# The nearest installed prettier: a workspace package has none of its own.
+mkdir -p "$LOCKS/web/src"
+echo '{"name":"web"}' >"$LOCKS/web/package.json"
+echo '{"a":1}' >"$LOCKS/web/src/a.json"
+args_for() { # <file> [<PATH prefix>]
+    : >"$FMT_LOG"
+    (cd "$LOCKS" && printf '{"tool_input":{"file_path":"%s"}}' "$LOCKS/$1" \
+        | PATH="${2:+$2:}$PATH" CLAUDE_PROJECT_DIR="$LOCKS" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
+    cat "$FMT_LOG"
+}
+check "workspace package: the root's prettier" 0 test "$(args_for web/src/a.json)" = "--write $LOCKS/web/src/a.json"
+# cpf's own files stay as shipped, also those of a project below this one.
+for f in .cpf/upstream-cache/a.json .cpf/scripts/b.json app/.cpf/runtime/c.json; do
+    mkdir -p "$LOCKS/${f%/*}"
+    echo '{"a":1}' >"$LOCKS/$f"
+    check "not formatted: $f" 0 test -z "$(args_for "$f")"
+done
+check "the project's .cpf/policy.json is formatted" 0 test "$(args_for .cpf/policy.json)" = "--write $LOCKS/.cpf/policy.json"
+# A jq that does not run first on PATH: the policy and package.json still count.
+mkdir "$FMT/badjq"
+printf '#!/bin/sh\nexit 126\n' >"$FMT/badjq/jq"
+chmod +x "$FMT/badjq/jq"
+echo x >"$LOCKS/a.ts"
+rm "$LOCKS/.prettierrc"
+printf '{"tabWidth":8}\n' >"$FMT/.prettierrc"
+printf '{"devDependencies":{"prettier":"3"},"prettier":{"tabWidth":5}}\n' >"$LOCKS/package.json"
+check "broken jq: package.json's prettier config counts" 0 test "$(args_for app.yaml "$FMT/badjq")" = "--write $LOCKS/app.yaml"
+check "broken jq: the policy counts" 0 test -z "$(args_for a.ts "$FMT/badjq")"
+printf '{"hooks":{}}\n' >"$LOCKS/.cpf/policy.json"
+check "a policy without a prettier include formats nothing" 0 test -z "$(args_for app.yaml)"
+rm "$FMT/.prettierrc"
+# ruff and black: the project's settings, and the oldest Python it supports.
+PYP="$FMT/py"
+mkdir -p "$PYP/.venv/bin" "$PYP/svc" "$FMT/xdg/ruff"
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$FMT_LOG"\n' >"$PYP/.venv/bin/ruff"
+chmod +x "$PYP/.venv/bin/ruff"
+git -C "$PYP" init -q -b feat
+echo .venv >"$PYP/.gitignore"
+echo 'x = 1' >"$PYP/svc/a.py"
+py_args() {
+    : >"$FMT_LOG"
+    (cd "$PYP" && printf '{"tool_input":{"file_path":"%s"}}' "$PYP/svc/a.py" \
+        | HOME="$FMT/nohome" XDG_CONFIG_HOME="$FMT/xdg" CLAUDE_PROJECT_DIR="$PYP" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
+    head -n 1 "$FMT_LOG"
+}
+printf '[project]\nrequires-python = ">=3.8"\n[tool.ruff]\nline-length = 60\n' >"$PYP/pyproject.toml"
+echo 'line-length = 40' >"$FMT/xdg/ruff/ruff.toml"
+check "[tool.ruff] of the project is used" 0 test "$(py_args)" = "format --force-exclude $PYP/svc/a.py"
+printf '[project]\nrequires-python = ">=3.8"\n' >"$PYP/pyproject.toml"
+check "user-wide ruff config: defaults, requires-python kept" 0 test "$(py_args)" = "format --isolated --target-version py38 --force-exclude $PYP/svc/a.py"
+rm "$FMT/xdg/ruff/ruff.toml"
+check "no config anywhere: no extra arguments" 0 test "$(py_args)" = "format --force-exclude $PYP/svc/a.py"
 
 # The formatters work on what the checks work on. This prettier reads
 # .prettierignore from its working directory, as the real one does.

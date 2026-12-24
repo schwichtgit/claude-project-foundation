@@ -138,6 +138,54 @@ for v in "TOKEN=\"\$GITHUB_TOKEN\"" "$kw: \"\${DB_PASSWORD}\""; do
 done
 
 echo ""
+echo "=== credential assignments: names with numbers, and random values ==="
+# The first word of each line is the name the value is assigned to: T, S, K
+# and W stand for token, secret, key and password, so that no line of this
+# file is a finding itself.
+tk="tok""en" sc="sec""ret" ky="ke""y"
+# scan_case <found|clean> <name> <value>
+scan_case() {
+    local want="$1" line="$2 = \"$3\"" rc=0
+    # From variables: bash 3.2 keeps quotes in a replacement.
+    line="${line//T/$tk}"
+    line="${line//S/$sc}"
+    line="${line//K/$ky}"
+    line="${line//W/$kw}"
+    # shellcheck disable=SC2016  # expands in the inner shell
+    bash -c 'source "$1"; cpf_secret_scan >/dev/null' _ "$RUNTIME_SRC/lib/cpf-secrets.sh" <<<"$line" || rc=$?
+    if [[ "$want $rc" == "found 0" || "$want $rc" == "clean 1" ]]; then
+        pass "$want: $2 $3"
+    else
+        fail "$want: $2 $3 (scan exit $rc)"
+    fi
+}
+while read -r want name value; do
+    scan_case "$want" "$name" "$value"
+done <<'CASES'
+clean T test-T-12345
+clean T T-1234567890
+clean T my-T-1234
+clean api_K test-api-K-12345
+clean S test-S-12345
+clean S_K fake-S-K-0001
+clean S tls-S-2024
+clean S backup-S-2024-01-15
+clean T S-T-2024
+clean S db-S-prod-eu-west-1a
+clean api_K rsa-4096-K
+clean api_K es256-K-1
+clean T T-count-128k
+clean T Ts.color.blue500
+found W W-2024
+found W summer-W-12345
+found T T-84930217584930
+found T T-9f8d7f6g5h4j3k2l
+found api_K K-4821-7730
+found S S-4a-7f-3c-9d-1b
+found T T-550e8400-e29b-41d4-a716-446655440000
+CASES
+
+echo ""
 echo "=== YAML that cannot be checked (no PyYAML) fails ==="
 R="$(new_repo yaml)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"

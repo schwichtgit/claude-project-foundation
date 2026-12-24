@@ -15,7 +15,8 @@
 #   - format_file formats what the checks check: files of the project, and
 #     for each tool those its include and exclude lists select. Others are
 #     left alone without a word: files outside the project (notes, /tmp,
-#     another repository), symlinks, node_modules/, and what git ignores.
+#     another repository), symlinks, node_modules/, cpf's own files in .cpf/,
+#     and what git ignores.
 #   - Formatters run from the project root, as in verify.sh: prettier reads
 #     .prettierignore and .gitignore from its working directory.
 #   - Globs use bash `[[ == pattern ]]` semantics. The helper normalizes
@@ -31,6 +32,17 @@ find_prettier_root() {
     local git_root
     # The file's own checkout, not the shell's: in a worktree they differ.
     git_root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo "")
+    # The nearest installed copy, as in the checks: a workspace package has
+    # none of its own.
+    local up="$dir"
+    while [[ -n "$up" ]]; do
+        if [[ -f "$up/package.json" && -x "$up/node_modules/.bin/prettier" ]]; then
+            echo "$up"
+            return 0
+        fi
+        [[ -n "$git_root" && "$up" != "$git_root" ]] || break
+        up="${up%/*}"
+    done
     while [[ "$dir" != "/" ]]; do
         if [[ -f "$dir/package.json" ]]; then
             echo "$dir"
@@ -168,6 +180,8 @@ _cpf_project_file() {
     _CPF_REL="${dir%/}/${1##*/}"
     _CPF_REL="${_CPF_REL#"${_CPF_ROOT%/}"/}"
     case "/$_CPF_REL" in */node_modules/* | */.git/* | /.cpf/runtime/*) return 1 ;; esac
+    # cpf's own files in a project; an older runtime does not have the rule.
+    ! declare -F cpf_own_file >/dev/null || ! CPF_PROJECT_ROOT="$_CPF_ROOT" cpf_own_file "$_CPF_REL" || return 1
     ! git -C "$_CPF_ROOT" check-ignore -q -- "./$_CPF_REL" 2>/dev/null
 }
 
@@ -181,6 +195,27 @@ _cpf_run_tool() (
         "$@" 2>/dev/null
     fi
 )
+
+# Which files a formatter may touch is in the policy: without a jq that runs
+# (a mise or asdf shim can exist and fail), nothing is formatted. Another copy
+# on PATH that runs is used instead.
+_CPF_JQ_CHECKED=""
+_cpf_policy_readable() {
+    local bin
+    [[ -f "$_CPF_ROOT/.cpf/policy.json" || -f "$_CPF_ROOT/package.json" ]] || return 0
+    if [[ -z "$_CPF_JQ_CHECKED" ]]; then
+        _CPF_JQ_CHECKED=yes
+        if [[ "$(jq -n 1 2>/dev/null)" != 1 ]]; then
+            if bin="$(cpf_working_tool jq)"; then
+                _CPF_JQ_BIN="$bin"
+                jq() { "$_CPF_JQ_BIN" "$@"; }
+            else
+                _CPF_JQ_CHECKED=no
+            fi
+        fi
+    fi
+    [[ "$_CPF_JQ_CHECKED" == yes ]]
+}
 
 # _cpf_neutral <tool> <file>: CPF_NEUTRAL for it; empty with an older project
 # runtime, which does not have the rule.
@@ -203,6 +238,10 @@ format_file() {
     local _CPF_ROOT="" _CPF_REL=""
     _cpf_project_file "$file_path" || return 0
     file_path="${_CPF_ROOT%/}/$_CPF_REL"
+    if ! _cpf_policy_readable; then
+        echo "cpf: no working jq to read .cpf/policy.json; $_CPF_REL not formatted" >&2
+        return 0
+    fi
 
     local ext="${file_path##*.}"
     local rc=0
@@ -216,6 +255,10 @@ format_file() {
             if declare -F cpf_tool_skips_lockfile >/dev/null \
                 && cpf_tool_skips_lockfile prettier "$file_path"; then
                 return 0
+            fi
+            # A policy without an include for prettier has it turned off.
+            if [[ -f "$_CPF_ROOT/.cpf/policy.json" ]]; then
+                _cpf_matches_policy_list prettier include "$_CPF_REL" || return 0
             fi
             _cpf_in_scope prettier "$_CPF_REL" || return 0
             if [[ "$ext" == "md" ]] \

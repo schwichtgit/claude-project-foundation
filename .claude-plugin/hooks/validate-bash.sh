@@ -18,7 +18,8 @@ set -euo pipefail
 #     backticks run.
 #   - Text handed to something that runs it is parsed as a command line:
 #     sh/bash/zsh/dash/ksh -c, eval, trap, ssh host "...", su -c, watch,
-#     git submodule foreach, tmux new and send-keys, a heredoc, here-string
+#     git submodule foreach, tmux new and send-keys (Enter and C-m end a
+#     line), npx -c, npm exec -c, a heredoc, here-string
 #     or echo/printf fed to a shell or to ssh, also from ( ), { }, $( ) or
 #     <( ).
 #   - Wrappers are looked through: sudo doas env command exec nohup time
@@ -34,7 +35,9 @@ set -euo pipefail
 #              literal `cd` counts, also for sh -c (cd / && rm -rf *).
 #   find       -exec rm {} and -delete from such a directory, when no test
 #              but -type f, -type d and depth narrows the choice; also as
-#              find ~ | xargs rm. A path that cannot be known ($DIR) passes.
+#              find ~ | xargs rm, also with sort, uniq, tac or cat between
+#              them; with xargs -I{} only for {} itself, not for {}/name.
+#              A path that cannot be known ($DIR) passes.
 #   git push   -f, --force, a short cluster with f (-uf), +refspec,
 #              --mirror; deleting main, master, trunk or develop on the
 #              remote (--delete, -d, :main). Allowed: --force-with-lease,
@@ -74,7 +77,10 @@ set -euo pipefail
 # A parser can also fall out of step and back in again, and end balanced. So
 # a line that starts inside "${ }" is judged as a command as well: that is
 # what such a parser shows, and commit messages, heredocs, grep patterns and
-# PR texts are not written there.
+# PR texts are not written there. The price: where bash reads a quoted text
+# as part of an expansion, a line in it that starts with a dangerous command
+# blocks although zsh takes it as data. That needs an apostrophe in a
+# default, as in "${1:-it's}", on both sides of the text.
 #
 # Limits (not seen, by design):
 #   - deliberate obfuscation; abbreviated git options (--forc);
@@ -87,11 +93,19 @@ set -euo pipefail
 #   - scripts, including one written by a heredoc and run later;
 #   - code in other languages (python -c, node -e, a python heredoc), and
 #     curl piped into those, into pwsh, or into xargs sh -c;
-#   - wrappers missing from the tables (retry, npx, cross-env, at, cron);
+#   - wrappers missing from the tables (retry, npx without -c, cross-env,
+#     at, cron);
+#   - tmux commands after the first (tmux new -d \; send-keys ...), tmux
+#     run-shell, screen -X stuff;
+#   - names that pass through any other filter (find ~ | grep x | xargs rm),
+#     which is taken to choose some of them;
 #   - a heredoc or echo that feeds a group whose shell reads it;
 #   - short loops of zsh (for x (a b) cmd), and an unclosed $( inside
 #     "${ }", which only bash 3.2 accepts.
 # A container is judged like the host.
+# Size: the awk of macOS gives up on some 2000 or more quotes in "${ }" that
+# the shells read differently ("${y//'"'/}"); that is an internal error
+# and blocks.
 #
 # Failure policy:
 #   - Input without a command is allowed: there is nothing to judge.
@@ -149,8 +163,11 @@ END {
         gsub(/\\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]/, "?", s)
     }
     gsub(/\003/, "\"", s)
-    gsub(/\002/, "\\\\", s)
-    print "." s
+    # Not with gsub, which gives two backslashes in most awks.
+    n = split(s, q, "[\002]")
+    printf ".%s", q[1]
+    for (i = 2; i <= n; i++) printf "%s", "\\" q[i]
+    print ""
 }'
 }
 
@@ -609,8 +626,18 @@ function shell_body(h,    s) {
     gsub(/\\\n/, "", s)
     gsub(/\\[$]/, "$", s)
     gsub(/\\`/, "`", s)
-    gsub(/\001/, "\\\\", s)
-    return s
+    return backslashes(s)
+}
+# s with a backslash for each \001. Not with gsub: how many backslashes a
+# replacement gives depends on the awk.
+function backslashes(s,    n, i, q, b) {
+    n = split(s, q, "[\001]")
+    s = ""; b = q[1]
+    for (i = 2; i <= n; i++) {
+        b = b "\\" q[i]
+        if (length(b) > 4096) { s = s b; b = "" }
+    }
+    return s b
 }
 function dispatch(h,    i) {
     if (HRUN[h]) { enqueue_at(shell_body(h), "sh", HC[h]); return }
@@ -759,7 +786,8 @@ function endcmd(f,    h, d) {
     }
     CO[f] = TEXT != "" ? TEXT : (NAME in FILTER) ? ET[f] : ""
     if (TEXT != "" && CO[f] == TEXT && PC[f] == "") GTN[f]++
-    PV[f] = VOUT
+    # sort and the like pass all names on; grep and head choose some.
+    PV[f] = VOUT || (PV[f] && NAME ~ /^(sort|uniq|tac|cat)$/ && (A[f, N[f]] == NAME || A[f, N[f]] ~ /^-./))
     if (FETCH) { PF[f] = 1; LF[f] = 1; if (D[f]) KF[f, D[f]] = 1 }
     if (TEXT != "") ET[f] = TEXT
     if (NAME == "cat" && N[f] == 1 && !RO[f] && NH >= PH[f] && HU[NH] == PU[f]) HO[f] = NH
@@ -932,13 +960,38 @@ function skip(b, f, i, e) {
     }
     return i
 }
-# Does the first word that is a -c style option have a value to run?
+# Does the first word that is a -c style option have a value to run, in the
+# next word or after "="?
 # Runs it and returns 1.
-function run_option(f, i, e, re) {
-    for (; i < e; i++) if (A[f, i] ~ re) {
-        enqueue(A[f, i + 1], "sh")
-        SHELL = reads_stdin(A[f, i + 1])
+function run_option(f, i, e, re,    x, o) {
+    for (; i <= e; i++) {
+        x = o = A[f, i]
+        if (sub(/^--[a-z]+=/, "", x)) sub(/=.*/, "", o); else x = A[f, i + 1]
+        if (o !~ re || (o == A[f, i] && i == e)) continue
+        enqueue(x, "sh")
+        SHELL = reads_stdin(x)
         return 1
+    }
+    return 0
+}
+# What -I (or -i, --replace) among the options i..e of xargs replaces.
+function replaced(f, i, e,    x, r) {
+    for (; i <= e; i++) {
+        x = A[f, i]
+        if (sub(/^-[0oprtx]*I/, "", x)) r = x != "" ? x : A[f, ++i]
+        else if (sub(/^(-[0prtx]*i|--replace=?)/, "", x)) r = x != "" ? x : "{}"
+    }
+    return r
+}
+# Is one of the words i..e the replaced name r itself, in a vital directory
+# or with only wildcards after it? Not {}/name, a file below it.
+function whole_name(f, i, e, r,    p, n) {
+    for (; i <= e; i++) {
+        p = A[f, i]; sub(/(\/+[.]?)+$/, "", p)
+        p = bare(p); n = length(p) - length(r)
+        if (n < 0 || substr(p, n + 1) != r) continue
+        p = substr(p, 1, n)
+        if (p ~ /^(\.?\/+)?$/ || vital(canon(p, AL[f, i]))) return 1
     }
     return 0
 }
@@ -978,9 +1031,10 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
             continue
         }
         if (ty == "xargs") {
-            NAME = ""
-            cmd(f, skip(b, f, i + 1, e), e, 0); SHELL = 0
-            if (PV[f] && (NAME in TYPE) && TYPE[NAME] == "rm") hit("Destructive rm command targeting root, home, or a system directory")
+            NAME = ""; j = skip(b, f, i + 1, e)
+            x = replaced(f, i + 1, j - 1)
+            cmd(f, j, e, 0); SHELL = 0
+            if (PV[f] && (NAME in TYPE) && TYPE[NAME] == "rm" && (x == "" || whole_name(f, j, e, x))) hit("Destructive rm command targeting root, home, or a system directory")
             return
         }
         if (ty == "ls") {
@@ -992,7 +1046,10 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
             # new-session and the like run a command, send-keys types one.
             i = skip(b, f, i + 1, e)
             if (i > e || A[f, i] !~ /^(new(-session|-window|w)?|split-window|splitw|respawn-(pane|window)|send(-keys)?)$/) return
-            enqueue(join(f, skip("tmux new", f, i + 1, e), e), "sh")
+            if (A[f, i] !~ /^send/) { enqueue(join(f, skip("tmux new", f, i + 1, e), e), "sh"); return }
+            # The keys that end a line, between the texts of several lines.
+            for (j = skip("tmux send", f, i + 1, e); j <= e; j++) if (A[f, j] ~ /^(Enter|KPEnter|C-[mj]|\^[MJ])$/) A[f, j] = "\n"
+            enqueue(join(f, skip("tmux send", f, i + 1, e), e), "sh")
             return
         }
         if (ty == "join") {
@@ -1024,6 +1081,12 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
             else if (k == "--") return
             else i = skip(b, f, j + 1, e) + k
             continue
+        }
+        if (ty == "npx") {
+            # Only -c among the options of npx itself: see "Limits".
+            j = skip(b, f, i + 1, e) - 1
+            run_option(f, i + 1, j < e ? j : e, "^(-c|--call)$")
+            return
         }
         if (ty == "nix") {
             for (j = i + 1; j <= e; j++) if (A[f, j] ~ /^(-c|--command)$/) break
@@ -1429,7 +1492,7 @@ BEGIN {
     types("join", "watch parallel")
     types("optc", "su runuser script flock nix-shell")
     types("runner", "mise uv poetry pipenv bundle npm pnpm op doppler direnv aws-vault chamber")
-    types("nix", "nix")
+    types("nix", "nix"); types("npx", "npx")
     types("kubectl", "kubectl oc")
     types("docker", "docker podman nerdctl docker-compose podman-compose")
     types("find", "find gfind")
@@ -1465,6 +1528,8 @@ BEGIN {
     OA["screen"] = " -S -c -e -h -p -s -t -T "
     OA["tmux"] = " -c -f -L -S -T "
     OA["tmux new"] = " -c -e -F -f -l -n -p -s -t -x -y -N "
+    OA["tmux send"] = " -c -N -t "
+    OA["npx"] = " -c -p -w --call --package --workspace "
     OA["caffeinate"] = " -t -w "
     OA["strace"] = " -e -o -p -s -u -P "
     OA["xargs"] = " -I -n -L -P -s -E -d -a -J -R -S --max-args --max-procs --max-lines --max-chars --delimiter --arg-file "

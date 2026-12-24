@@ -17,7 +17,7 @@
 # names. Found: values with a digit or a symbol, and a single lower-case
 # word of 12 or more letters. Not found, by design: weaker passwords that
 # read like words ("required", "correct-horse"), a value that repeats the
-# name among words and version numbers ("api-token-v2", but not
+# name among words and numbers ("api-token-v2", "test-token-12345", but not
 # "token-9f8d7f6g5h4j3k2l"), values without quotes, and names that are not
 # in the list below. A name that goes on after the word (tokenizer,
 # secretName, tokenAddress) is not in it.
@@ -117,7 +117,9 @@ _cpf_secret_kind() {
         }
         # Is what is left of v without the name wordy as well? Also
         # AWSSecret, V1Volume, oauth2Access, "v2" and imdsv2session.
-        function rest_wordy(v, name,    i, n, w, p) {
+        # Except for passwords, one part may be a longer number, a size or
+        # a zone: test-token-12345, es256-key-1, eu-west-1a.
+        function rest_wordy(v, name,    i, n, w, p, odd) {
             n = split(v, w, /[]._|:\/,+ #(){}[-]+/)
             for (i = 1; i <= n; i++) {
                 while ((p = index(tolower(w[i]), name)) > 0)
@@ -125,7 +127,10 @@ _cpf_secret_kind() {
                 if (w[i] ~ /^[a-z]+$/ && length(w[i]) >= 16) return 0
                 if (w[i] !~ /^([A-Za-z][0-9])?[a-z?]*[0-9]?([A-Z]*[A-Z][a-z?][a-z?]+)*([A-Z][a-z])?[A-Z?]*$/ \
                     && w[i] !~ /^([A-Za-z]+[0-9][0-9]?|[a-z][a-z][a-z]+[0-9][a-z][a-z][a-z]+)$/ \
-                    && !(n > 1 && w[i] ~ /^[0-9][0-9]?[0-9]?$/)) return 0
+                    && !(n > 1 && w[i] ~ /^[0-9][0-9]?[0-9]?$/)) {
+                    if (name ~ /^passw/ || n == 1 || length(w[i]) > 10 || odd++) return 0
+                    if (w[i] !~ /^([0-9]+|[0-9][0-9]?[0-9]?[0-9]?[a-z]|[a-z][a-z]+[0-9][0-9]?[0-9]?[0-9]?)$/) return 0
+                }
             }
             return 1
         }

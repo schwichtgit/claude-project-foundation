@@ -73,19 +73,32 @@ _cpf_git_top() {
     [[ -n "$CPF_GIT_TOP" && "$_CPF_NEAR/" == "$CPF_GIT_TOP"/* ]] || _CPF_NEAR=""
 }
 
+# Return 0 if the given pyproject.toml has the `[tool.<name>]` section.
+cpf_pyproject_has_section() {
+    local svc_dir="$1" section="$2"
+    local pyproject="$svc_dir/pyproject.toml"
+    # Without a process for most: a repository can hold hundreds of services.
+    [[ -f "$pyproject" && "$(<"$pyproject")" == *"[tool.$section"* ]] || return 1
+    grep -qE "^\[tool\.${section}(\..*)?\]" "$pyproject"
+}
+
 # Which configuration files a linter searches for in the parents of a file.
 # _cpf_has_config <tool> <dir>: is there one in <dir>? The first is enough.
 _cpf_has_config() {
-    local tool="$1" at="$2" f
+    local tool="$1" at="$2" f rc
     case "$tool" in
         prettier)
             for f in "$at"/.prettierrc "$at"/.prettierrc.* "$at"/prettier.config.*; do
                 [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
             done
             for f in "$at/package.json" "$at/package.yaml"; do
-                if [[ -f "$f" ]] && grep -qE '^[[:space:]{]*"?prettier"?[[:space:]]*:' "$f"; then
+                if [[ -f "$f" ]] && grep -qE '^prettier[[:space:]]*:|"prettier"[[:space:]]*:' "$f"; then
                     # Not the version in the dependencies.
-                    if [[ "$f" == *.yaml ]] || jq -e 'has("prettier")' "$f" >/dev/null 2>&1; then
+                    # Only jq's own "no" (1) is one: a jq that does not run
+                    # must not make a config disappear.
+                    rc=0
+                    [[ "$f" == *.yaml ]] || jq -e 'has("prettier")' "$f" >/dev/null 2>&1 || rc=$?
+                    if [[ "$rc" -ne 1 ]]; then
                         _CPF_CONFIG="$f"
                         return 0
                     fi
@@ -120,27 +133,72 @@ _cpf_has_config() {
     return 1
 }
 
-# cpf_neutral_config <tool> <file> <project>: sets CPF_NEUTRAL to the arguments that make
-# a formatter use its defaults, when no configuration between the file and the
-# top of its repository applies to it (of the project, outside a repository).
-# A configuration above that, or a user-wide one, does not count, as in
-# verify.sh.
+# _cpf_config_outside <tool> <top>: is there one the tool would find above
+# <top>, or its user-wide one? Sets _CPF_CONFIG.
+_cpf_config_outside() {
+    local tool="$1" dir="$2" f home="${HOME:-/nonexistent}" user
+    user="${XDG_CONFIG_HOME:-$home/.config}"
+    while [[ -n "$dir" ]]; do
+        dir="${dir%/*}"
+        ! _cpf_has_config "$tool" "$dir" || return 0
+    done
+    case "$tool" in
+        shellcheck) set -- "$home/.shellcheckrc" "$user/shellcheckrc" ;;
+        ruff) set -- "$user"/ruff/{ruff,.ruff,pyproject}.toml "$home/Library/Application Support/ruff"/{ruff,.ruff,pyproject}.toml ;;
+        black) set -- "$user/black" ;;
+        golangci) set -- "$home"/.golangci.{yml,yaml,toml,json} ;;
+        *) set -- ;;
+    esac
+    for f in "$@"; do
+        [[ ! -f "$f" ]] || { _CPF_CONFIG="$f"; return 0; }
+    done
+    return 1
+}
+
+# _cpf_neutral_args <tool> <dir> <top>: sets CPF_NEUTRAL to the arguments that
+# make a tool use its defaults instead of a configuration outside <top>. ruff
+# and black still take the oldest Python from the project's requires-python,
+# which they otherwise read themselves.
 CPF_NEUTRAL=()
+_cpf_neutral_args() {
+    local dir="$2" text re='requires-python[[:space:]]*=[[:space:]]*["'"'"'][^"'"'"']*(>=|==|~=)[[:space:]]*3\.([0-9]+)'
+    CPF_NEUTRAL=()
+    case "$1" in
+        prettier) CPF_NEUTRAL=(--config /dev/null) ;;
+        shellcheck) CPF_NEUTRAL=(--norc) ;;
+        ruff) CPF_NEUTRAL=(--isolated) ;;
+        black) CPF_NEUTRAL=(--config /dev/null) ;;
+        *) return 0 ;;
+    esac
+    [[ "$1" == ruff || "$1" == black ]] || return 0
+    while :; do
+        if [[ -f "$dir/pyproject.toml" ]]; then
+            text="$(<"$dir/pyproject.toml")"
+            [[ ! "$text" =~ $re ]] || CPF_NEUTRAL+=(--target-version "py3${BASH_REMATCH[2]}")
+            return 0
+        fi
+        [[ "$dir" == "$3"/* ]] || return 0
+        dir="${dir%/*}"
+    done
+}
+
+# cpf_neutral_config <tool> <file> <project>: CPF_NEUTRAL for a formatter, as
+# in verify.sh: empty, unless no configuration between the file and the top of
+# its repository applies to it (of the project, outside a repository) and one
+# outside would.
 cpf_neutral_config() {
-    local tool="$1" dir _CPF_CONFIG="" CPF_GIT_TOP="" _CPF_NEAR=""
+    local tool="$1" dir at _CPF_CONFIG="" CPF_GIT_TOP="" _CPF_NEAR=""
     CPF_NEUTRAL=()
     dir="$(CDPATH='' cd -P "$(dirname -- "$2")" 2>/dev/null && pwd -P)" || return 0
     _cpf_git_top "$dir"
     [[ -n "$CPF_GIT_TOP" ]] || CPF_GIT_TOP="$(CDPATH='' cd -P "$3" && pwd -P)" || return 0
+    at="$dir"
     while :; do
-        ! _cpf_has_config "$tool" "$dir" || return 0
-        [[ "$dir" == "$CPF_GIT_TOP"/* ]] || break
-        dir="${dir%/*}"
+        ! _cpf_has_config "$tool" "$at" || return 0
+        [[ "$at" == "$CPF_GIT_TOP"/* ]] || break
+        at="${at%/*}"
     done
-    case "$tool" in
-        prettier | black) CPF_NEUTRAL=(--config /dev/null) ;;
-        ruff) CPF_NEUTRAL=(--isolated) ;;
-    esac
+    ! _cpf_config_outside "$tool" "$CPF_GIT_TOP" || _cpf_neutral_args "$tool" "$dir" "$CPF_GIT_TOP"
 }
 
 # cpf_find_project [dir] [session] [script dir]: the one rule for which project a command
@@ -364,7 +422,7 @@ cpf_candidate_files() {
         [[ "$prefix" != "$err" ]] || prefix=""
         [[ -z "$CPF_CHANGES_FILE" ]] || printf '%s\0' "$prefix" >&3
         if [[ "$mode" == "--staged" ]]; then
-            git -c diff.relative=false diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff | _cpf_raw_diff_files index
+            git -c diff.relative=false diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff | _cpf_raw_diff_files "$prefix" index
             exit
         fi
         if [[ "$mode" == "--index" ]]; then
@@ -375,7 +433,7 @@ cpf_candidate_files() {
         fi
         if [[ "$mode" == "--changed" ]]; then
             if git -c diff.relative=false diff HEAD --raw -z --no-abbrev --no-renames --no-ext-diff --ignore-submodules=all \
-                | _cpf_raw_diff_files; then
+                | _cpf_raw_diff_files "$prefix"; then
                 git ls-files -z --others --exclude-standard \
                     | while IFS= read -r -d '' f; do
                         [[ -z "$CPF_CHANGES_FILE" ]] || printf 'A%s\0' "$prefix$f" >&3
@@ -404,17 +462,17 @@ cpf_candidate_files() {
 # For cpf_candidate_files: read `git diff --raw -z`, print the regular files
 # the project has after the change, and log every entry (CPF_CHANGES_FILE).
 # An entry: ":<old mode> <new mode> <old sha> <new sha> <status>" NUL path NUL.
-# <index>: judge a file by its mode in the index, not by what is on disk.
-# $prefix of its caller is the project's path in the repository; changes
-# outside the project are only logged.
+# <prefix> [index]. <prefix> is the project's path in the repository; changes
+# outside the project are only logged. index: judge a file by its mode in the
+# index, not by what is on disk.
 _cpf_raw_diff_files() {
-    local meta f
+    local prefix="$1" meta f
     while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
         [[ -z "$CPF_CHANGES_FILE" ]] || printf '%s%s\0' "${meta##* }" "$f" >&3
         [[ "$f" == "$prefix"* ]] || continue
         f="${f#"$prefix"}"
         case "${meta##* }" in [ACMT]) ;; *) continue ;; esac
-        if [[ "${1:-}" == "index" ]]; then
+        if [[ "${2:-}" == "index" ]]; then
             meta="${meta#* }"
             [[ "$meta" == 100* ]] || continue
         elif [[ -L "$f" || ! -f "$f" ]]; then
@@ -444,7 +502,8 @@ _cpf_in_git_checkout() {
 # a policy, .cpf/shellcheck-excludes.txt supplies the excludes.
 #   cpf_tool_files <tool> <mode> [default-include...]
 # Returns 1 when the files cannot be listed (git's message is on stderr).
-# Lockfiles are left out, see cpf_tool_skips_lockfile.
+# cpf's own files and lockfiles are left out, see cpf_own_file and
+# cpf_tool_skips_lockfile.
 cpf_tool_files() {
     local tool="$1" mode="$2"
     shift 2
@@ -484,9 +543,7 @@ cpf_tool_files() {
     local f hit
     while IFS= read -r -d '' f; do
         [[ -n "$f" ]] || return 1
-        # The projected runtime is cpf's code, managed by upgrade; the
-        # project cannot fix findings in it, so it is never in scope.
-        [[ "$f" == .cpf/runtime/* ]] && continue
+        [[ "$f" == *.cpf/* ]] && cpf_own_file "$f" && continue
         hit=0
         if [[ "${#suffixes[@]}" -gt 0 ]]; then
             for g in "${suffixes[@]}"; do
@@ -507,6 +564,26 @@ cpf_tool_files() {
         cpf_tool_skips_lockfile "$tool" "$f" && continue
         printf '%s\0' "$f"
     done < <(cpf_candidate_files "$mode" || printf '\0')
+}
+
+# Return 0 for a file cpf owns in a project (project-relative path), of the
+# project itself or of one below it: the runtime, the scripts, their baselines
+# and the versions waiting for a merge. No check and no formatter touches
+# them, whatever the policy says: the project cannot fix a finding there, and
+# a formatted copy would count as edited. Upgrade and doctor report local
+# edits. .cpf/policy.json and the rest of .cpf/ are the project's.
+# Where .cpf/runtime is a link to the files (the repository cpf is developed
+# in), they are the project's own source.
+cpf_own_file() {
+    local dir
+    case "/$1" in
+        */.cpf/runtime/* | */.cpf/scripts/* | */.cpf/upstream-cache/* | */.cpf/pending/*) ;;
+        *) return 1 ;;
+    esac
+    [[ "$1" != .cpf/* ]] || return 0
+    dir="/$1"
+    dir="$CPF_PROJECT_ROOT${dir%%/.cpf/*}/.cpf/runtime"
+    [[ ! "$CPF_PROJECT_ROOT/.cpf/runtime" -ef "$dir" ]]
 }
 
 # Return 0 for a lockfile a package manager writes, which <tool> must not

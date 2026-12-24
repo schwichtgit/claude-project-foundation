@@ -15,6 +15,9 @@
 #       Runs the project's installed prettier on files cpf has just
 #       written, so that they pass the project's own check. Without an
 #       installed prettier it names the files and changes nothing.
+#   cpf-prettier-config.sh print <project_dir> <relpath> <file>
+#       Prints <file> as that prettier would format it at <relpath>. Exit 1,
+#       without a message, when it cannot.
 
 set -euo pipefail
 
@@ -65,8 +68,31 @@ cpf_prettier_find() {
     echo none
 }
 
+# The project's installed prettier, or an empty line.
+cpf_prettier_bin() {
+    local dir="$1" root f
+    root="$(jq -r '.node.root // "."' "$dir/.cpf/policy.json" 2>/dev/null || echo .)"
+    for f in "$dir/$root/node_modules/.bin/prettier" "$dir/node_modules/.bin/prettier"; do
+        if [[ -x "$f" ]]; then
+            printf '%s/prettier\n' "$(cd -P "$(dirname "$f")" && pwd -P)"
+            return 0
+        fi
+    done
+    echo
+}
+
+cpf_prettier_print() {
+    local dir="$1" rel="$2" file="$3" bin
+    cpf_path_in_project "$dir" "$rel" || return 1
+    bin="$(cpf_prettier_bin "$dir")"
+    [[ -n "$bin" ]] || return 1
+    file="$(cd -P "$(dirname "$file")" && pwd -P)/$(basename "$file")"
+    cpf_neutral_config prettier "$dir/$rel" "$dir"
+    (cd "$dir" && "$bin" ${CPF_NEUTRAL[@]+"${CPF_NEUTRAL[@]}"} --stdin-filepath "$rel" <"$file") 2>/dev/null || return 1
+}
+
 cpf_prettier_format() {
-    local dir="$1" root bin="" f files=()
+    local dir="$1" bin f files=()
     shift
     for f in "$@"; do
         if ! cpf_path_in_project "$dir" "$f" || [[ -L "$dir/$f" ]]; then
@@ -76,16 +102,12 @@ cpf_prettier_format() {
         [[ -f "$dir/$f" ]] && files+=("$f")
     done
     [[ "${#files[@]}" -gt 0 ]] || return 0
-    root="$(jq -r '.node.root // "."' "$dir/.cpf/policy.json" 2>/dev/null || echo .)"
-    for f in "$dir/$root/node_modules/.bin/prettier" "$dir/node_modules/.bin/prettier"; do
-        if [[ -z "$bin" && -x "$f" ]]; then bin="$f"; fi
-    done
+    bin="$(cpf_prettier_bin "$dir")"
     if [[ -z "$bin" ]]; then
         echo "prettier is not installed in this project. After installing it, format:"
         printf '  %s\n' "${files[@]}"
         return 0
     fi
-    bin="$(cd -P "$(dirname "$bin")" && pwd -P)/prettier"
     # File by file: whether a config of the repository applies can differ.
     for f in "${files[@]}"; do
         cpf_neutral_config prettier "$dir/$f" "$dir"
@@ -94,7 +116,7 @@ cpf_prettier_format() {
 }
 
 usage() {
-    echo "usage: cpf-prettier-config.sh find <project_dir> | format <project_dir> <relpath>..." >&2
+    echo "usage: cpf-prettier-config.sh find <project_dir> | format <project_dir> <relpath>... | print <project_dir> <relpath> <file>" >&2
     exit 2
 }
 
@@ -106,6 +128,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
     case "$CMD" in
         find) [[ $# -eq 1 ]] || usage; cpf_prettier_find "$1" ;;
         format) [[ $# -ge 2 ]] || usage; cpf_prettier_format "$@" ;;
+        print) [[ $# -eq 3 && -f "$3" ]] || usage; cpf_prettier_print "$@" ;;
         *) usage ;;
     esac
 fi

@@ -435,6 +435,31 @@ else
     pass "emoji are found when python3 does not run"
 fi
 
+# A python3 that does nothing and reports success finds no title either:
+# another copy, or the whole text, is checked. A mention stays a mention.
+# silent_python <expected exit> <label> <PATH> <command>
+silent_python() {
+    local rc=0
+    jq -n --arg c "$4" '{tool_input: {command: $c}}' >"$WORKDIR/silent.json"
+    (cd "$REPO" && PATH="$3" bash "$PR_HOOK" <"$WORKDIR/silent.json") >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq "$1" ]]; then pass "$2"; else fail "$2 (exit $rc)"; fi
+}
+SILENT="$WORKDIR/silent"
+mkdir -p "$SILENT"
+printf '#!/bin/sh\nexit 0\n' >"$SILENT/python3"
+chmod +x "$SILENT/python3"
+# Every tool but a python3 that works.
+ONLY="$WORKDIR/only"
+mkdir -p "$ONLY"
+for tool in awk bash basename cat cp dirname env git grep head jq mktemp rm sed sort tail tr uname wc; do
+    ln -sf "$(type -P "$tool")" "$ONLY/$tool"
+done
+silent_python 2 "silent python3, another copy works: a bad title blocks" "$SILENT:$PATH" 'gh pr create --title "Added stuff" --body x'
+silent_python 0 "silent python3, another copy works: a good title passes" "$SILENT:$PATH" 'gh pr create --title "feat: add x" --body x'
+silent_python 0 "silent python3, another copy works: a mention passes" "$SILENT:$PATH" 'grep -rn "gh pr create --title Added" docs'
+silent_python 2 "only a silent python3: a bad body blocks" "$SILENT:$ONLY" 'gh pr create --title "feat: add x" --body "Written by Claude."'
+silent_python 0 "only a silent python3: a good text passes" "$SILENT:$ONLY" 'gh pr create --title "feat: add x" --body x'
+
 # A long line full of names is judged in pieces: every part of it counts.
 # --text-file <expected exit> <label> <text>
 long_line() {

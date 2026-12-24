@@ -59,7 +59,7 @@ report() { # <policy key> <exts>
     local missed=""
     while IFS= read -r -d '' f; do
         [[ -n "$f" && -f "$PROJECT_DIR/$f" ]] || continue
-        [[ "$f" == .cpf/runtime/* ]] && continue
+        cpf_own_file "$f" && continue
         ext="${f##*.}"
         [[ "$f" == *.* ]] || continue
         [[ " $exts " == *" $ext "* ]] || continue

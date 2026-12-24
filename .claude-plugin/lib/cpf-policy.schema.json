@@ -61,12 +61,12 @@
       "properties": {
         "sync_command": {
           "type": "string",
-          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen --inexact (uv.lock), with --extra or --group for the extras and groups that hold linters or are already installed. Part of the known-content fingerprint: a changed command is new content and never runs automatically."
+          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen --inexact (uv.lock), with --extra or --group for the extras and groups that hold linters or are already installed. It runs automatically only on a trusted branch: every commit off the default branch was made in this repository or was synced here before."
         },
         "sync_on_switch": {
           "type": "boolean",
           "default": false,
-          "description": "false: a branch switch, pull, or finished rebase that changes the pins reports the command. true: it also syncs, when the new pin content already synced in some worktree of the repository (known content); new content is always only reported."
+          "description": "false: a branch switch, pull, or finished rebase that changes the pins reports the command. true: it also syncs, when every commit off the default branch was made in this repository or was synced here before; other branches are always only reported."
         }
       }
     }

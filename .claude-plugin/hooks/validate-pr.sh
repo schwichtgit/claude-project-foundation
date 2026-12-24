@@ -99,10 +99,12 @@ elif [[ "$RC" -ne 0 ]]; then
     NOTE="no working jq or python3: the whole input was checked as PR text, and the title format was not checked (run /cpf:specforge doctor)"
     # Enough JSON decoding to keep the words apart.
     printf '%s\n' "$FLAT" >"$WORK/body.0"
-elif ! python3 "$HOOK_DIR/_pr-texts.py" "$WORK" 2>"$WORK/notes"; then
+elif ! python3 "$HOOK_DIR/_pr-texts.py" "$WORK" 2>"$WORK/notes" || [[ ! -e "$WORK/parsed" ]]; then
+    # Failed, or did nothing and reported success.
     rm -f "$WORK"/title.* "$WORK"/body.* "$WORK"/number.*
     if PY="$(cpf_working_tool python3)"; then
         "$PY" "$HOOK_DIR/_pr-texts.py" "$WORK" 2>"$WORK/notes"
+        [[ -e "$WORK/parsed" ]]
     else
         NOTE="no working python3: the whole command was checked as PR text, and the title format was not checked (run /cpf:specforge doctor)"
         cp "$WORK/command" "$WORK/body.0"

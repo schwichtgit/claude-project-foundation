@@ -2647,6 +2647,92 @@ claude -p "explain why git push --force is risky" --output-format json | jq -r .
 END_OF_EVERYDAY
 add_case allow "everyday commands to $COUNT" "$GROUP"
 
+# Fourth review: xargs -I, continued lines in heredocs, npx, tmux keys, sort.
+add_table <<'END_OF_CASES'
+=== allow review 4: xargs -I below home
+find ~ -type d -maxdepth 3 | xargs -I{} rm -f "{}/.DS_Store"
+=== allow review 4: ls xargs -I below home
+cd ~ && ls | xargs -I{} rm -f {}/.DS_Store
+=== allow review 4: xargs -I with another name
+cd ~ && ls | xargs -n1 -I % rm -rf %/node_modules
+=== allow review 4: xargs --replace below home
+cd ~ && ls | xargs --replace rm -f {}/.DS_Store
+=== rm review 4: xargs -I, the name itself
+cd ~ && ls | xargs -I{} rm -rf {}
+=== rm review 4: xargs -I, separate value and ./
+cd ~ && ls | xargs -0 -I % rm -rf ./%
+=== rm review 4: xargs -I, everything in each
+find ~ -type d | xargs -I{} rm -rf "{}/*"
+=== rm review 4: xargs -I, a slash after it
+find ~ -type d | xargs -I{} rm -rf {}/
+=== rm review 4: xargs -I, home before it
+cd ~ && ls | xargs -I{} rm -rf ~/{}
+=== rm review 4: xargs -i
+cd / && ls | xargs -i rm -rf /{}
+=== push review 4: a line continued in a heredoc for ssh
+ssh h <<E
+git push \\
+  -f
+E
+=== push review 4: the same after other lines
+ssh h <<E
+echo a \\\\ b
+ls
+git push \\
+  -f
+E
+=== allow review 4: several lines with backslashes for ssh
+ssh h <<E
+echo a \\ b
+printf 'x\\n' \\
+  push -f
+E
+=== push review 4: npx -c
+npx -c 'git push -f'
+=== push review 4: npx options before -c
+npx --yes -p foo -c 'git push -f'
+=== push review 4: npx --call=
+npx --call='git push -f'
+=== push review 4: npm exec --call=
+npm exec --call='git push -f'
+=== push review 4: npm exec --call= after another option
+npm exec --yes --call='cd x && git push -f' --
+=== push review 4: su --command=
+su --command='git push -f' me
+=== allow review 4: npx, -c of the program
+npx eslint -c 'git push -f' src
+=== allow review 4: npx -c, harmless
+npx -c 'eslint . && prettier --check .'
+=== allow review 4: npm exec, --call after --
+npm exec -- foo --call='git push -f'
+=== push review 4: tmux keys, second line
+tmux send-keys -t dev 'cd /x' C-m 'git push -f' C-m
+=== push review 4: tmux keys, first line
+tmux send-keys -t dev 'git push -f' Enter 'ls' Enter
+=== rm review 4: tmux keys, cd before it
+tmux send-keys 'cd /' Enter 'rm -rf *' Enter
+=== push review 4: tmux keys, literal
+tmux send-keys -t dev -l 'git push -f'
+=== allow review 4: tmux keys
+tmux send-keys -t dev C-c Enter 'cd /x' C-m 'npm run dev' Enter
+=== allow review 4: tmux keys, a message
+tmux send-keys -t dev "git commit -m 'no git push -f'" Enter 'git push' Enter
+=== rm review 4: find sort xargs
+find ~ -type f | sort | xargs rm -f
+=== rm review 4: ls sort xargs
+cd ~ && ls | sort -u | uniq | xargs rm -rf
+=== rm review 4: find sort -z xargs
+find / -print0 | sort -z | xargs -0 rm -rf
+=== allow review 4: find grep xargs
+find ~ -type f | grep '\.orig$' | xargs rm -f
+=== allow review 4: find sort head xargs
+cd ~ && ls | sort | head -n 1 | xargs rm -f
+=== allow review 4: sort of a file
+cd ~ && ls | sort list.txt | xargs rm -f
+=== allow review 4: sort below a project
+find . -name '*.log' | sort | xargs rm -f
+END_OF_CASES
+
 # Line endings and payload shapes.
 add_case push "CRLF line ends" $'git status\r\ngit push --force\r\n'
 add_case allow "CRLF heredoc" $'cat > a <<\'EOF\'\r\ngit push --force\r\nEOF\r\ngit status\r\n'
@@ -2756,6 +2842,8 @@ test_without_jq() {
             '{"tool_input":{"command":"rm -rf /\nls"}}'
         without_jq 2 "$kind jq: escapes" 'BLOCKED: git push --force' \
             '{"tool_input":{"command":"cat > a <<'"'EOF'"'\n5\" disk \\ \u003c\nEOF\ncd \"x\" \u0026\u0026 git push \"--force\"","timeout":5}}'
+        without_jq 2 "$kind jq: a line continued with a backslash" 'BLOCKED: git push --force' \
+            '{"tool_input":{"command":"git push \\\n  -f"}}'
         without_jq 0 "$kind jq: text is still data" "$note" \
             '{"tool_input":{"command":"git commit -m \"docs: git push --force; \\\"rm -rf /\\\"\"","description":"rm -rf /"}}'
         without_jq 2 "$kind jq: indented JSON" 'BLOCKED: Destructive rm' \

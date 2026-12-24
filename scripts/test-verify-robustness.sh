@@ -535,6 +535,56 @@ TEST_PATH="$WORK/nopy:$SYS_PATH" verify git --staged
 want "YAML that prettier has parsed is not reported as unchecked" 0
 
 echo ""
+echo "=== cpf's own files are never linted ==="
+# At the top and in a cpf project below it, also when the policy names them.
+new_project own '{"prettier": {"include": ["**/*.md", "**/*.json", ".cpf/**"], "severity": "error"},
+    "shellcheck": {"include": ["**/*.sh", "**/.cpf/**/*.sh"], "exclude": []}, '"$OFF"'}'
+prettier_stub
+mkdir -p "$P/app"
+cp -R "$P/.cpf" "$P/app/"
+for d in "$P/.cpf" "$P/app/.cpf"; do
+    for f in runtime/x scripts/x upstream-cache/.cpf/runtime/x pending/ci/x; do
+        mkdir -p "$d/${f%/*}"
+        printf '%s' "$BAD_SH" >"$d/$f.sh"
+        echo UNFORMATTED >"$d/$f.md"
+    done
+done
+verify agent
+want "agent: not the files of cpf, at the top or in app/" 0
+git -C "$P" add -A
+verify git --staged
+want "git: the same" 0
+commit
+want "and they can be committed" 0
+verify ci
+want "ci: the same" 0
+mkdir -p "$P/app/runtime"
+printf '%s' "$BAD_SH" >"$P/app/runtime/own.sh"
+git -C "$P" add -A
+verify ci
+want "a directory of the project with such a name is checked" 2 "app/runtime/own.sh"
+not_in_out "and it is the only finding" "/x.sh"
+rm -r "$P/app/runtime"
+for d in "" app/; do
+    cp "$P/${d}.cpf/policy.json" "$WORK/policy.keep"
+    jq '._comment = "UNFORMATTED"' "$WORK/policy.keep" >"$P/${d}.cpf/policy.json"
+    git -C "$P" add -A
+    verify ci
+    want "${d}.cpf/policy.json is the project's and is checked" 2 "${d}.cpf/policy.json"
+    cp "$WORK/policy.keep" "$P/${d}.cpf/policy.json"
+done
+# The repository cpf is developed in: .cpf/runtime is a link to its source.
+new_project source "{$OFF}"
+mkdir -p "$P/src/common/.cpf/scripts"
+mv "$P/.cpf/runtime" "$P/src/common/.cpf/runtime"
+ln -s ../src/common/.cpf/runtime "$P/.cpf/runtime"
+printf '%s' "$BAD_SH" >"$P/src/common/.cpf/scripts/x.sh"
+printf '%s' "$BAD_SH" >"$P/src/common/.cpf/runtime/x.sh"
+git -C "$P" add -A
+verify ci
+want "the source behind a linked .cpf/runtime is checked" 2 "common/.cpf/scripts/x.sh" "common/.cpf/runtime/x.sh"
+
+echo ""
 echo "=== lockfiles are the package manager's ==="
 # In a subdirectory: at the root they are the toolchain's input, and the
 # agent and git boundaries would ask for a sync first.
