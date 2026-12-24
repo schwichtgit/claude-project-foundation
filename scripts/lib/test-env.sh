@@ -7,10 +7,13 @@
 #   SSH key that needs a passphrase, core.hooksPath, or excludesFile would
 #   otherwise change what the fixtures' git commands do. A fixed identity
 #   replaces user.name and user.email.
+# - No marker of a CI system: the runtime words some messages for it. A test
+#   of that sets the marker itself. CI stays: it makes skips fail.
 # - Real binaries ahead of version-manager shims: a mise or asdf shim
 #   resolves its version from the current directory's config, which the
 #   temp-dir fixtures do not have ("No version is set for shim").
 
+unset GITHUB_ACTIONS GITLAB_CI JENKINS_URL
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME="cpf test" GIT_AUTHOR_EMAIL="cpf-test@example.invalid"
