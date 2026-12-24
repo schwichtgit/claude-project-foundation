@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+unset CDPATH
 
 # Install git hooks and make Claude Code hooks executable.
 # This script resolves hook sources relative to its own location,
@@ -13,7 +14,8 @@ set -euo pipefail
 # <hook>.cpf-chained, and the cpf hook runs it first with the same
 # arguments and stdin; its exit status stays the hook's. A cpf hook (the
 # "cpf-managed-hook" marker, or an older cpf pre-commit/commit-msg) is
-# replaced. Re-running is idempotent.
+# replaced, also when it is a symlink to .cpf/scripts/hooks/: git then runs
+# a copy, not what the checked-out branch has. Re-running is idempotent.
 #
 # It also records the checkout's .cpf/runtime/ as trusted (in the shared
 # git dir, cpf-runtime-trusted): the automatic toolchain triggers run the
@@ -114,7 +116,18 @@ for hook in pre-commit commit-msg post-checkout post-merge post-rewrite; do
     elif [[ -e "$chained" ]]; then
         note=" (chains $hook.cpf-chained)"
     fi
-    cp "$src" "$dst"
+    if [[ "$HOOKS_DIR" -ef "$GIT_HOOKS_DIR" ]]; then
+        # core.hooksPath names the source directory itself.
+        note=" (in place)"
+    else
+        # A link (or hard link) to the source: cp refuses to copy a file
+        # onto itself, and through another link it would change the target.
+        # Renamed into place: a hook that is running keeps its own file.
+        rm -f "$dst.cpf-new"
+        [[ ! -L "$dst" ]] || rm -f "$dst"
+        cp "$src" "$dst.cpf-new"
+        mv -f "$dst.cpf-new" "$dst"
+    fi
     chmod +x "$dst"
     echo "  Installed: $hook$note"
 done

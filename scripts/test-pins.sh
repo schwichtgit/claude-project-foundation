@@ -653,6 +653,64 @@ else
     fail "template fallback not reported: $(field "$H" '.findings')"
 fi
 
+# --- A version is digits and dots. Anything else could lead out of the cache
+# (to a program the checkout brings), so it is refused, never run.
+MARK="$WORKDIR/version-ran"
+H="$(new_host tvpath)"
+mkdir -p "$H/tools"
+printf '#!/bin/sh\necho ran >>"%s"\necho "version: 0.11.0"\n' "$MARK" >"$H/tools/shellcheck"
+chmod +x "$H/tools/shellcheck"
+bad=""
+for v in "0.11.0/../../../tvpath/tools" "0.11.0/../shellcheck-v0.11.0" "../x" "0.11" "0.11.0-rc1" "v0.11.0" "latest"; do
+    echo "shellcheck $v" >"$H/.tool-versions"
+    rm -f "$MARK"
+    [[ "$(field "$H" '.tools[0] | "\(.status) \(.pinned)"')" == "broken " ]] \
+        && has_finding "$H" 'shellcheck version is not of the form X.Y.Z' && [[ ! -e "$MARK" ]] || bad+=" $v"
+done
+if [[ -z "$bad" ]]; then
+    pass "a .tool-versions version that is not X.Y.Z: broken pin, nothing runs"
+else
+    fail "accepted versions:$bad: $(field "$H" '.tools[0]')"
+fi
+RC=0
+OUT="$(CPF_PROJECT_ROOT="$H" bash "$RUNTIME_SRC/lib/cpf-shellcheck.sh" --print-path 2>&1)" || RC=$?
+if [[ "$RC" -eq 1 && "$OUT" == *"not of the form X.Y.Z"* ]]; then
+    pass "cpf-shellcheck.sh refuses it by itself"
+else
+    fail "cpf-shellcheck.sh (rc=$RC): $OUT"
+fi
+printf 'shellcheck 0.11.0\r\n' >"$H/.tool-versions"
+if [[ "$(field "$H" '.tools[0] | "\(.status) \(.pinned)"')" == "pinned 0.11.0" ]]; then
+    pass "a version line with CRLF is still a pin"
+else
+    fail "CRLF .tool-versions: $(field "$H" '.tools[0]')"
+fi
+
+# --- The pin check of an automatic sync (CPF_PINS_AUTO) runs no program of
+# the checkout; the same report asked for by a person does.
+H="$(new_host autorun)"
+mkdir -p "$H/node_modules/.bin"
+printf '#!/bin/sh\necho ran >>"%s"\necho 9.9.9\n' "$MARK" >"$H/node_modules/.bin/prettier"
+chmod +x "$H/node_modules/.bin/prettier"
+rm -f "$MARK"
+CPF_PINS_AUTO=1 pins "$H" report --json >/dev/null 2>&1
+if [[ ! -e "$MARK" ]] && pins "$H" report --json >/dev/null 2>&1 && [[ -e "$MARK" ]]; then
+    pass "CPF_PINS_AUTO: node_modules/.bin is not run"
+else
+    fail "CPF_PINS_AUTO: marker $([[ -e "$MARK" ]] && echo written || echo absent)"
+fi
+
+# --- CDPATH: cd then prints the directory into $(cd ... && pwd).
+H="$(new_host cdpath)"
+echo "shellcheck 0.11.0" >"$H/.tool-versions"
+RC=0
+OUT="$(cd "$H" && CDPATH=. bash .cpf/runtime/pins.sh report --json 2>&1)" || RC=$?
+if [[ "$RC" -eq 0 && "$(jq -r '.tools[0].status' <<<"$OUT" 2>/dev/null)" == pinned ]]; then
+    pass "pins.sh works with CDPATH set"
+else
+    fail "CDPATH (rc=$RC): $OUT"
+fi
+
 echo
 echo "Results: $PASSED passed, $FAILED failed, $TOTAL total"
 [[ "$FAILED" -eq 0 ]]

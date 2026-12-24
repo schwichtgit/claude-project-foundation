@@ -172,8 +172,10 @@ _cpf_mise_run() {
     done
     (
         cd "$root" || exit 1
-        MISE_IGNORED_CONFIG_PATHS="$ignored" MISE_CEILING_PATHS="$parent" \
-            mise "$@" </dev/null
+        # exec: a signal then reaches mise, not a shell that would die and
+        # leave it running.
+        export MISE_IGNORED_CONFIG_PATHS="$ignored" MISE_CEILING_PATHS="$parent"
+        exec mise "$@" </dev/null
     )
 }
 

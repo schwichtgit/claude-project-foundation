@@ -30,6 +30,7 @@
 # toolchain support (an older projected .cpf/runtime) does nothing.
 
 set -uo pipefail
+unset CDPATH
 
 # The trusted-runtime record: "<git hash-object> <path>" per file under
 # .cpf/runtime/, sorted by path. Inline here on purpose: this file is a
@@ -69,6 +70,20 @@ _cpf_runtime_trusted() { # <checkout root>
     echo "cpf: .cpf/runtime differs from the trusted copy; toolchain check skipped. Run: bash .cpf/runtime/pins.sh status (to trust this runtime: bash .cpf/scripts/install-hooks.sh)"
     return 1
 }
+
+# Drop the PATH entries that are relative or inside the checkout: a branch
+# must not supply the programs an automatic trigger runs.
+_cpf_safe_path() { # <checkout root>
+    local p out="" IFS=:
+    for p in $PATH; do
+        [[ "$p" == /* && "$p/" != "$1"/* ]] || continue
+        out="${out:+$out:}$p"
+    done
+    PATH="$out"
+}
+
+# The checkout is not known yet: the relative entries only.
+_cpf_safe_path /dev/null
 
 # With stdin closed, the pipe of $(cat) would become cat's own stdin, and it
 # would wait for itself.
@@ -126,6 +141,7 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh"
 
 PROJECT_ROOT="$(cpf_hook_project_root "${CWD:-$PWD}")"
 [[ -n "$PROJECT_ROOT" && -d "$PROJECT_ROOT" ]] || exit 0
+_cpf_safe_path "$PROJECT_ROOT"
 RUNTIME="$(cpf_runtime_dir "$PROJECT_ROOT")"
 [[ -f "$RUNTIME/lib/cpf-toolchain.sh" && -f "$RUNTIME/pins.sh" ]] || exit 0
 # The project's own runtime runs only when it matches the trusted record;

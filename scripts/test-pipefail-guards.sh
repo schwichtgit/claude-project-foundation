@@ -108,7 +108,7 @@ else
 fi
 
 # --- static: no echo/printf piped into grep -q in pipefail code ---
-offenders="$(cd "$REPO_ROOT" && git grep -n -E '\|[[:space:]]*grep[[:space:]]+(-[a-zA-Z]*q|--quiet)' -- .claude-plugin || true)"
+offenders="$(cd "$REPO_ROOT" && git grep -n -E '(^|[^|])\|[[:space:]]*grep[[:space:]]+(-[a-zA-Z]*q|--quiet)' -- .claude-plugin || true)"
 if [[ -z "$offenders" ]]; then
     pass "no pipe into grep -q under .claude-plugin"
 else

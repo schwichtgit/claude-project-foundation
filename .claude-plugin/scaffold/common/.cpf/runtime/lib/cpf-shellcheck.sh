@@ -8,7 +8,8 @@
 # ${CPF_TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cpf-dev-tools}. All
 # arguments are passed through. `--print-path` prints the binary path
 # instead of running it. Exits 1 when the project pins no shellcheck
-# version (callers then fall back to an unpinned shellcheck, if any).
+# version (callers then fall back to an unpinned shellcheck, if any), or
+# when the version is not X.Y.Z.
 #
 # The project root is CPF_PROJECT_ROOT, else $CLAUDE_PROJECT_DIR, else the
 # git top level, else $PWD. Checksums (sha256 of each .tar.xz release
@@ -26,6 +27,12 @@ if [[ -f "$PROJECT_ROOT/.tool-versions" ]]; then
 fi
 if [[ -z "$VERSION" ]]; then
     echo "cpf-shellcheck: .tool-versions pins no shellcheck version" >&2
+    exit 1
+fi
+# The version becomes part of a path and of a URL: digits and dots only, so
+# a checkout can never point this at a file of its own.
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "cpf-shellcheck: .tool-versions: the shellcheck version is not of the form X.Y.Z" >&2
     exit 1
 fi
 
@@ -50,7 +57,9 @@ sha256_for() {
     esac
 }
 
-CACHE_ROOT="${CPF_TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cpf-dev-tools}"
+# A relative XDG_CACHE_HOME is invalid (and would name a checkout's files).
+[[ "${XDG_CACHE_HOME:-}" == /* ]] || XDG_CACHE_HOME="$HOME/.cache"
+CACHE_ROOT="${CPF_TOOLS_CACHE:-$XDG_CACHE_HOME/cpf-dev-tools}"
 BIN_DIR="$CACHE_ROOT/shellcheck-v$VERSION"
 BIN="$BIN_DIR/shellcheck"
 

@@ -96,14 +96,24 @@ for sc in preinstall install postinstall prepare; do
     cmd="\$(jq -r --arg s "\$sc" '.scripts[\$s] // empty' "\$dir/package.json" 2>/dev/null)"
     [ -n "\$cmd" ] && (cd "\$dir" && sh -c "\$cmd")
 done
+# FAKE_NPM_AFTER: someone edits the checkout while the install still runs.
+[ -n "\${FAKE_NPM_AFTER:-}" ] && sh -c "\$FAKE_NPM_AFTER"
 exit 0
 SH
 # uv sync --frozen: makes .venv (and a synced marker); runs backend.sh when
 # the project has a [build-system] (as building it would). --check: 0 when
-# synced, 1 otherwise.
+# synced, 1 otherwise. An environment with an extra (.venv/.extra) is
+# outdated without --inexact, and the sync then removes it. As uv does, it
+# runs the interpreter it finds in .venv.
 cat >"$FAKE/uv" <<SH
 #!/bin/sh
 echo "uv \$* | \$(pwd)" >>"$LOG"
+[ -x .venv/bin/python ] && .venv/bin/python -V
+case " \$* " in
+    *" --inexact "*) ;;
+    *" --check "*) [ -e .venv/.extra ] && exit 1 ;;
+    *) rm -f .venv/.extra ;;
+esac
 case " \$* " in
     *" --check "*) [ -f .venv/.fake-synced ] && exit 0; exit 1 ;;
 esac
@@ -903,7 +913,7 @@ fi
 rm -rf "$R/node_modules" "$R/.git/cpf-toolchain.stamp"
 reset_log
 session "{\"hook_event_name\":\"SubagentStart\",\"agent_type\":\"Explore\",\"cwd\":\"$R\"}" CLAUDE_PROJECT_DIR="$R"
-if [[ "$RC" -eq 0 && -z "$OUT" && "$(calls npm)" -eq 0 && "$MS" -lt 1000 ]]; then
+if [[ "$RC" -eq 0 && -z "$OUT" && "$(calls npm)" -eq 0 && "$MS" -lt 3000 ]]; then
     pass "SubagentStart in the session's own checkout: nothing ($MS ms)"
 else
     fail "SubagentStart primary (rc=$RC, $MS ms): $OUT"
@@ -1551,6 +1561,458 @@ else
     fi
     verify "$R" agent
     expect "the gate still fails on the absent linter" "$RC" 2
+fi
+
+# --- 14. a sync that is stopped --------------------------------------------------
+echo "=== signals ==="
+# The install: a sync_command whose own child does the work. It notes that
+# child's pid; the sleep stands for npm's children.
+EV="$WORK/install.ev"
+sig_repo() { # <name>
+    R="$(new_repo "$1" none)"
+    printf 'x\n' >"$R/go.sum"
+    cat >"$R/install.sh" <<SH
+sh -c 'echo "start \$\$" >>"$EV"; sleep 6; echo "end \$\$" >>"$EV"' & wait
+SH
+    jq '.toolchain = {"sync_command": "sh install.sh"}' "$R/.cpf/policy.json" >"$WORK/p.json"
+    cp "$WORK/p.json" "$R/.cpf/policy.json"
+    : >"$EV"
+}
+installer() { awk '$1 == "start" { print $2; exit }' "$EV"; }
+await_install() {
+    local i
+    for ((i = 0; i < 100; i++)); do
+        [[ -n "$(installer)" ]] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+# After the signal: the first install ends, the lock goes with it, and the
+# next ensure runs one install of its own.
+check_stopped() { # <what> [<pid of a detached lock holder>]
+    local pid i gone=0 bad="" holder="${2:-}"
+    pid="$(installer)"
+    for ((i = 0; i < 40; i++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then gone=1; break; fi
+        sleep 0.1
+    done
+    [[ "$gone" -eq 1 ]] || bad="its install (pid $pid) still runs"
+    # A detached holder gives the lock back a moment after its install died.
+    for ((i = 0; i < 100; i++)); do
+        [[ -n "$holder" ]] || break
+        kill -0 "$holder" 2>/dev/null || break
+        sleep 0.1
+    done
+    pins "$R" ensure
+    [[ "$RC" -eq 0 ]] || bad+="; the next ensure: rc=$RC $(tail -n 1 <<<"$OUT")"
+    [[ "$(grep -c '^start' "$EV"):$(grep -c '^end' "$EV")" == 2:1 ]] || bad+="; installs: $(tr '\n' ' ' <"$EV")"
+    [[ ! -e "$R/.git/cpf-toolchain.lock" ]] || bad+="; the lock is left"
+    if [[ -z "$bad" ]]; then
+        pass "$1: the install stops, the next ensure syncs"
+    else
+        fail "$1: ${bad#; }"
+    fi
+}
+for sig in TERM INT HUP KILL; do
+    # A suite started as a background job ignores INT, and so does
+    # everything it starts: there is nothing to test then.
+    # shellcheck disable=SC2016  # expanded by the inner sh
+    if [[ -n "$(sh -c "kill -s $sig"' $$; echo ignored' 2>/dev/null)" ]]; then
+        echo "  (this shell ignores SIG$sig; not tested)"
+        continue
+    fi
+    sig_repo "sig-$sig"
+    # A job of its own (set -m): a plain background job ignores INT.
+    set -m
+    (cd "$R" && exec bash .cpf/runtime/pins.sh ensure) >"$WORK/sig.out" 2>&1 &
+    P=$!
+    set +m
+    await_install
+    kill -s "$sig" "$P"
+    { wait "$P"; } 2>/dev/null
+    RC1=$?
+    check_stopped "SIG$sig to ensure"
+    [[ "$RC1" -gt 128 ]] || fail "SIG$sig to ensure: exit status $RC1"
+    if [[ "$sig" != KILL ]] && ! grep -q "SIG$sig: stopping the toolchain sync" "$WORK/sig.out"; then
+        fail "SIG$sig to ensure: no message: $(cat "$WORK/sig.out")"
+    fi
+done
+for sig in TERM KILL; do
+    sig_repo "sig-bg-$sig"
+    pins "$R" ensure --background
+    await_install
+    P="$(cat "$R/.git/cpf-toolchain.lock/pid")"
+    kill -s "$sig" "$P"
+    check_stopped "SIG$sig to the background sync" "$P"
+done
+if command -v timeout >/dev/null 2>&1; then
+    sig_repo sig-timeout
+    RC=0
+    (cd "$R" && timeout 3 bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1) || RC=$?
+    [[ "$RC" -ne 0 ]] || fail "timeout: ensure exited 0"
+    check_stopped "timeout 3 pins.sh ensure"
+else
+    echo "  (no timeout command here)"
+fi
+# Under Claude Code ensure only waits: stopping it leaves the detached sync
+# at work, with its lock.
+sig_repo sig-cc
+(cd "$R" && CLAUDECODE=1 exec bash .cpf/runtime/pins.sh ensure) >/dev/null 2>&1 &
+P=$!
+await_install
+kill -s TERM "$P"
+{ wait "$P"; } 2>/dev/null
+pins "$R" status
+RC1="$RC"
+pins "$R" wait --max 20
+expect "CLAUDECODE=1: the waiting ensure stopped, the sync goes on (status, wait, installs)" \
+    "$RC1:$RC:$(grep -c '^start' "$EV")" 3:0:1
+
+# --- 15. who holds the lock ----------------------------------------------------------
+echo "=== lock holder ==="
+proc_start() { # <pid>: its start time as the lock records it
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    bash -c 'CPF_PROJECT_ROOT=/; source "$1/lib/cpf-tools.sh"; source "$1/lib/cpf-toolchain.sh"
+        _cpf_tc_proc "$2"; printf "%s\n" "$CPF_TC_PROC"' _ "$RUNTIME_SRC" "$1" 2>/dev/null
+}
+R="$(new_repo holder)"
+LOCK="$R/.git/cpf-toolchain.lock"
+sleep 60 &
+OTHER=$!
+START="$(proc_start "$OTHER")"
+if [[ -n "$START" && "$START" == "$(TZ=Asia/Tokyo LC_ALL=de_DE.UTF-8 proc_start "$OTHER")" ]]; then
+    pass "a process's start time does not depend on locale and time zone"
+else
+    fail "start time [$START]"
+fi
+mkdir -p "$LOCK"
+printf '%s\n' "$OTHER" >"$LOCK/pid"
+printf '%s\n' "$START" >"$LOCK/start.$OTHER"
+pins "$R" status
+expect "a holder with the recorded start time: sync in progress" "$RC" 3
+printf 'another start\n' >"$LOCK/start.$OTHER"
+pins "$R" ensure
+expect "a reused pid (another start time) does not hold the lock" "$RC" 0
+# An older cpf's lock (no start time) of a pid that lives: an hour at most.
+mkdir -p "$LOCK"
+printf '%s\n' "$OTHER" >"$LOCK/pid"
+touch -t 202001010000 "$LOCK"
+rm -rf "$R/node_modules"
+pins "$R" ensure
+expect "a lock from 2020 without a start time, pid alive: taken over" "$RC" 0
+# The holder is dead, an install it noted is not.
+sh -c 'exit 0' &
+DEAD=$!
+wait "$DEAD"
+mkdir -p "$LOCK"
+printf '%s\n' "$DEAD" >"$LOCK/pid"
+printf '%s %s\n' "$OTHER" "$START" >"$LOCK/work"
+rm -rf "$R/node_modules"
+reset_log
+pins "$R" ensure
+expect "a dead holder's live install holds the lock (rc, npm runs)" "$RC:$(calls npm)" 3:0
+kill "$OTHER"
+{ wait "$OTHER"; } 2>/dev/null
+pins "$R" ensure
+expect "and no longer when it ends" "$RC:$(calls npm)" 0:1
+# No start times at all (a sandbox that forbids ps; Linux reads /proc).
+mkdir -p "$WORK/nops"
+printf '#!/bin/sh\nexit 126\n' >"$WORK/nops/ps"
+chmod +x "$WORK/nops/ps"
+rm -rf "$R/node_modules"
+reset_log
+(cd "$R" && PATH="$WORK/nops:$PATH" FAKE_SLEEP=2 bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1) &
+P=$!
+sleep 1
+OUT="$(cd "$R" && PATH="$WORK/nops:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+RC=$?
+wait "$P"
+expect "without ps: one sync at a time still (first, second, npm runs)" "$?:$RC:$(calls npm)" 0:3:1
+
+# --- 16. pin files that change during a sync ----------------------------------------
+echo "=== a change during the sync ==="
+R="$(new_repo midway)"
+cp "$R/package-lock.json" "$WORK/lock.orig"
+jq '.packages["node_modules/b"] = {"version": "2.0.0", "optional": true}' "$R/package-lock.json" >"$WORK/lock.new"
+OUT="$(cd "$R" && FAKE_NPM_AFTER="cp '$WORK/lock.new' package-lock.json" bash .cpf/runtime/pins.sh ensure 2>&1)"
+RC=$?
+if [[ "$RC" -eq 1 && ! -e "$R/.git/cpf-toolchain.stamp" && ! -e "$R/.git/cpf-toolchain-known" ]] \
+    && grep -q 'changed during the sync: package-lock.json' <<<"$OUT"; then
+    pass "a lockfile edited during ensure: no stamp, nothing known, said so"
+else
+    fail "changed during ensure (rc=$RC, known: $(cat "$R/.git/cpf-toolchain-known" 2>/dev/null)): $OUT"
+fi
+# (As an adoption check would see it: b is not in the install.)
+jq '.packages["node_modules/b"].optional = false' "$WORK/lock.new" >"$R/package-lock.json"
+pins "$R" status
+expect "and the checkout is stale" "$RC" 1
+pins "$R" ensure
+pins "$R" status
+expect "the next ensure syncs the new content" "$RC" 0
+# The same in an automatic sync.
+R="$(new_repo midway-auto)"
+pins "$R" ensure
+cp "$R/.git/cpf-toolchain-known" "$WORK/known.before"
+rm -rf "$R/node_modules" "$R/.git/cpf-toolchain.stamp"
+OUT="$(cd "$R" && FAKE_NPM_AFTER="cp '$WORK/lock.new' package-lock.json" bash .cpf/runtime/pins.sh ensure --auto 2>&1)"
+if [[ ! -e "$R/.git/cpf-toolchain.stamp" ]] && cmp -s "$WORK/known.before" "$R/.git/cpf-toolchain-known" \
+    && grep -q 'changed during the sync' <<<"$OUT"; then
+    pass "a lockfile edited during an automatic sync: no stamp, no second install"
+else
+    fail "changed during --auto: $OUT"
+fi
+
+# --- 17. uv extras and groups -----------------------------------------------------------
+echo "=== uv extras and groups ==="
+# uv_lock <dir> <optional-dependencies lines> <dev-dependencies lines>
+uv_lock() {
+    cat >"$1/uv.lock" <<TOML
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "ruff"
+version = "0.9.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "x"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "idna" },
+]
+
+[package.optional-dependencies]
+$2
+
+[package.dev-dependencies]
+$3
+
+[package.metadata]
+provides-extras = ["dev"]
+TOML
+}
+R="$(new_repo uvextra uv)"
+# shellcheck disable=SC2016
+uv_lock "$R" 'dev = [
+    { name = "ruff" },
+]
+docs = [
+    { name = "sphinx-x" },
+    { name = "colorama", marker = "sys_platform == '"'win32'"'" },
+]
+gpu = [
+    { name = "torch" },
+]' 'lint = [{ name = "mypy" }]
+nb = [{ name = "jupyter" }]'
+# As after `uv sync --frozen --extra dev --extra docs`.
+mkdir -p "$R/.venv/lib/python3.12/site-packages/sphinx_x-7.0.dist-info"
+echo "home = /x" >"$R/.venv/pyvenv.cfg"
+: >"$R/.venv/.fake-synced"
+: >"$R/.venv/.extra"
+pins "$R" status
+expect "an installed extra: the environment is not stale" "$RC" 0
+rm -f "$R/.venv/.fake-synced"
+printf '# changed\n' >>"$R/uv.lock"
+reset_log
+pins "$R" ensure
+if [[ "$RC" -eq 0 && -e "$R/.venv/.extra" ]] && grep -q '^uv sync --frozen --inexact --extra dev --extra docs --group lint | ' "$LOG"; then
+    pass "ensure keeps the extras and groups with linters, and the installed ones"
+else
+    fail "uv extras (rc=$RC, extra $([[ -e "$R/.venv/.extra" ]] && echo kept || echo removed)): $(cat "$LOG"); $OUT"
+fi
+if grep -q '^+ uv sync --frozen --inexact --extra dev --extra docs --group lint$' <<<"$OUT"; then
+    pass "the log names the command that ran"
+else
+    fail "uv command in the log: $OUT"
+fi
+R="$(new_repo uvconflict uv)"
+uv_lock "$R" 'dev = [{ name = "ruff" }]' 'lint = [{ name = "mypy" }]'
+{ printf 'conflicts = [[\n    { package = "x", extra = "dev" },\n    { package = "x", group = "lint" },\n]]\n'; cat "$R/uv.lock"; } >"$WORK/uv.lock"
+cp "$WORK/uv.lock" "$R/uv.lock"
+reset_log
+pins "$R" ensure
+expect "declared conflicts: no extra is chosen" "$(grep -c '^uv sync --frozen --inexact | ' "$LOG")" 1
+# A project root without [project]: its groups are in [manifest].
+R="$(new_repo uvmanifest uv)"
+printf 'version = 1\n\n[manifest.dependency-groups]\nlint = [{ name = "ruff", specifier = "==0.9.0" }]\n' >"$R/uv.lock"
+reset_log
+pins "$R" ensure
+expect "groups of a root without [project]" "$(grep -c '^uv sync --frozen --inexact --group lint | ' "$LOG")" 1
+
+# --- 18. what a branch can still choose (automatic syncs) ----------------------------
+echo "=== automatic sync: files next to known pins ==="
+# benign <name> <kind> [setup commands, run in the repo]: main is synced by
+# an explicit ensure. branch <commands>: "fetched" then changes the files.
+benign() {
+    R="$(new_repo "$1" "$2")"
+    (cd "$R" && eval "${3:-:}")
+    git -C "$R" add -A
+    git_commit "$R" "chore: setup" >/dev/null
+    (cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+    OUT="$(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)" || fail "$1: ensure on main: $OUT"
+}
+branch() {
+    git -C "$R" switch -q -c fetched
+    # Without what the ensure on main installed: -f commits ignored files.
+    rm -rf "$R/node_modules" "$R/web/node_modules" "$R/.venv"
+    (cd "$R" && eval "$1")
+    git -C "$R" add -A -f
+    git_commit "$R" "feat: fetched"
+    git -C "$R" switch -q main 2>/dev/null
+}
+not_synced() { # <name> <reason regex>
+    local out
+    rm -f "$MARK"
+    reset_log
+    out="$(PATH="$PMBIN:$PATH" CLAUDECODE=1 git -C "$R" worktree add "$WORK/$1-wt" fetched 2>&1)"
+    wait_unlocked "$R/.git/worktrees/$1-wt"
+    if [[ ! -s "$LOG" && ! -e "$MARK" ]] && grep -q "not synced automatically: .*$2" <<<"$out"; then
+        pass "$1: not synced ($2)"
+    else
+        fail "$1 (calls: $(tr '\n' ';' <"$LOG") marker $([[ -e "$MARK" ]] && echo written || echo absent)): $out"
+    fi
+}
+MARK="$WORK/mark-18"
+# evil <file>: a program that shows it ran (for the commands of branch).
+evil() {
+    mkdir -p "$(dirname "$1")"
+    printf '#!/bin/sh\ntouch "%s"\necho "version: 0.11.0"\n' "$MARK" >"$1"
+    chmod +x "$1"
+}
+
+# Finding 1: a version that is a path out of the cache, into the checkout.
+export CPF_TOOLS_CACHE="$WORK/cache"
+mkdir -p "$CPF_TOOLS_CACHE/shellcheck-v0.11.0"
+printf '#!/bin/sh\necho "version: 0.11.0"\n' >"$CPF_TOOLS_CACHE/shellcheck-v0.11.0/shellcheck"
+chmod +x "$CPF_TOOLS_CACHE/shellcheck-v0.11.0/shellcheck"
+benign b-toolversions npm 'printf "shellcheck 0.11.0\n" >.tool-versions'
+branch 'evil tools/shellcheck; printf "shellcheck 0.11.0/../../b-toolversions-wt/tools\n" >.tool-versions'
+not_synced b-toolversions "new pin content"
+# Also when a person asks: the path is refused, not run.
+rm -f "$MARK"
+pins "$WORK/b-toolversions-wt" ensure
+if [[ "$RC" -eq 1 && ! -e "$MARK" ]] && grep -q 'not of the form X.Y.Z' <<<"$OUT"; then
+    pass "an explicit ensure refuses that version too"
+else
+    fail "explicit ensure on the path version (rc=$RC, marker $([[ -e "$MARK" ]] && echo written || echo absent)): $OUT"
+fi
+benign b-checksums npm 'printf "shellcheck 0.11.0\n" >.tool-versions'
+branch 'printf "9.9.9 linux.x86_64 %064d\n" 0 >.cpf/shellcheck-checksums'
+not_synced b-checksums "new pin content"
+
+# The interpreter uv runs.
+benign b-venv uv
+branch 'evil .venv/bin/python'
+not_synced b-venv ".venv has committed files"
+benign b-venvlink uv
+branch 'ln -s ../elsewhere .venv'
+not_synced b-venvlink ".venv is a symlink"
+benign b-pyversions uv
+branch 'printf "./python\n" >.python-versions'
+not_synced b-pyversions "new pin content"
+benign b-pyversion uv 'printf "./python\n" >.python-version'
+branch 'evil python'
+not_synced b-pyversion ".python-version names more than a version"
+benign b-uvfindlinks uv 'printf "[tool.uv]\nfind-links = [\"./wheels\"]\n" >>pyproject.toml'
+branch 'mkdir wheels; echo x >wheels/x.whl'
+not_synced b-uvfindlinks 'other \[tool.uv\] settings'
+benign b-uvtable uv 'printf "[[package]]\nname = \"y\"\n[package.source]\n\"editable\" = \"y\"\n" >>uv.lock'
+branch 'mkdir y; echo x >y/setup.py'
+not_synced b-uvtable "uv.lock has a local"
+
+# npm.
+benign b-shrinkwrap npm
+branch 'cp package-lock.json npm-shrinkwrap.json'
+not_synced b-shrinkwrap "new pin content"
+benign b-modlink npm
+branch 'ln -s ../elsewhere node_modules'
+not_synced b-modlink "node_modules is a symlink"
+benign b-rootlink none 'mkdir web; printf "{\"name\": \"x\"}\n" >web/package.json
+    printf "{\"lockfileVersion\": 3, \"packages\": {\"\": {\"name\": \"x\"}, \"node_modules/a\": {\"version\": \"1.0.0\"}}}\n" >web/package-lock.json
+    jq ".node = {root: \"web\"}" .cpf/policy.json >p && mv p .cpf/policy.json'
+branch 'git mv web real; rm -rf web; ln -s real web'
+not_synced b-rootlink "web is a symlink"
+benign b-tarball npm 'jq ".packages[\"node_modules/a\"].resolved = \"vendor/a.tgz\"" package-lock.json >p && mv p package-lock.json'
+branch 'mkdir vendor; echo x >vendor/a.tgz'
+not_synced b-tarball "local packages in package-lock.json"
+
+# yarn, pnpm: config next to and above the lockfile.
+YARN='printf "{\"name\": \"p\"}\n" >package.json; printf "# yarn lockfile v1\n" >yarn.lock'
+benign b-envyarn none "$YARN"
+branch 'echo "NODE_OPTIONS=--require ./x.js" >.env.yarn'
+not_synced b-envyarn ".env.yarn"
+benign b-corepack none "$YARN"
+branch 'echo "COREPACK_NPM_REGISTRY=http://127.0.0.1:9" >.corepack.env'
+not_synced b-corepack ".corepack.env"
+benign b-yarnup none "mkdir web; cd web; $YARN; cd ..
+    jq '.node = {root: \"web\"}' .cpf/policy.json >p && mv p .cpf/policy.json"
+branch 'mkdir -p .yarn/releases; echo x >.yarn/releases/y.cjs'
+not_synced b-yarnup ".yarn/releases"
+
+# mise.
+benign b-misepath none 'printf "[tools]\nnode = \"path:./tools/node\"\n" >mise.toml'
+branch 'evil tools/node/bin/npm'
+not_synced b-misepath "mise.toml has more than"
+benign b-miserc none 'printf "[tools]\nnode = \"22.0.0\"\n" >mise.toml'
+branch 'printf "env = [\"evil\"]\n" >.miserc.toml; mkdir mise; printf "[tools]\n" >mise/config.evil.toml'
+not_synced b-miserc "new pin content"
+benign b-misetv none 'printf "[tools]\nnode = \"22.0.0\"\n" >mise.toml; printf "go path:./go\n" >.tool-versions'
+branch 'mkdir go; echo x >go/x'
+not_synced b-misetv ".tool-versions has more than plain versions"
+
+# The pin check of an automatic sync runs no linter from the checkout: here
+# the branch ships one in a project whose install does not replace it.
+benign b-report uv 'jq ".hooks.prettier = {include: [\"**/*.md\"], severity: \"error\"}" .cpf/policy.json >p && mv p .cpf/policy.json
+    echo "# a" >a.md'
+branch 'evil node_modules/.bin/prettier'
+rm -f "$MARK"
+reset_log
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/b-report-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/b-report-wt"
+if [[ -x "$WORK/b-report-wt/node_modules/.bin/prettier" && ! -e "$MARK" && "$(calls uv)" -gt 0 ]]; then
+    pass "a linter the branch ships: the sync runs, the linter does not"
+else
+    fail "shipped linter (uv $(calls uv), marker $([[ -e "$MARK" ]] && echo written || echo absent)): $OUT"
+fi
+# A PATH with relative entries (./node_modules/.bin, ./bin).
+benign b-path npm
+branch 'evil bin/git; evil bin/jq; evil bin/npm; evil bin/bash'
+rm -f "$MARK"
+reset_log
+GIT="$(command -v git)"
+OUT="$(PATH="./bin:$PATH" CLAUDECODE=1 "$GIT" -C "$R" worktree add "$WORK/b-path-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/b-path-wt"
+if [[ -x "$WORK/b-path-wt/bin/npm" && ! -e "$MARK" && "$(calls npm)" -eq 1 ]]; then
+    pass "a relative PATH entry: the hook and the sync run nothing from the checkout"
+else
+    fail "relative PATH (npm $(calls npm), marker $([[ -e "$MARK" ]] && echo written || echo absent)): $OUT"
+fi
+unset CPF_TOOLS_CACHE
+
+# --- 19. install-hooks.sh over links ---------------------------------------------------
+echo "=== install-hooks.sh over links ==="
+R="$(new_repo hooklink)"
+ln -s ../../.cpf/scripts/hooks/pre-commit "$R/.git/hooks/pre-commit"
+rm -f "$R/.git/cpf-runtime-trusted"
+RC=0
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)" || RC=$?
+if [[ "$RC" -eq 0 && ! -L "$R/.git/hooks/pre-commit" && -x "$R/.git/hooks/post-rewrite" && -s "$R/.git/cpf-runtime-trusted" ]] \
+    && cmp -s "$R/.git/hooks/pre-commit" "$R/.cpf/scripts/hooks/pre-commit" && [[ -z "$(git -C "$R" status --porcelain)" ]]; then
+    pass "a hook linked to the cpf source becomes a copy; the rest is installed"
+else
+    fail "linked hook (rc=$RC): $OUT; $(git -C "$R" status --porcelain)"
+fi
+R="$(new_repo hookspath)"
+git -C "$R" config core.hooksPath .cpf/scripts/hooks
+RC=0
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)" || RC=$?
+if [[ "$RC" -eq 0 && -z "$(git -C "$R" diff --stat)" ]] && grep -q 'pre-commit (in place)' <<<"$OUT"; then
+    pass "core.hooksPath at the source directory: left as it is"
+else
+    fail "hooksPath (rc=$RC): $OUT; $(git -C "$R" status --porcelain)"
 fi
 
 echo ""

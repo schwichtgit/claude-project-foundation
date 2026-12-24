@@ -81,6 +81,8 @@
 # status writes only the stamp in the git dir, and ensure runs the sync.
 
 set -euo pipefail
+# With CDPATH, cd prints the directory (into every "$(cd ... && pwd)").
+unset CDPATH
 
 MODE="${1:-}"
 JSON=0
@@ -93,6 +95,22 @@ case "$MODE" in
         ;;
 esac
 [[ "${2:-}" == "--json" ]] && JSON=1
+
+# Nobody asked for an automatic run, and the checkout may be an unreviewed
+# branch: no program comes from it. Relative PATH entries (./node_modules/
+# .bin, .) and those inside it go.
+PROJECT_EXEC=1
+if [[ "$MODE" == trigger || "$MODE" == _sync || " $* " == *" --auto "* || -n "${CPF_PINS_AUTO:-}" ]]; then
+    _path=""
+    IFS=:
+    for _p in $PATH; do
+        [[ "$_p" == /* && "$_p/" != "${CLAUDE_PROJECT_DIR:-$PWD}"/* ]] || continue
+        _path="${_path:+$_path:}$_p"
+    done
+    unset IFS
+    export PATH="$_path"
+    [[ -z "${CPF_PINS_AUTO:-}" ]] || PROJECT_EXEC=0
+fi
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "pins.sh: jq not found" >&2
@@ -158,8 +176,22 @@ add_finding() { # <kind> <subject> <message> <fix>
     FINDINGS+="$1$SEP$2$SEP$3$SEP$4"$'\n'
 }
 
-# First X.Y.Z in a command's --version output.
+# May this command run? Not in the pin check of an automatic sync
+# (PROJECT_EXEC=0) when it is the checkout's copy (node_modules, .venv) or
+# uv, which runs that copy.
+may_run() {
+    [[ "$PROJECT_EXEC" -eq 0 ]] || return 0
+    [[ "$1" != uv ]] || return 1
+    local a
+    for a in "$@"; do
+        [[ "$a" != "$PROJECT_ROOT"/* ]] || return 1
+    done
+    return 0
+}
+
+# First X.Y.Z in a command's --version output; empty when it may not run.
 run_version() {
+    may_run "$@" || return 0
     "$@" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
 }
 
@@ -233,9 +265,14 @@ NODE_PREFIX="${NODE_PREFIX:+${NODE_PREFIX#/}/}"
 # --- shellcheck ---------------------------------------------------------------
 
 check_shellcheck() {
-    local tv="" py="" pyv="" wrap expected running
+    local tv="" tv_bad=0 py="" pyv="" wrap expected running
     if [[ -f "$PROJECT_ROOT/.tool-versions" ]]; then
         tv="$(awk '$1 == "shellcheck" { sub(/\r$/, ""); print $2; exit }' "$PROJECT_ROOT/.tool-versions")"
+        # Only X.Y.Z is a version (as in lib/cpf-shellcheck.sh, which
+        # refuses anything else: the pin is then broken, below).
+        if [[ -n "$tv" && ! "$tv" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tv="" tv_bad=1
+        fi
     fi
     py="$(cpf_uv_lock_version shellcheck-py)"
     # The shellcheck-py version 0.11.0.1 ships ShellCheck 0.11.0.
@@ -283,12 +320,14 @@ check_shellcheck() {
         else
             expected="$pyv"
         fi
-        if [[ "$running" == "$expected" ]]; then
+        if ! may_run "${CPF_TOOL_CMD[@]}"; then
+            add_tool shellcheck pinned "$CPF_TOOL_SOURCE" "$expected" "not run"
+        elif [[ "$running" == "$expected" ]]; then
             add_tool shellcheck pinned "$CPF_TOOL_SOURCE" "$expected" "$running"
         else
             add_tool shellcheck broken "$CPF_TOOL_SOURCE" "$expected" "${running:-unknown}"
             add_finding broken shellcheck "pinned $expected ($CPF_TOOL_SOURCE) but ${running:-an unknown version} runs" \
-                "reinstall the pinned version (mise install, uv sync, or clear the cpf-dev-tools cache)"
+                "reinstall the pinned version (mise install, uv sync --frozen --inexact, or clear the cpf-dev-tools cache)"
         fi
         return 0
     fi
@@ -304,12 +343,15 @@ check_shellcheck() {
             return 0
         fi
         add_tool shellcheck broken "$CPF_TOOL_SOURCE" "${tv:-$pyv}" "${running:-none}"
-        if [[ -n "$tv" ]]; then
+        if [[ "$tv_bad" -eq 1 ]]; then
+            add_finding broken shellcheck "$CPF_TOOL_PIN_ERROR" \
+                "write one exact version: shellcheck <X.Y.Z>"
+        elif [[ -n "$tv" ]]; then
             add_finding broken shellcheck "$CPF_TOOL_PIN_ERROR" \
                 "make the pinned version installable: add its release checksums to .cpf/shellcheck-checksums (<version> <os>.<arch> <sha256>), or check that the release download works from here"
         else
             add_finding broken shellcheck "$CPF_TOOL_PIN_ERROR" \
-                "create the environment (uv sync) or set up uv in this job"
+                "create the environment (uv sync --frozen --inexact) or set up uv in this job"
         fi
         return 0
     fi

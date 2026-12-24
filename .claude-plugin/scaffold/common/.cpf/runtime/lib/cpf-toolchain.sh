@@ -24,7 +24,10 @@
 #           workspace. A missing manager fails the sync with its name;
 #           there is no fallback to npm. Corepack may download it: that is
 #           an install like any other, never run by a gate.)
-#   uv      uv.lock: `uv sync --frozen`
+#   uv      uv.lock: `uv sync --frozen --inexact`, with --extra/--group for
+#           each extra or group that holds a linter or test tool cpf runs, or
+#           that is installed already (_cpf_tc_uv_flags). --inexact: nothing
+#           the project installed another way is removed
 # A checkout with no step has nothing to sync and is always current.
 #
 # Each step depends only on its own inputs (go.sum and Cargo.lock belong to
@@ -33,16 +36,21 @@
 #           lib/cpf-mise.sh) with its mise.lock, .tool-versions, and the
 #           local overrides mise applies (mise.local.toml, mise.<env>.toml,
 #           config.local.toml)
-#   npm     package.json, package-lock.json, .npmrc (node root and checkout
-#           root); marker node_modules/.package-lock.json (content hash)
+#   npm     package.json, package-lock.json, npm-shrinkwrap.json, .npmrc
+#           (node root and checkout root); marker
+#           node_modules/.package-lock.json (content hash)
 #   pnpm    package.json, pnpm-lock.yaml, pnpm-workspace.yaml, .pnpmfile.cjs,
 #           .npmrc; markers node_modules/.modules.yaml and .pnpm/lock.yaml
 #   yarn    package.json, yarn.lock, .yarnrc, .yarnrc.yml; marker
 #           node_modules/.yarn-integrity (1) or .yarn/install-state.gz (2+)
 #   bun     package.json, bun.lock(b), bunfig.toml, .npmrc; marker the
 #           node_modules directory's mtime
-#   uv      uv.lock, pyproject.toml, .python-version, uv.toml; marker
+#   uv      uv.lock, pyproject.toml, .python-version(s), uv.toml; marker
 #           .venv/pyvenv.cfg (content hash plus mtime and size)
+# The pin files no step installs but the pin check acts on (.tool-versions,
+# .cpf/shellcheck-checksums) are in every stamp and fingerprint with a step
+# ("pins|src:..."): a change alone re-stamps, but it is new content for an
+# automatic sync.
 #
 # Stamp: $(git rev-parse --git-dir)/cpf-toolchain.stamp, per worktree, JSON:
 #   {"schema": 2, "key": "<entries on one line>", "runtime_version": "...",
@@ -61,7 +69,7 @@
 #           pnpm-lock.yaml
 #   yarn,   no cheap accurate check: the marker rule (the install record
 #   bun     exists and is newer than the lockfile and package.json)
-#   uv      `uv sync --frozen --check` with a .venv (an older uv without
+#   uv      the sync command with --check and a .venv (an older uv without
 #           --check: the marker exists and is newer than uv.lock and
 #           pyproject.toml)
 #   mise    nothing the config declares is missing (`mise ls --missing`;
@@ -83,6 +91,15 @@
 # from an explicit run (verify.sh, pins.sh status) adds the fingerprint
 # alone: that content is installed here, but at no known commit. Nothing a
 # trigger runs writes this file.
+#
+# Lock: $(git rev-parse --git-dir)/cpf-toolchain.lock, a directory:
+#   pid          the pins.sh process that holds it
+#   start.<pid>  when that process started: a pid the system has reused is
+#                not the holder
+#   work         "<pid> <start>" lines of the processes that install; while
+#                one of them lives the lock is held, also when the holder
+#                was killed (kill -9)
+#   token        the holder's proof of ownership
 
 _CPF_TC_INIT=0
 CPF_TC_ROOT=""
@@ -301,7 +318,10 @@ cpf_toolchain_step_cmd() {
             fi
             ;;
         bun) printf 'bun install --frozen-lockfile (in %s)\n' "$CPF_TC_NODE_LOCKDIR" ;;
-        uv) printf 'uv sync --frozen\n' ;;
+        uv)
+            _cpf_tc_uv_flags
+            printf 'uv sync --frozen --inexact%s\n' "${CPF_TC_UV_FLAGS[*]:+ ${CPF_TC_UV_FLAGS[*]}}"
+            ;;
         custom) printf '%s\n' "$CPF_TC_SYNC_CMD" ;;
     esac
 }
@@ -309,15 +329,19 @@ cpf_toolchain_step_cmd() {
 # Project mise configs beyond mise.toml/.mise.toml that exist (mise reads
 # them all; measured with mise 2026.12 `mise config ls`).
 # Local and per-environment mise configs that exist (mise.local.toml,
-# mise.<env>.toml, config.local.toml, conf.d/*.local.toml). Not pin
-# sources (lib/cpf-mise.sh), but mise applies them: hashed so a change is
-# noticed, and counted as able to run code for automatic syncs.
+# mise.<env>.toml, config.local.toml, conf.d/*.local.toml), and .miserc.toml,
+# which selects the environments. Not pin sources (lib/cpf-mise.sh), but
+# mise applies them: hashed so a change is noticed, and counted as able to
+# run code for automatic syncs.
 _cpf_tc_mise_overrides() {
-    local f
-    for f in mise.local.toml .mise.local.toml mise/config.local.toml .mise/config.local.toml \
-        .config/mise/config.local.toml mise/conf.d/*.local.toml .mise/conf.d/*.local.toml \
-        .config/mise/conf.d/*.local.toml mise.*.toml .mise.*.toml; do
-        [[ -f "$CPF_TC_ROOT/$f" ]] && printf '%s\n' "$f"
+    local f r="$CPF_TC_ROOT"
+    for f in "$r"/mise.*.toml "$r"/.mise.*.toml "$r"/.config/mise.*.toml \
+        "$r"/mise/config.*.toml "$r"/.mise/config.*.toml "$r"/.config/mise/config.*.toml \
+        "$r"/mise/mise.*.toml "$r"/.config/mise/mise.*.toml \
+        "$r"/mise/conf.d/*.local.toml "$r"/.mise/conf.d/*.local.toml \
+        "$r"/.config/mise/conf.d/*.local.toml \
+        "$r"/.miserc.toml "$r"/.config/miserc.toml "$r"/.config/mise/miserc.toml "$r"/mise/miserc.toml; do
+        [[ -f "$f" ]] && printf '%s\n' "${f#"$r"/}"
     done
     return 0
 }
@@ -342,7 +366,8 @@ _cpf_tc_step_sources() {
             _cpf_tc_mise_overrides
             ;;
         npm)
-            printf '%s\n' "${np}package.json" "${np}package-lock.json" "${np}.npmrc"
+            # npm reads an npm-shrinkwrap.json before package-lock.json.
+            printf '%s\n' "${np}package.json" "${np}package-lock.json" "${np}npm-shrinkwrap.json" "${np}.npmrc"
             [[ -z "$np" ]] || printf '%s\n' .npmrc
             ;;
         pnpm | yarn | bun)
@@ -352,11 +377,12 @@ _cpf_tc_step_sources() {
                 "${np}.npmrc" "${lp}.npmrc" .npmrc
             case "$1" in
                 pnpm) printf '%s\n' "${lp}pnpm-workspace.yaml" "${lp}.pnpmfile.cjs" ;;
-                yarn) printf '%s\n' "${lp}.yarnrc" "${lp}.yarnrc.yml" ;;
+                yarn) printf '%s\n' "${lp}.yarnrc" "${lp}.yarnrc.yml" .yarnrc .yarnrc.yml ;;
                 bun) printf '%s\n' "${lp}bunfig.toml" ;;
             esac
             ;;
-        uv) printf '%s\n' uv.lock pyproject.toml .python-version uv.toml ;;
+        uv) printf '%s\n' uv.lock pyproject.toml .python-version .python-versions uv.toml ;;
+        pins) printf '%s\n' .tool-versions .cpf/shellcheck-checksums ;;
         custom)
             _cpf_tc_step_sources mise
             _cpf_tc_step_sources npm
@@ -403,7 +429,7 @@ _cpf_tc_step_markers() {
 # fingerprint hashes). One git hash-object over every file that exists.
 _cpf_tc_state() {
     local files=() tags=() f s hashes="" h i=0 version steps missing="" seen
-    for s in "${CPF_TC_STEPS[@]:-}"; do
+    for s in "${CPF_TC_STEPS[@]:-}" pins; do
         [[ -n "$s" ]] || continue
         seen=$'\n'
         while IFS= read -r f; do
@@ -489,24 +515,82 @@ cpf_toolchain_command() {
     printf 'bash %s %s\n' "$p" "${1:-ensure}"
 }
 
-# Return 0 when a live sync holds the lock (sets CPF_TC_LOCK_PID). A lock
-# without a pid younger than a minute is being taken: held.
+# Is process <pid> alive (a zombie is not)? Sets CPF_TC_PROC to what tells
+# it from a later process with the same pid: its start time. Linux (any
+# userland; busybox ps has no lstart): /proc, no process started. Elsewhere
+# ps, in a fixed locale and zone. Empty when it cannot be read (no ps, a
+# sandbox that forbids it).
+CPF_TC_PROC=""
+_cpf_tc_proc() {
+    local pid="$1" stat="" boot="" state a b c d e f
+    CPF_TC_PROC=""
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    if [[ -r /proc/self/stat ]]; then
+        { IFS= read -r -d '' stat <"/proc/$pid/stat"; } 2>/dev/null || true
+        if [[ -n "$stat" ]]; then
+            # "<pid> (<name>) <state> ..."; the name can hold anything.
+            # The start time, in ticks since boot, is field 22.
+            read -r state a a a a a a a a a a a a a a a a a a b c <<<"${stat##*) }" || true
+            [[ "$state" != [ZXx] ]] || return 1
+            { IFS= read -r boot </proc/sys/kernel/random/boot_id; } 2>/dev/null || true
+            [[ "$b" =~ ^[0-9]+$ ]] && CPF_TC_PROC="$boot.$b"
+            return 0
+        fi
+    else
+        stat="$(LC_ALL=C TZ=UTC0 ps -o stat= -o lstart= -p "$pid" 2>/dev/null)" || stat=""
+        read -r state b c d e f <<<"$stat" || true
+        if [[ -n "$state" ]]; then
+            [[ "$state" != Z* ]] || return 1
+            [[ -n "$f" ]] && CPF_TC_PROC="${b}_${c}_${d}_${e}_${f}"
+            return 0
+        fi
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+
+# Is <pid>, recorded in <lock> with start time <start>, still that process?
+# Without both start times (an older cpf's lock, no ps) a live pid counts
+# for an hour after the lock last changed, no longer: it may be reused.
+_cpf_tc_holder_live() { # <lock> <pid> <start>
+    _cpf_tc_proc "$2" || return 1
+    if [[ -n "$3" && -n "$CPF_TC_PROC" ]]; then
+        # Not a bare return: called from a trap, bash 5 would then return
+        # the status from before the trap.
+        [[ "$3" == "$CPF_TC_PROC" ]] || return 1
+        return 0
+    fi
+    [[ -z "$(find "$1" -maxdepth 0 -mmin +60 2>/dev/null)" ]]
+}
+
+# Return 0 when a live sync holds the lock (sets CPF_TC_LOCK_PID): the
+# process that took it, or an install it left behind. A lock without a pid
+# younger than a minute is being taken: held.
 cpf_toolchain_locked() {
-    local lock pid=""
+    local lock pid="" start="" work=""
     lock="$(cpf_toolchain_lock_dir)"
     CPF_TC_LOCK_PID=""
     [[ -d "$lock" ]] || return 1
-    [[ -f "$lock/pid" ]] && pid="$(<"$lock/pid")"
+    # The files can go away between a test and a read.
+    { IFS= read -r pid <"$lock/pid"; } 2>/dev/null || true
     if [[ -z "$pid" ]]; then
         if [[ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
             return 1
         fi
         return 0
     fi
-    if kill -0 "$pid" 2>/dev/null; then
+    { IFS= read -r start <"$lock/start.$pid"; } 2>/dev/null || true
+    if _cpf_tc_holder_live "$lock" "$pid" "$start"; then
         CPF_TC_LOCK_PID="$pid"
         return 0
     fi
+    { IFS= read -r -d '' work <"$lock/work"; } 2>/dev/null || true
+    while read -r pid start; do
+        [[ -n "$pid" ]] || continue
+        if _cpf_tc_holder_live "$lock" "$pid" "$start"; then
+            CPF_TC_LOCK_PID="$pid"
+            return 0
+        fi
+    done <<<"$work"
     return 1
 }
 
@@ -620,13 +704,92 @@ _cpf_tc_npm_installed() {
     return "$rc"
 }
 
-# uv: `uv sync --frozen --check` (no changes made) with a .venv; without
-# uv, or an older uv without --check (usage error), the marker rule.
+# The extras and dependency groups a sync keeps, as CPF_TC_UV_FLAGS
+# (--extra <e>, --group <g>): plain `uv sync` installs the default groups
+# only. Those that hold a tool cpf runs, and those whose requirements are all
+# installed already. Read from uv.lock and the .venv's *.dist-info names; uv
+# is not run. None when the lock declares conflicts between them: which ones
+# go together is the project's to say (toolchain.sync_command).
+CPF_TC_UV_FLAGS=()
+_cpf_tc_uv_flags() {
+    local d have="" flag
+    CPF_TC_UV_FLAGS=()
+    [[ -f "$CPF_TC_ROOT/uv.lock" ]] || return 0
+    for d in "$CPF_TC_ROOT"/.venv/lib/python*/site-packages/*.dist-info; do
+        [[ -d "$d" ]] || continue
+        d="${d##*/}"
+        have+="${d%%-*} "
+    done
+    while IFS= read -r flag; do
+        [[ "$flag" =~ ^(extra|group)\ ([A-Za-z0-9][A-Za-z0-9._-]*)$ ]] || continue
+        CPF_TC_UV_FLAGS+=("--${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+    done < <(awk -v have="$have" '
+        BEGIN {
+            n = split(tolower(have), h, " ")
+            for (i = 1; i <= n; i++) { gsub(/[_.]+/, "-", h[i]); inst[h[i]] = 1 }
+            n = split("ruff black mypy pytest shellcheck-py", h, " ")
+            for (i = 1; i <= n; i++) tool[h[i]] = 1
+        }
+        function finish() {
+            if (key != "" && (linter || (all && some))) out = out kind " " key "\n"
+            key = ""
+        }
+        # The requirements on one line; one with a marker may not apply here.
+        function reqs(s,   name, rest) {
+            while (match(s, /\{ *name *= *"[^"]*"/)) {
+                name = substr(s, RSTART, RLENGTH)
+                rest = substr(s, RSTART + RLENGTH)
+                sub(/^[^"]*"/, "", name)
+                sub(/"$/, "", name)
+                if (name in tool) linter = 1
+                if (name in inst) some = 1
+                else if (rest !~ /^[^}]*marker *=/) all = 0
+                s = rest
+            }
+        }
+        { sub(/\r$/, "") }
+        /^conflicts *=/ { conflict = 1; exit }
+        /^\[/ {
+            finish(); kind = ""
+            if ($0 == "[[package]]") root = 0
+            else if ($0 == "[package.optional-dependencies]" && root) kind = "extra"
+            else if ($0 == "[package.dev-dependencies]" && root) kind = "group"
+            else if ($0 == "[manifest.dependency-groups]") kind = "group"
+            next
+        }
+        kind == "" && /^source *= *\{ *(virtual|editable) *= *"\." *\}/ { root = 1; next }
+        kind == "" { next }
+        /^[^ \t].*= *\[/ {
+            finish()
+            key = $1; gsub(/"/, "", key)
+            linter = 0; some = 0; all = 1
+            reqs(substr($0, index($0, "[") + 1))
+            next
+        }
+        key != "" { reqs($0) }
+        END { finish(); if (!conflict) printf "%s", out }' "$CPF_TC_ROOT/uv.lock" 2>/dev/null)
+    return 0
+}
+
+# cpf_toolchain_uv_flags <dir>: the same flags for the uv.lock in <dir>, on
+# one line; nothing when there are none. The CI templates call this.
+cpf_toolchain_uv_flags() {
+    local CPF_TC_ROOT="$1"
+    _cpf_tc_uv_flags || return 0
+    [[ "${#CPF_TC_UV_FLAGS[@]}" -eq 0 ]] || printf '%s\n' "${CPF_TC_UV_FLAGS[*]}"
+}
+
+# uv: the sync command with --check (no changes made) and a .venv; without
+# uv, or an older uv without --check (usage error), the marker rule. Extras
+# and groups cpf does not know about are not a reason to call the
+# environment stale (--inexact), and never removed by the sync.
 _cpf_tc_uv_installed() {
     local v="$CPF_TC_ROOT/.venv/pyvenv.cfg" out rc=0
     [[ -f "$v" ]] || return 1
     if command -v uv >/dev/null 2>&1; then
-        out="$(cd "$CPF_TC_ROOT" && uv sync --frozen --check </dev/null 2>&1)" || rc=$?
+        _cpf_tc_uv_flags
+        out="$(cd "$CPF_TC_ROOT" && uv sync --frozen --inexact ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} \
+            --check </dev/null 2>&1)" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
             grep -qi 'would create' <<<"$out" && return 1
             return 0

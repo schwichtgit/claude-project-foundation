@@ -16,6 +16,7 @@
 # its exit status is this hook's. The cpf part never fails a git command.
 
 set -u
+unset CDPATH
 
 # The trusted-runtime record: "<git hash-object> <path>" per file under
 # .cpf/runtime/, sorted by path. Inline here on purpose: this file is a
@@ -56,11 +57,24 @@ _cpf_runtime_trusted() { # <checkout root>
     return 1
 }
 
+# Drop the PATH entries that are relative or inside the checkout: a branch
+# must not supply the programs an automatic trigger runs.
+_cpf_safe_path() { # <checkout root>
+    local p out="" IFS=:
+    for p in $PATH; do
+        [[ "$p" == /* && "$p/" != "$1"/* ]] || continue
+        out="${out:+$out:}$p"
+    done
+    PATH="$out"
+}
+
 rc=0
 if [[ -x "$0.cpf-chained" ]]; then
     "$0.cpf-chained" "$@" || rc=$?
 fi
 
+# git runs this hook at the top of the checkout.
+_cpf_safe_path "$PWD"
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit "$rc"
 # Runtimes without toolchain support (a branch cut before it): nothing.
 if [[ -f "$ROOT/.cpf/runtime/lib/cpf-toolchain.sh" ]] && _cpf_runtime_trusted "$ROOT"; then
