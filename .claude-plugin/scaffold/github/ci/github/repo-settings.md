@@ -131,6 +131,30 @@ scanner gets its own triggers (for example, container scanning only
 when a Dockerfile changes), and ownership stays clear. Add Trivy,
 Grype, or other container scanners the same way.
 
+## 5. Pins in the Workflows
+
+- **Actions** are pinned to a commit SHA with the version as a comment,
+  and runners to an Ubuntu release. cpf upgrades bump them. The
+  projected `dependabot.yml` also opens pull requests for them, which
+  gives fixes sooner; but `ci-base.yml` is cpf-owned, so after merging
+  one the next upgrade reports it as locally modified and writes the new
+  version to `.cpf/pending/`. To leave its pins to cpf, add this to the
+  `github-actions` entry:
+
+  ```yaml
+  exclude-paths:
+    - '.github/workflows/ci-base.yml'
+  ```
+
+- **Node** comes from `.nvmrc` or `.node-version` in the node root or the
+  project root, or a `nodejs` line in `.tool-versions`; without one, a
+  pinned node 22.
+- **Node linters** are installed from the project's lockfile with its own
+  package manager (npm, pnpm, yarn, or bun) at the version
+  `packageManager` in `package.json` declares, without lifecycle scripts.
+- **mise** is optional: with a mise config in the project, the workflows
+  install its tools and use them before any other, node included.
+
 ## Reference Copies
 
 `ci/github/` holds reference copies of the projected files

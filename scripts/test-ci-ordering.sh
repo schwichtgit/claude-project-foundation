@@ -7,7 +7,8 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 
 # CI ordering rules that prevent races and false greens:
 # - a required summary job that runs under always() fails on any result
-#   other than success or skipped (cancelled included);
+#   other than success, skipped and cancelled included
+#   (test-ci-templates.sh runs its script with every result);
 # - the GitHub CI entry workflows have a concurrency group;
 # - GitLab lint jobs are interruptible and the release job is not.
 
@@ -26,10 +27,10 @@ fail() {
 
 for f in .github/workflows/ci.yml \
     .claude-plugin/scaffold/github/.github/workflows/ci-base.yml; do
-    if grep -q '== "failure"' "$f"; then
-        fail "$f: summary passes cancelled jobs (checks only == \"failure\")"
-    elif grep -q 'success | skipped)' "$f"; then
-        pass "$f: summary fails on any result but success or skipped"
+    if grep -qE '== "?failure|success \| skipped' "$f"; then
+        fail "$f: summary passes jobs that did not run"
+    elif grep -qF "\"\$result\" != success" "$f"; then
+        pass "$f: summary fails on any result but success"
     else
         fail "$f: summary result check not found"
     fi
@@ -38,10 +39,11 @@ done
 for f in .github/workflows/ci.yml \
     .claude-plugin/scaffold/github/.github/workflows/ci.yml; do
     if grep -q '^concurrency:' "$f" \
-        && grep -q "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$f"; then
-        pass "$f: concurrency group, cancelling only PR runs"
+        && grep -qF "group: ci-\${{ github.event.pull_request.number || github.run_id }}" "$f" \
+        && grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$f"; then
+        pass "$f: superseded PR runs are cancelled, every other run has its own group"
     else
-        fail "$f: missing concurrency group"
+        fail "$f: concurrency group missing, or shared by pushes"
     fi
 done
 

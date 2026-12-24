@@ -7,12 +7,13 @@
 # Require only `summary` in your protected-branch pipeline-success rules.
 #
 # cpf projects this file instead of ci/gitlab/gitlab-ci-base.yml when the
-# project has a mise.toml or .mise.toml. Every tool comes from the
+# project has a mise config (mise.toml or another name). Every tool comes from the
 # project's mise config, so this file names no image and installs nothing
 # from apt, apk, or an unpinned npm. The jobs run in the host
 # .gitlab-ci.yml's `default: image:`, a jdxcode/mise *-debian image pinned
 # by tag and digest (bash, git, and curl are in it). The mise config must
-# provide node, jq, shellcheck, and python (and uv when there is a uv.lock).
+# provide node, jq, and shellcheck, uv when there is a uv.lock, and the
+# toolchain of every other language the checks cover (go, for example).
 # This file is cpf-owned: keep Renovate out of it (see the host file).
 # ---------------------------------------------------------------------------
 
@@ -44,14 +45,106 @@ checks:
   interruptible: true
   before_script:
     - *cpf_mise_setup
+    # Node linters come from the project's lockfile, installed with its own
+    # package manager: npm, pnpm, yarn, or bun, at the version package.json
+    # declares ("packageManager"), without lifecycle scripts. The lockfile
+    # is in the node root ("node": {"root"} in .cpf/policy.json, default
+    # the project root) or, for a workspace, in the project root.
+    # There is no unpinned fallback here: without a lockfile, the mise
+    # config provides the linters.
+    # Every CI template has this same script.
     - |
       root="$(jq -r '.node.root // "."' .cpf/policy.json 2>/dev/null || echo .)"
-      if [ -f "$root/package-lock.json" ]; then
-        npm ci --ignore-scripts --prefix "$root"
+      mise=""
+      if command -v mise >/dev/null 2>&1; then
+        mise="$(CPF_PROJECT_ROOT=. bash -c '. .cpf/runtime/lib/cpf-mise.sh && cpf_mise_configs' 2>/dev/null || true)"
       fi
-      if [ -f uv.lock ]; then
-        uv sync --frozen
+      if [ -n "$mise" ]; then
+        # The node that mise pins, ahead of any other on PATH.
+        mise_env="$(mise env -s bash)"
+        eval "$mise_env"
       fi
+      dir="$root"
+      lock=""
+      for d in "$root" .; do
+        for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+          if [ -z "$lock" ] && [ -f "$d/$f" ]; then
+            dir="$d"
+            lock="$f"
+          fi
+        done
+      done
+      # pm: the command; pkg: its npm package; major: when the project
+      # declares no version.
+      pm=""
+      case "$lock" in
+        package-lock.json | npm-shrinkwrap.json)
+          npm ci --ignore-scripts --prefix "$dir"
+          ;;
+        pnpm-lock.yaml)
+          pm=pnpm pkg=pnpm major=10
+          # Lockfile 5.x was written by pnpm 7 or older, 6.x by pnpm 8.
+          case "$(sed -n "s/^lockfileVersion: *//p" "$dir/$lock" | tr -d "'")" in
+            5.*) major=7 ;;
+            6.*) major=8 ;;
+          esac
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+        yarn.lock)
+          if grep -q '^__metadata:' "$dir/$lock"; then
+            # Yarn 2 or later. The runtime needs node_modules, not PnP.
+            pm=yarn pkg=@yarnpkg/cli-dist major=4
+            export YARN_NODE_LINKER=node-modules YARN_ENABLE_SCRIPTS=false
+            set -- install --immutable
+          else
+            pm=yarn pkg=yarn major=1
+            set -- install --frozen-lockfile --ignore-scripts
+          fi
+          ;;
+        bun.lock | bun.lockb)
+          pm=bun pkg=bun major=1
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+      esac
+      if [ -n "$pm" ]; then
+        # The version package.json declares, else the one on PATH (from mise,
+        # for example), else the newest that reads the lockfile.
+        want="$(jq -r --arg pm "$pm" '
+          [(.packageManager // "" | strings | select(startswith($pm + "@"))
+              | split("@")[1] | split("+")[0]),
+            (.devEngines.packageManager // empty | if type == "array" then .[] else . end
+              | select(.name == $pm) | .version // empty)][0] // empty
+        ' "$dir/package.json" 2>/dev/null || true)"
+        have="$(cd "$dir" && "$pm" --version 2>/dev/null || true)"
+        case "$pkg:$have" in
+          @yarnpkg/cli-dist:1.*) have="" ;; # yarn 1 cannot read this lockfile
+        esac
+        # Yarn rewrites the lockfile format between minor versions: no guess.
+        if [ "$pkg:$want$have" = @yarnpkg/cli-dist: ] && ! grep -qs '^yarnPath:' "$dir/.yarnrc.yml"; then
+          echo "$dir/package.json must name the yarn version (packageManager: yarn@X.Y.Z)" >&2
+          exit 1
+        fi
+        bin="$pm"
+        if [ -n "$want" ] || [ -z "$have" ]; then
+          if [ -z "$want" ]; then
+            echo "$dir/package.json declares no packageManager: using $pm $major (unpinned)"
+            want="$major"
+          fi
+          # Installed outside the project: npm refuses to run in one whose
+          # devEngines names another package manager.
+          tools="$(mktemp -d)"
+          cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
+          (cd "$tools" && npm install --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+          bin="$tools/node_modules/.bin/$pm"
+        fi
+        (cd "$dir" && "$bin" "$@")
+      fi
+    # Python tools (ruff, black, mypy) come from the project's uv
+    # environments; uv from the mise config.
+    - |
+      git ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+        uv sync --frozen --project "$(dirname "$f")" </dev/null
+      done
   script:
     - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
     - bash .cpf/runtime/pins.sh check
@@ -80,10 +173,15 @@ commit-standards:
   # A newer pipeline for the same MR may cancel this one (auto-cancel
   # redundant pipelines). The release job is never interruptible.
   interruptible: true
-  # python (from the mise config) runs the emoji check.
+  # The whole history: GitLab clones 20 commits by default, and commits
+  # beyond the clone's edge would not be checked.
+  variables:
+    GIT_DEPTH: 0
   before_script: *cpf_mise_setup
   script:
-    - git fetch --quiet origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    - |
+      target="$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+      git fetch --quiet origin "+refs/heads/$target:refs/remotes/origin/$target"
     # Run both checks so every problem is reported, then fail. GitLab
     # uses the MR title as the squash commit message.
     - |

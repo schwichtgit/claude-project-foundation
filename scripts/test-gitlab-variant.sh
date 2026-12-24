@@ -63,6 +63,39 @@ D="$TMP/dotmise"
 mkdir -p "$D"
 touch "$D/.mise.toml"
 expect mise "$(bash "$V" detect "$D")" ".mise.toml"
+# Every project config mise reads, and names that look like one but are
+# not (the list measured with mise, highest precedence first).
+CONFIGS=(.mise.toml mise.toml mise/config.toml mise/conf.d/go/mise.toml
+    mise/conf.d/go.toml .mise/config.toml .mise/conf.d/go/mise.toml
+    .mise/conf.d/go.toml .config/mise.toml .config/mise/mise.toml
+    .config/mise/config.toml .config/mise/conf.d/go/mise.toml
+    .config/mise/conf.d/go.toml)
+NOT_CONFIGS=(mise/mise.toml .mise/mise.toml mise.local.toml .mise.local.toml
+    mise.ci.toml mise/config.local.toml .config/mise/config.local.toml
+    mise/conf.d/.go.toml mise/conf.d/.go/mise.toml mise/conf.d/go/other.toml
+    .config/mise/conf.d/.go.toml mise.lock .tool-versions)
+# The runtime has the same list (cpf_mise_configs): both must agree on
+# every name, or the CI base and the checks disagree about mise.
+MISE_LIB="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime/lib/cpf-mise.sh"
+runtime_says() {
+    if [[ -n "$(CPF_PROJECT_ROOT="$1" bash -c 'source "$1"; cpf_mise_configs' _ "$MISE_LIB" 2>/dev/null)" ]]; then
+        echo mise
+    else
+        echo default
+    fi
+}
+n=0
+for want in mise default; do
+    if [[ "$want" == mise ]]; then names=("${CONFIGS[@]}"); else names=("${NOT_CONFIGS[@]}"); fi
+    for f in "${names[@]}"; do
+        n=$((n + 1))
+        D="$TMP/names/$n"
+        mkdir -p "$(dirname "$D/$f")"
+        touch "$D/$f"
+        expect "$want" "$(bash "$V" detect "$D")" "detect with only $f"
+        expect "$want" "$(runtime_says "$D")" "the runtime's cpf_mise_configs with only $f"
+    done
+done
 
 echo ""
 echo "=== host-ci: the default template is left alone without mise ==="
@@ -134,6 +167,310 @@ if [[ "$(grep -c '^default:' "$TMP/has-default.out")" -eq 1 ]] \
 else
     fail "host default: not kept"
 fi
+
+echo ""
+echo "=== host-ci: common host layouts give the same document, switched ==="
+# Every output is parsed with a YAML parser (js-yaml, from node_modules)
+# and compared with the parsed input: only the include path of the cpf
+# base and the default image may differ. GitLab rejects `image:` together
+# with `default: image:`, so that combination must never be printed.
+cat >"$TMP/compare.js" <<'EOF'
+const fs = require('fs');
+const yaml = require(process.argv[2]);
+const load = (f) => yaml.loadAll(fs.readFileSync(f, 'utf8'));
+const [, , , inFile, outFile, where] = process.argv;
+const before = load(inFile);
+const after = load(outFile);
+const OLD = 'ci/gitlab/gitlab-ci-base.yml';
+const NEW = 'ci/gitlab/gitlab-ci-base.mise.yml';
+const die = (m) => { console.log(m); process.exit(1); };
+const image = /^jdxcode\/mise:[0-9.]+-debian@sha256:[0-9a-f]{64}$/;
+const doc = after[after.length - 1];
+if (JSON.stringify(doc.include).split(NEW).length !== 2) die('mise base not included once');
+if (doc.image !== undefined && doc.default && doc.default.image !== undefined)
+  die('both image: and default: image:');
+if (where === 'added') {
+  if (!doc.default || !image.test(doc.default.image)) die('no pinned default image');
+  delete doc.default.image;
+  if (before[before.length - 1].default == null) {
+    if (Object.keys(doc.default).length) die('default: has other keys');
+    delete doc.default;
+    delete before[before.length - 1].default;
+  }
+}
+const switchBase = (v) => JSON.parse(JSON.stringify(v).split(OLD).join(NEW));
+const last = before[before.length - 1];
+last.include = switchBase(last.include);
+if (JSON.stringify(before) !== JSON.stringify(after)) die('other content changed: ' + JSON.stringify(after));
+EOF
+JSYAML="$REPO_ROOT/node_modules/js-yaml"
+[[ -d "$JSYAML" ]] || cpf_test_skip "node_modules/js-yaml not found (run npm ci)"
+# GitLab parses with Ruby's psych: check with it too where ruby exists.
+ruby_parses() {
+    command -v ruby >/dev/null 2>&1 || return 0
+    ruby -ryaml -e 'YAML.parse_stream(File.read(ARGV[0]))' "$1" >/dev/null 2>&1
+}
+# layout <label> <added|kept>: the host file is on stdin.
+layout() {
+    local label="$1" where="$2" rc=0 out
+    cat >"$TMP/in.yml"
+    bash "$V" host-ci "$TMP/in.yml" >"$TMP/out.yml" 2>"$TMP/err" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        fail "$label: rc $rc: $(cat "$TMP/err")"
+    elif ! out="$(node "$TMP/compare.js" "$JSYAML" "$TMP/in.yml" "$TMP/out.yml" "$where" 2>&1)"; then
+        fail "$label: $(grep -m 1 . <<<"$out") in: $(tr '\n' '|' <"$TMP/out.yml")"
+    elif ! ruby_parses "$TMP/out.yml"; then
+        fail "$label: ruby cannot parse the output"
+    elif [[ "$where" == kept ]] && ! grep -q 'already sets' "$TMP/err"; then
+        fail "$label: no note about the image the host already sets"
+    else
+        pass "$label"
+    fi
+}
+layout "the scaffold template" added <"$HOST_TEMPLATE"
+layout "unindented include list" added <<'EOF'
+include:
+- local: /ci/gitlab/gitlab-ci-base.yml
+- local: /ci/extra.yml
+
+test:
+  script:
+  - make test
+EOF
+layout "unindented list, no blank line, comment before the job" added <<'EOF'
+stages: [lint, test, release]
+include:
+- local: /ci/gitlab/gitlab-ci-base.yml
+# The unit tests.
+test:
+  script: [make test]
+EOF
+layout "blank lines and comments inside the list" added <<'EOF'
+include:
+
+  # cpf
+  - local: /ci/gitlab/gitlab-ci-base.yml
+
+  # ours: gitlab-ci-base.yml must stay first
+  - local: /ci/extra.yml
+
+# Not indented, still inside the list.
+  - project: group/ci
+    file: /templates/build.yml
+
+test:
+  script: [make test]
+EOF
+layout "plain string" added <<'EOF'
+include: ci/gitlab/gitlab-ci-base.yml
+test:
+  script: [make test]
+EOF
+layout "list of strings, quoted" added <<'EOF'
+include:
+  - "/ci/gitlab/gitlab-ci-base.yml"
+  - '/ci/extra.yml'
+EOF
+layout "mapping" added <<'EOF'
+include:
+  local: /ci/gitlab/gitlab-ci-base.yml
+test:
+  script: [make test]
+EOF
+layout "flow list on one line" added <<'EOF'
+include: [{ local: /ci/extra.yml }, { local: /ci/gitlab/gitlab-ci-base.yml }] # both
+test:
+  script: [make test]
+EOF
+layout "flow list over several lines" added <<'EOF'
+include: [
+  /ci/gitlab/gitlab-ci-base.yml,
+  /ci/extra.yml,
+  ]
+test:
+  script: [make test]
+EOF
+# A closing bracket in column 0: js-yaml rejects it, GitLab's parser
+# (Ruby's psych) accepts it.
+printf 'include: [\n  /ci/gitlab/gitlab-ci-base.yml,\n]\ntest:\n  script: [make]\n' >"$TMP/in.yml"
+bash "$V" host-ci "$TMP/in.yml" >"$TMP/out.yml"
+if [[ "$(grep -n '^]$' "$TMP/out.yml" | cut -d: -f1)" -lt "$(grep -n '^default:$' "$TMP/out.yml" | cut -d: -f1)" ]] \
+    && ruby_parses "$TMP/out.yml"; then
+    pass "flow list with the closing bracket in column 0"
+else
+    fail "flow list with the closing bracket in column 0: $(tr '\n' '|' <"$TMP/out.yml")"
+fi
+layout "include last, after the jobs" added <<'EOF'
+test:
+  script:
+    - |
+      echo one
+
+      echo two
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+printf 'include:\n  - local: /ci/gitlab/gitlab-ci-base.yml' >"$TMP/nonl.yml"
+layout "no newline at the end of the file" added <"$TMP/nonl.yml"
+printf 'include:\r\n- local: /ci/gitlab/gitlab-ci-base.yml\r\n\r\ntest:\r\n  script: [make]\r\n' >"$TMP/crlf.yml"
+layout "CRLF line ends" added <"$TMP/crlf.yml"
+if [[ "$(grep -c $'\r$' "$TMP/out.yml")" -eq "$(grep -c '' "$TMP/out.yml")" ]]; then
+    pass "CRLF line ends: the added lines use them too"
+else
+    fail "CRLF line ends: mixed line ends"
+fi
+layout "document start, spec header" added <<'EOF'
+spec:
+  inputs:
+    env:
+      default: test
+---
+include:
+- local: /ci/gitlab/gitlab-ci-base.yml
+test:
+  script: [make test]
+EOF
+layout "the base path in a job is not touched" added <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+test:
+  script: [make test]
+  rules:
+    - changes: [ci/gitlab/gitlab-ci-base.yml]
+EOF
+layout "include rules" added <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+    rules:
+      - if: $CI_PIPELINE_SOURCE != "schedule"
+test:
+  script: [make test]
+EOF
+layout "top-level image:" kept <<'EOF'
+image: python:3.13
+include:
+- local: /ci/gitlab/gitlab-ci-base.yml
+test:
+  script: [make test]
+EOF
+layout "top-level image: as a mapping, after the include" kept <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+image:
+  name: python:3.13
+  entrypoint: [""]
+EOF
+layout "top-level image: and default: without one" kept <<'EOF'
+image: python:3.13
+default:
+  tags: [docker]
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+layout "default: with an image" kept <<'EOF'
+default:
+
+  # ours
+  tags: [docker]
+  image: registry.example/mise:1
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+layout "default: without an image gets one" added <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+default: # shared
+    tags:
+    - docker
+    before_script:
+      - echo "image: no"
+test:
+  image: python:3.13
+  script: [make test]
+EOF
+layout "empty default:" added <<'EOF'
+default:
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+layout "a job with its own image" added <<'EOF'
+include:
+- local: /ci/gitlab/gitlab-ci-base.yml
+image-build:
+  image: docker:28
+  script: [make image]
+EOF
+layout "already on the mise base, no image yet" added <<'EOF'
+include:
+- local: /ci/gitlab/gitlab-ci-base.mise.yml
+test:
+  script: [make test]
+EOF
+
+echo ""
+echo "=== host-ci: what it cannot switch safely is refused ==="
+# refuse <label> <text in the message>: nothing on stdout, exit 1.
+refuse() {
+    local label="$1" text="$2" rc=0
+    cat >"$TMP/in.yml"
+    bash "$V" host-ci "$TMP/in.yml" >"$TMP/out.yml" 2>"$TMP/err" || rc=$?
+    if [[ "$rc" -eq 1 && ! -s "$TMP/out.yml" ]] && grep -qF -- "$text" "$TMP/err" \
+        && grep -qF 'gitlab-ci-base.mise.yml' "$TMP/err"; then
+        pass "$label"
+    else
+        fail "$label: rc $rc, stdout $(grep -c '' "$TMP/out.yml") lines, stderr: $(cat "$TMP/err")"
+    fi
+}
+refuse "no include" "no top-level include" <<'EOF'
+test:
+  script: [make test]
+EOF
+refuse "include without the cpf base" "does not include" <<'EOF'
+include:
+  - local: /ci/extra.yml
+EOF
+refuse "the base only in a comment" "does not include" <<'EOF'
+include:
+  # - local: /ci/gitlab/gitlab-ci-base.yml
+  - local: /ci/extra.yml
+EOF
+refuse "the base of another project" "another project" <<'EOF'
+include:
+  - project: group/ci
+    file: /ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "the base by URL" "another project" <<'EOF'
+include:
+  - remote: https://example.com/ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "include twice" "more than one" <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+include:
+  - local: /ci/extra.yml
+EOF
+refuse "the base included twice" "more than once" <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+  - local: ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "default: on one line without an image" "default:" <<'EOF'
+default: { tags: [docker] }
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "default: that merges an anchor" "default:" <<'EOF'
+.shared: &shared
+  tags: [docker]
+default:
+  <<: *shared
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
+refuse "a file that is indented as a whole" "no top-level include" <<'EOF'
+  include:
+    - local: /ci/gitlab/gitlab-ci-base.yml
+EOF
 
 echo ""
 echo "=== active: the base a host uses today ==="

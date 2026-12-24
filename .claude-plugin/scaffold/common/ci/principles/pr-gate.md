@@ -19,13 +19,16 @@ The PR title becomes the squash-merge subject, so it must:
 - Pass the commit gate's prose rules
 
 The description must pass the prose rules too. In Claude Code sessions
-the `validate-pr` hook checks title and description on `gh pr create`;
-CI re-checks the title.
+the `validate-pr` hook checks title and description on `gh pr create` and
+`gh pr edit`; CI re-checks the title. The number of a new PR is not known
+yet, so the hook reserves at least three digits for it (65 characters).
 
 ### 3. Static Linters
 
 `.cpf/runtime/verify.sh --boundary ci` runs Prettier, markdownlint, and
-ShellCheck over the file sets in `.cpf/policy.json`.
+ShellCheck over the file sets in `.cpf/policy.json`, then the language
+lint of the [commit gate](commit-gate.md) over every tracked file. A linter
+that has files in scope but is not installed fails the job.
 
 ### 4. Project Checks (Claude Code sessions)
 
@@ -35,10 +38,22 @@ the `verify-quality` orchestrator set in `.cpf/policy.json`:
 | `orchestrator` | Runs                                                                                                              |
 | -------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `none`         | Built-in walk: ESLint, `tsc --noEmit`, `npm test`; Ruff, mypy, pytest; `cargo check`, Clippy; `go vet`, `go test` |
-| `task`         | `task lint` (failure blocks) and `task test` (failure warns)                                                      |
+| `task`         | `task lint` and `task test`                                                                                       |
 | `custom`       | `custom_command` via `sh -c`; `severity` decides block or warn                                                    |
 
-A failure blocks the session from stopping until it is fixed. These
+With every orchestrator the hook then runs the commit gate's language lint
+on the files that differ from `HEAD`.
+
+The built-in walk covers the project root and its direct subdirectories.
+Deeper projects with tests of their own that no walked workspace covers are
+named and handled as `on_missing_runner` says; include them with `task` or
+`custom`.
+
+A failure blocks the session from stopping until it is fixed. With
+`"test_failures": "warn"` in the `verify-quality` section a failing test
+run only warns. Tests that cannot run because their tool (pytest, cargo,
+go) is not installed fail too; `on_missing_runner` (`fail`, `warn`, `skip`)
+changes that. These
 checks do not run in CI unless the project's CI workflow adds them.
 
 ## Project Responsibility
@@ -50,8 +65,7 @@ workflow:
   `go build ./...`
 - **Full test suite** with zero failures
 - **Code coverage** against the threshold in the constitution
-- **Format checks** across the whole tree: `cargo fmt --check`,
-  `shfmt`, and Ruff format / `gofmt` (cpf checks those two on staged
-  files only)
+- **Format checks** for languages cpf does not format-check:
+  `cargo fmt --check`, `shfmt`
 - **Build** in a clean environment
 - **No merge conflict markers** in any file

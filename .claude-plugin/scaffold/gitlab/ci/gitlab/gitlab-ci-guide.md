@@ -7,15 +7,16 @@ GitLab CI for a cpf project uses two files:
 | `.gitlab-ci.yml`                                                      | skip         | Project; upgrade never touches    |
 | `ci/gitlab/gitlab-ci-base.yml` or `ci/gitlab/gitlab-ci-base.mise.yml` | overwrite    | cpf; included by `.gitlab-ci.yml` |
 
-A project gets one base. With a `mise.toml` or `.mise.toml` at the
-project root, init projects the mise base (see [mise](#mise)); every
-other project gets `ci/gitlab/gitlab-ci-base.yml`. mise is optional.
+A project gets one base. With a mise config (`mise.toml`, `.mise.toml`,
+or one under `mise/`, `.mise/`, or `.config/`), init projects the mise
+base (see [mise](#mise)); every other project gets
+`ci/gitlab/gitlab-ci-base.yml`. mise is optional.
 
 Every check runs through the cpf checks runtime in `.cpf/runtime/`,
 the same code as the Claude Code Stop hook and the git pre-commit hook,
 so a change that passes locally passes in CI. The files each linter
-covers come from `.cpf/policy.json`; tool versions come from
-`package-lock.json` (prettier, markdownlint-cli2) and `.tool-versions`
+covers come from `.cpf/policy.json`; tool versions come from the
+project's lockfile (prettier, markdownlint-cli2) and `.tool-versions`
 (shellcheck). At the CI boundary a linter the policy needs but cannot
 be found fails the job instead of being skipped.
 
@@ -26,19 +27,51 @@ tag and multi-arch digest: `node:22.24.0-slim@sha256:...` for `checks`
 and `summary`, `alpine:3.25.1@sha256:...` for `commit-standards` and
 `release`. cpf upgrades bump these pins. To run the jobs in another
 image, set `default: image:` (or a job's `image:`) in `.gitlab-ci.yml`.
-The base no longer defines or reads `NODE_VERSION`; a host job that
-uses it must set it.
+The default base still defines `NODE_VERSION`, the node version of its
+image, for host jobs that read it. Changing it does not change the image.
+The mise base does not define it.
 
-| Job                | Stage   | Runs on                   | Does                                                                                                                       |
-| ------------------ | ------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `checks`           | lint    | MRs, default branch, tags | `npm ci` (or unpinned `prettier@3 markdownlint-cli2` without a lockfile), then `bash .cpf/runtime/verify.sh --boundary ci` |
-| `commit-standards` | lint    | MRs only                  | Fetches the target branch, runs `commit-check.sh --range` over the MR commits and `--title` on the MR title                |
-| `summary`          | test    | MRs, default branch, tags | Terminal merge-gate job; `needs` the lint jobs (`optional: true`)                                                          |
-| `release`          | release | tags matching `v*`        | Compares the tag with `.claude-plugin/plugin.json`; skips when no plugin manifest exists                                   |
+Without lifecycle scripts, `checks` installs the node linters from the
+project's lockfile with its own package manager: npm, pnpm, yarn, or
+bun, at the version `packageManager` (or `devEngines.packageManager`) in
+`package.json` declares. The lockfile is in the node root (policy
+`"node": {"root": "<dir>"}`, default the project root) or, for a
+workspace, in the project root. A Yarn 2 or later project must declare
+its version or have a `yarnPath`; it is installed with `node_modules`,
+which the runtime needs, not PnP. Without a declared version, pnpm, yarn
+1, and bun run at the major version that reads the lockfile.
+
+| Job                | Stage   | Runs on                   | Does                                                                                                                                                                |
+| ------------------ | ------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checks`           | lint    | MRs, default branch, tags | Installs the node linters (unpinned `prettier@3 markdownlint-cli2` without any lockfile), then runs `bash .cpf/runtime/verify.sh --boundary ci` and `pins.sh check` |
+| `commit-standards` | lint    | MRs only                  | Clones the full history (`GIT_DEPTH: 0`), fetches the target branch, runs `commit-check.sh --range` over the MR commits and `--title` on the MR title               |
+| `summary`          | test    | MRs, default branch, tags | Terminal merge-gate job; `needs` the lint jobs (`optional: true`)                                                                                                   |
+| `release`          | release | tags matching `v*`        | Compares the tag with `.claude-plugin/plugin.json`; skips when no plugin manifest exists                                                                            |
+
+A `GIT_DEPTH` set in the project's CI/CD variables overrides the job's.
+When it leaves a clone that ends inside the MR's commits,
+`commit-standards` fails and says so instead of checking only some of
+them.
 
 The MR title is validated because GitLab uses it as the squash commit
 message. `release` only checks the version; it does not create a
 GitLab release.
+
+### Languages
+
+At the CI boundary the runtime also runs the commit hook's language
+lint over all tracked files: ESLint, ruff, black, gofmt and go vet, and
+YAML syntax. Python tools come from the project's uv
+environments: with a `uv.lock`, `checks` installs a pinned uv and runs
+`uv sync --frozen`.
+
+The default base's image has node but no go. For a Go project, use the
+mise base with go in the mise config (recommended: the version is then
+pinned), or set `image:` for `checks` in `.gitlab-ci.yml` to a
+Debian-based image with node, npm, and go. Otherwise
+`hooks.verify-quality.on_missing_runner` in `.cpf/policy.json` decides:
+`fail` (new projects) fails the job, `warn` or `skip` lets it pass
+without the go checks.
 
 ## Project-Specific Jobs
 
@@ -90,9 +123,11 @@ Projects that author their own Claude Code plugin can uncomment the
 rules, but takes every tool from the project's mise config. It names
 no image and installs nothing from apt, apk, or an unpinned npm. Each
 job runs `mise trust . && mise install` and
-`eval "$(mise env -s bash)"`; `checks` then runs
-`npm ci --ignore-scripts` in the node root when it has a
-`package-lock.json`, and `uv sync --frozen` when there is a `uv.lock`.
+`eval "$(mise env -s bash)"`; `checks` then installs the node linters
+from the project's lockfile as described above, and runs
+`uv sync --frozen` when there is a `uv.lock`. It has no unpinned
+fallback: without a node lockfile the mise config must provide prettier
+and markdownlint-cli2 when the policy has them.
 
 - The jobs run in the host file's `default: image:`. Use a
   `jdxcode/mise` `-debian` tag pinned by digest; the plain tag holds
@@ -100,14 +135,19 @@ job runs `mise trust . && mise install` and
 
   ```yaml
   default:
-    image: jdxcode/mise:2026.12.16-debian@sha256:dec4e9f65533b5d5c5ade66799c8fdb88cc338e781d28cef3322f345b6925e9a
+    image: jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e
   ```
 
-- The mise config must provide node, jq, shellcheck, and python (and uv
-  when there is a `uv.lock`). The image has bash, git, and curl.
+- The mise config must provide node, jq, and shellcheck, uv when there is
+  a `uv.lock`, and go for a Go project. The image has bash, git, and
+  curl.
 - A project that adds a mise config later keeps its base. Upgrade asks
   whether to switch, shows the `.gitlab-ci.yml` change, and on yes
-  projects the mise base; the old base stays until you remove it.
+  projects the mise base; the old base stays until you remove it. A
+  `.gitlab-ci.yml` that sets its own `image:` or `default: image:` keeps
+  it (GitLab rejects both together): change it to a `jdxcode/mise` image.
+  A file that cannot be switched safely is refused with the reason;
+  change the include and the image by hand.
 
 ## Renovate
 

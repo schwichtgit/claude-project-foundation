@@ -136,14 +136,14 @@ if grep -qE 'image:.*\$|:latest' <<<"$(code "$GITLAB_BASE")"; then
 else
   pass "gitlab-ci-base.yml pins images literally (no variable, no :latest)"
 fi
-hits="$(code "$GITLAB_MISE" | grep -nE '^[[:space:]]*image:|^default:|NODE_VERSION|apt-get|apk add|npm install|unpinned fallback' || true)"
+hits="$(code "$GITLAB_MISE" | grep -nE '^[[:space:]]*image:|^default:|NODE_VERSION|apt-get|apk add|npm install[^|]*(prettier|markdownlint)|unpinned fallback' || true)"
 if [[ -z "$hits" ]]; then
-  pass "gitlab-ci-base.mise.yml names no image and installs nothing outside mise"
+  pass "gitlab-ci-base.mise.yml names no image and no tool outside mise and the lockfiles"
 else
   fail "gitlab-ci-base.mise.yml: $hits"
 fi
 for want in 'mise trust . && mise install' "eval \"\$(mise env -s bash)\"" \
-  "npm ci --ignore-scripts --prefix \"\$root\"" 'uv sync --frozen' \
+  "npm ci --ignore-scripts --prefix \"\$dir\"" 'uv sync --frozen' \
   'bash .cpf/runtime/pins.sh check' 'bash .cpf/runtime/report.sh junit'; do
   if grep -qF -- "$want" <<<"$(code "$GITLAB_MISE")"; then
     pass "gitlab-ci-base.mise.yml runs: $want"

@@ -8,7 +8,7 @@
 # Images are pinned by tag and digest (multi-arch index digest), so every
 # pipeline runs the same image. To use another image, set `default: image:`
 # in the host .gitlab-ci.yml; the host file's keys override this file's.
-# Projects with a mise.toml use ci/gitlab/gitlab-ci-base.mise.yml instead.
+# Projects with a mise config use ci/gitlab/gitlab-ci-base.mise.yml instead.
 # This file is cpf-owned: keep Renovate out of it (see the host file).
 # ---------------------------------------------------------------------------
 
@@ -29,8 +29,8 @@ default:
 # ===========================================================================
 # Lint stage: the cpf checks runtime (.cpf/runtime/), the same code the
 # Claude Code hooks and git hooks run. Scope comes from .cpf/policy.json;
-# tool versions from the project's pins (package-lock.json, .tool-versions,
-# uv.lock). The apt shellcheck and the unversioned npm install are
+# tool versions from the project's pins (lockfiles, .tool-versions). The
+# apt shellcheck and the unversioned npm install are
 # fallbacks for a project without pins; pins.sh reports them and, with
 # "pins": {"severity": "error"} in the policy, fails the job.
 # Project-specific jobs belong in the host .gitlab-ci.yml, not in this file.
@@ -45,17 +45,131 @@ checks:
     - |
       apt-get update -qq &&
         apt-get install -y -qq --no-install-recommends \
-          bash git jq curl xz-utils ca-certificates \
+          bash git jq curl xz-utils ca-certificates python3-yaml \
           shellcheck >/dev/null # cpf: unpinned fallback
+    # Node linters come from the project's lockfile, installed with its own
+    # package manager: npm, pnpm, yarn, or bun, at the version package.json
+    # declares ("packageManager"), without lifecycle scripts. The lockfile
+    # is in the node root ("node": {"root"} in .cpf/policy.json, default
+    # the project root) or, for a workspace, in the project root.
+    # The unpinned fallback is for projects without any lockfile.
+    # Every CI template has this same script.
     - |
       root="$(jq -r '.node.root // "."' .cpf/policy.json 2>/dev/null || echo .)"
-      if [ -f "$root/package-lock.json" ]; then
-        npm ci --ignore-scripts --prefix "$root"
-      else
-        echo "No $root/package-lock.json: installing unpinned node linters"
-        npm install --no-save --no-package-lock --prefix "$root" \
-          prettier@3 markdownlint-cli2 # cpf: unpinned fallback
+      mise=""
+      if command -v mise >/dev/null 2>&1; then
+        mise="$(CPF_PROJECT_ROOT=. bash -c '. .cpf/runtime/lib/cpf-mise.sh && cpf_mise_configs' 2>/dev/null || true)"
       fi
+      if [ -n "$mise" ]; then
+        # The node that mise pins, ahead of any other on PATH.
+        mise_env="$(mise env -s bash)"
+        eval "$mise_env"
+      fi
+      dir="$root"
+      lock=""
+      for d in "$root" .; do
+        for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+          if [ -z "$lock" ] && [ -f "$d/$f" ]; then
+            dir="$d"
+            lock="$f"
+          fi
+        done
+      done
+      # pm: the command; pkg: its npm package; major: when the project
+      # declares no version.
+      pm=""
+      case "$lock" in
+        package-lock.json | npm-shrinkwrap.json)
+          npm ci --ignore-scripts --prefix "$dir"
+          ;;
+        pnpm-lock.yaml)
+          pm=pnpm pkg=pnpm major=10
+          # Lockfile 5.x was written by pnpm 7 or older, 6.x by pnpm 8.
+          case "$(sed -n "s/^lockfileVersion: *//p" "$dir/$lock" | tr -d "'")" in
+            5.*) major=7 ;;
+            6.*) major=8 ;;
+          esac
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+        yarn.lock)
+          if grep -q '^__metadata:' "$dir/$lock"; then
+            # Yarn 2 or later. The runtime needs node_modules, not PnP.
+            pm=yarn pkg=@yarnpkg/cli-dist major=4
+            export YARN_NODE_LINKER=node-modules YARN_ENABLE_SCRIPTS=false
+            set -- install --immutable
+          else
+            pm=yarn pkg=yarn major=1
+            set -- install --frozen-lockfile --ignore-scripts
+          fi
+          ;;
+        bun.lock | bun.lockb)
+          pm=bun pkg=bun major=1
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+      esac
+      if [ -n "$pm" ]; then
+        # The version package.json declares, else the one on PATH (from mise,
+        # for example), else the newest that reads the lockfile.
+        want="$(jq -r --arg pm "$pm" '
+          [(.packageManager // "" | strings | select(startswith($pm + "@"))
+              | split("@")[1] | split("+")[0]),
+            (.devEngines.packageManager // empty | if type == "array" then .[] else . end
+              | select(.name == $pm) | .version // empty)][0] // empty
+        ' "$dir/package.json" 2>/dev/null || true)"
+        have="$(cd "$dir" && "$pm" --version 2>/dev/null || true)"
+        case "$pkg:$have" in
+          @yarnpkg/cli-dist:1.*) have="" ;; # yarn 1 cannot read this lockfile
+        esac
+        # Yarn rewrites the lockfile format between minor versions: no guess.
+        if [ "$pkg:$want$have" = @yarnpkg/cli-dist: ] && ! grep -qs '^yarnPath:' "$dir/.yarnrc.yml"; then
+          echo "$dir/package.json must name the yarn version (packageManager: yarn@X.Y.Z)" >&2
+          exit 1
+        fi
+        bin="$pm"
+        if [ -n "$want" ] || [ -z "$have" ]; then
+          if [ -z "$want" ]; then
+            echo "$dir/package.json declares no packageManager: using $pm $major (unpinned)"
+            want="$major"
+          fi
+          # Installed outside the project: npm refuses to run in one whose
+          # devEngines names another package manager.
+          tools="$(mktemp -d)"
+          cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
+          (cd "$tools" && npm install --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+          bin="$tools/node_modules/.bin/$pm"
+        fi
+        (cd "$dir" && "$bin" "$@")
+      fi
+      if [ -z "$lock" ]; then
+        set --
+        for t in prettier@3 markdownlint-cli2; do # cpf: unpinned fallback
+          if [ -z "$mise" ] || ! mise which "${t%@*}" >/dev/null 2>&1; then
+            set -- "$@" "$t"
+          fi
+        done
+        if [ $# -gt 0 ]; then
+          echo "No lockfile in $root: installing unpinned node linters"
+          npm install --ignore-scripts --no-save --no-package-lock --prefix "$root" "$@" # cpf: unpinned fallback
+        fi
+      fi
+    # Python tools (ruff, black, mypy) come from the project's uv
+    # environments. Only with a uv.lock: a pinned, checksum-verified uv.
+    - |
+      if [ -n "$(git ls-files uv.lock '*/uv.lock')" ] && ! command -v uv >/dev/null 2>&1; then
+        uv_version=0.14.0
+        case "$(uname -m)" in
+          x86_64) uv_arch=x86_64 uv_sha=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+          *) uv_arch=aarch64 uv_sha=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
+        esac
+        uv_name="uv-$uv_arch-unknown-linux-gnu"
+        curl -fsSL --retry 3 -o /tmp/uv.tar.gz \
+          "https://github.com/astral-sh/uv/releases/download/$uv_version/$uv_name.tar.gz"
+        echo "$uv_sha  /tmp/uv.tar.gz" | sha256sum -c -
+        tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 "$uv_name/uv"
+      fi
+      git ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+        uv sync --frozen --project "$(dirname "$f")" </dev/null
+      done
   script:
     - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
     - bash .cpf/runtime/pins.sh check
@@ -84,9 +198,15 @@ commit-standards:
   interruptible: true
   # alpine 3.25.1 (Docker Hub library/alpine)
   image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+  # The whole history: GitLab clones 20 commits by default, and commits
+  # beyond the clone's edge would not be checked.
+  variables:
+    GIT_DEPTH: 0
   script:
-    - apk add --no-cache bash git python3 >/dev/null
-    - git fetch --quiet origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    - apk add --no-cache bash git >/dev/null
+    - |
+      target="$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+      git fetch --quiet origin "+refs/heads/$target:refs/remotes/origin/$target"
     # Run both checks so every problem is reported, then fail. GitLab
     # uses the MR title as the squash commit message.
     - |

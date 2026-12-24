@@ -5,38 +5,77 @@ project root. It runs the same checks as the GitHub and GitLab
 templates through the cpf checks runtime in `.cpf/runtime/`, the same
 code as the Claude Code Stop hook and the git pre-commit hook. The
 files each linter covers come from `.cpf/policy.json`; tool versions
-come from `package-lock.json` (prettier, markdownlint-cli2) and
-`.tool-versions` (shellcheck). At the CI boundary a linter the policy
-needs but cannot be found fails the build instead of being skipped.
+come from the project's lockfile (prettier, markdownlint-cli2),
+`.tool-versions` (shellcheck), and an optional mise config. At the CI
+boundary a linter the policy needs but cannot be found fails the build
+instead of being skipped.
 
 ## Stages
 
-| Stage             | Runs                                         | Does                                                                                                                 |
-| ----------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Install           | Always                                       | `npm ci` (or unpinned `prettier@3 markdownlint-cli2` without a lockfile); `apt-get` for `jq`/`shellcheck` if missing |
-| Lint              | Always                                       | `bash .cpf/runtime/verify.sh --boundary ci`                                                                          |
-| _marker_          |                                              | `PROJECT-SPECIFIC STAGES`; everything below is project-editable                                                      |
-| Commit Standards  | Change requests (`changeRequest()`)          | `commit-check.sh --range "origin/${CHANGE_TARGET}..HEAD"` and `--title "$CHANGE_TITLE"`                              |
-| Test              | Always                                       | Placeholder; replace with the test command                                                                           |
-| Build             | Always                                       | Placeholder; replace with the build command                                                                          |
-| Plugin Validation | Commented out                                | Opt-in for projects that author their own Claude Code plugin                                                         |
-| Release           | Tag builds with `.claude-plugin/plugin.json` | Tag/manifest version check, tarball, `archiveArtifacts`                                                              |
+| Stage             | Runs                                         | Does                                                                                                                                                                       |
+| ----------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Install           | Always                                       | `apt-get` for `jq`/`curl`/`xz`/`shellcheck` if missing; `mise install` with a mise config; the node linters (unpinned `prettier@3 markdownlint-cli2` without any lockfile) |
+| Lint              | Always                                       | `bash .cpf/runtime/verify.sh --boundary ci`, then `pins.sh check`                                                                                                          |
+| _marker_          |                                              | `PROJECT-SPECIFIC STAGES`; everything below is project-editable                                                                                                            |
+| Commit Standards  | Change requests (`changeRequest()`)          | Fetches the target branch; `commit-check.sh --range "origin/${CHANGE_TARGET}..HEAD"` and `--title "$CHANGE_TITLE"`                                                         |
+| Test              | Always                                       | Placeholder; replace with the test command                                                                                                                                 |
+| Build             | Always                                       | Placeholder; replace with the build command                                                                                                                                |
+| Plugin Validation | Commented out                                | Opt-in for projects that author their own Claude Code plugin                                                                                                               |
+| Release           | Tag builds with `.claude-plugin/plugin.json` | Tag/manifest version check, tarball, `archiveArtifacts`                                                                                                                    |
 
 ## Prerequisites
 
 - **Multibranch Pipeline job** with script path `Jenkinsfile`.
   `changeRequest()`, `CHANGE_TARGET`, and `CHANGE_TITLE` exist only in
-  multibranch builds of pull/merge requests. The checkout must include
-  `origin/<target branch>`; enable fetching of the target branch in the
-  branch source if the clone is shallow or single-branch.
+  multibranch builds of pull/merge requests. The Commit Standards stage
+  fetches the target branch with plain `git fetch`; where that has no
+  credentials (a private repository over HTTPS), the checkout must
+  include `origin/<target branch>`: enable fetching it in the branch
+  source. The stage fails when the target branch is missing or a shallow
+  clone ends inside the change, so do not enable shallow clones.
 - **Jenkins plugins:** Pipeline, NodeJS (a NodeJS 22 installation named
   `NodeJS-22` under global tool configuration), Timestamper
   (`timestamps()`), Workspace Cleanup (`cleanWs()`).
 - **Agent tools:** `bash`, `git`, `jq`, `curl`. The runtime downloads
   and checksum-verifies the shellcheck version pinned in
   `.tool-versions`; the Install stage's `apt-get` fallback only covers
-  unpinned projects and needs a Debian-based agent with root. With
-  `python3` on the agent, commit checks also detect emoji.
+  unpinned projects and needs a Debian-based agent with root.
+- **Language tools:** At the CI boundary the runtime also runs the
+  commit hook's language lint over all tracked files: ESLint, ruff,
+  black, gofmt and go vet, and YAML syntax. The agent, or the mise
+  config, must have go for a Go project; otherwise
+  `hooks.verify-quality.on_missing_runner` in `.cpf/policy.json` decides
+  (`fail` in new projects). With a `uv.lock` the Install stage runs
+  `uv sync --frozen`, with a pinned uv when the agent has none. YAML is
+  checked with PyYAML (in the project's `.venv`, or the agent's
+  `python3`); without it, Prettier must cover the YAML files, as the
+  default policy does.
+
+## Node Linters
+
+Without lifecycle scripts, the Install stage installs the node linters
+from the project's lockfile with its own package manager: npm, pnpm, yarn, or
+bun, at the version `packageManager` (or `devEngines.packageManager`) in
+`package.json` declares. The lockfile is in the node root (policy
+`"node": {"root": "<dir>"}`, default the project root) or, for a
+workspace, in the project root. A Yarn 2 or later project must declare
+its version or have a `yarnPath`; it is installed with `node_modules`,
+which the runtime needs, not PnP. Without a declared version, pnpm, yarn
+1, and bun run at the major version that reads the lockfile.
+
+## mise
+
+mise is optional. With a mise config in the project, the Install stage
+runs `mise trust . && mise install` and writes the environment to
+`.git/cpf-ci-env`; the cpf stages load it, so the pinned tools (node
+included) come first on `PATH`. An agent without mise gets a pinned,
+checksum-verified copy in `~/.cache/cpf-dev-tools/` (Linux x64 and
+arm64; install mise on other agents). Project stages that need the
+tools start with:
+
+```bash
+if [ -f .git/cpf-ci-env ]; then . .git/cpf-ci-env; fi
+```
 
 ## Project-Specific Stages
 

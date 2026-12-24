@@ -8,12 +8,14 @@
 #   mise     ci/gitlab/gitlab-ci-base.mise.yml  no images, no installs
 #            outside mise; jobs run in the host .gitlab-ci.yml's
 #            `default: image:` (a pinned jdxcode/mise image)
-# mise is optional: a project without mise.toml or .mise.toml always gets
-# the default base.
+# mise is optional: a project without a mise config always gets the default
+# base.
 #
 # Usage:
 #   cpf-gitlab-variant.sh detect <project_dir>
-#       default or mise, from the project's files (mise.toml/.mise.toml)
+#       default or mise, from the project's files: mise when a project
+#       config that mise reads exists (mise.toml, .mise.toml, or one under
+#       mise/, .mise/, .config/)
 #   cpf-gitlab-variant.sh active <project_dir>
 #       the base the host uses today: the one its .gitlab-ci.yml includes,
 #       else the one it has on disk, else what detect says
@@ -24,18 +26,21 @@
 #   cpf-gitlab-variant.sh host-ci <source_file>
 #       print <source_file> (a host .gitlab-ci.yml, or the scaffold
 #       template) switched to the mise base: the include names
-#       gitlab-ci-base.mise.yml, and, when the file has no top-level
-#       `default:` key, a pinned jdxcode/mise `default: image:` follows
-#       the include list. Never writes a file.
+#       gitlab-ci-base.mise.yml, and the jobs get a pinned jdxcode/mise
+#       `default: image:`. When the file sets a default image itself
+#       (`image:` or `default: image:`; GitLab rejects both together) it is
+#       kept, with a note on stderr. A file that cannot be switched safely
+#       is refused: exit 1, the reason on stderr, nothing on stdout. Never
+#       writes a file.
 
 set -euo pipefail
 
 DEFAULT_BASE="ci/gitlab/gitlab-ci-base.yml"
 MISE_BASE="ci/gitlab/gitlab-ci-base.mise.yml"
-# jdxcode/mise 2026.12.16-debian, multi-arch index digest (Docker Hub).
+# jdxcode/mise 2026.12.11-debian, multi-arch index digest (Docker Hub).
 # The plain tag holds only the mise binary; the -debian tag adds bash, git,
 # and curl, which the jobs need.
-MISE_IMAGE="jdxcode/mise:2026.12.16-debian@sha256:dec4e9f65533b5d5c5ade66799c8fdb88cc338e781d28cef3322f345b6925e9a"
+MISE_IMAGE="jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e"
 
 usage() {
     echo "usage: cpf-gitlab-variant.sh detect|active <project_dir> | base|other <default|mise> | host-ci <file>" >&2
@@ -43,12 +48,26 @@ usage() {
 }
 
 detect() {
-    local dir="$1"
-    if [[ -f "$dir/mise.toml" || -f "$dir/.mise.toml" ]]; then
-        echo mise
-    else
-        echo default
-    fi
+    # The list of cpf_mise_configs in the runtime's lib/cpf-mise.sh, kept
+    # here because at init the project has no runtime yet
+    # (test-gitlab-variant.sh compares the two). Globs skip dot names, as
+    # mise does.
+    local dir="$1" f
+    for f in "$dir"/.mise.toml "$dir"/mise.toml "$dir"/mise/config.toml \
+        "$dir"/mise/conf.d/*/mise.toml "$dir"/mise/conf.d/*.toml \
+        "$dir"/.mise/config.toml \
+        "$dir"/.mise/conf.d/*/mise.toml "$dir"/.mise/conf.d/*.toml \
+        "$dir"/.config/mise.toml "$dir"/.config/mise/mise.toml \
+        "$dir"/.config/mise/config.toml \
+        "$dir"/.config/mise/conf.d/*/mise.toml "$dir"/.config/mise/conf.d/*.toml; do
+        # A local or per-environment file alone does not make a mise project.
+        [[ "$f" == *.local.toml ]] && continue
+        if [[ -f "$f" ]]; then
+            echo mise
+            return 0
+        fi
+    done
+    echo default
 }
 
 # Non-comment lines of a YAML file.
@@ -85,36 +104,128 @@ base_of() {
 }
 
 host_ci() {
-    local src="$1" has_default=0
+    local src="$1" out rc=0 status note
     [[ -f "$src" ]] || {
         echo "cpf-gitlab-variant.sh: $src not found" >&2
         exit 1
     }
-    grep -q '^default:' "$src" && has_default=1
-    # The default block goes where the include list ends (the first blank
-    # line or top-level key after `include:`), else at the end of the file.
-    awk -v img="$MISE_IMAGE" -v has_default="$has_default" '
-        function put_default() {
-            if (has_default == 0 && !put) {
-                print ""
-                print "# The mise base names no image: its jobs run in this image."
-                print "# jdxcode/mise 2026.12.16-debian, pinned by tag and digest."
-                print "default:"
-                print "  image: " img
+    note="${MISE_IMAGE%@*}"
+    note="${note/:/ }"
+    # Plain awk: the plugin needs no YAML parser. It relies on one YAML
+    # rule: a line that starts in column 0 and is not a comment, a list item
+    # ("- "), or a closing bracket starts the next top-level key. So a
+    # top-level block ends there, whatever its layout, and new keys are safe
+    # right after the last content line of the block. The first output line
+    # is the status, or the reason of a refusal (exit 3).
+    out="$(awk -v img="$MISE_IMAGE" -v note="$note" '
+        function is_key(line, key) {
+            return line ~ ("^[\"\047]?" key "[\"\047]?[ \t]*:([ \t\r]|$)")
+        }
+        function is_content(line) { return line !~ /^[ \t\r]*(#|$)/ }
+        # Last content line of the top-level block that starts at line i.
+        function block_end(i,   j, last) {
+            last = i
+            for (j = i + 1; j <= n; j++) {
+                if (L[j] ~ /^[^] \t\r#}-]/ || L[j] ~ /^-[^ \t\r]/) break
+                if (is_content(L[j])) last = j
             }
-            put = 1
+            return last
         }
-        in_inc && /^$/ { put_default(); in_inc = 0 }
-        in_inc && /^[^[:space:]#]/ { put_default(); print ""; in_inc = 0 }
-        /^include:/ { in_inc = 1 }
-        !/^[[:space:]]*#/ && /gitlab-ci-base\.yml/ {
-            sub(/gitlab-ci-base\.yml/, "gitlab-ci-base.mise.yml")
+        function uncomment(line) {
+            if (line ~ /^[ \t]*#/) return ""
+            sub(/[ \t]#.*$/, "", line)
+            sub(/\r$/, "", line)
+            return line
         }
-        { print }
-        END { put_default() }
-    ' "$src"
-    if [[ "$has_default" -eq 1 ]]; then
-        echo "cpf-gitlab-variant.sh: $src already sets default:; its image must be a jdxcode/mise *-debian image" >&2
+        function refuse(why) { print why; exit 3 }
+        { L[++n] = $0 }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (is_key(L[i], "include")) { ninc++; inc = i }
+                if (is_key(L[i], "default")) { ndef++; def = i }
+                if (is_key(L[i], "image")) image = i
+            }
+            if (ninc == 0) refuse("it has no top-level include:")
+            if (ninc > 1) refuse("it has more than one top-level include:")
+            if (ndef > 1) refuse("it has more than one top-level default:")
+            eol = (L[1] ~ /\r$/) ? "\r" : ""
+
+            # The include list: exactly one local entry for a cpf base.
+            old = "(^|[^A-Za-z0-9_.-])ci/gitlab/gitlab-ci-base[.]yml"
+            new = "(^|[^A-Za-z0-9_.-])ci/gitlab/gitlab-ci-base[.]mise[.]yml"
+            inc_end = block_end(inc)
+            for (i = inc; i <= inc_end; i++) {
+                line = uncomment(L[i])
+                if (line ~ /project[\"\047]?[ \t]*:/) project = 1
+                if (line ~ old || line ~ new) {
+                    found++
+                    at = i
+                    if (line ~ /file[\"\047]?[ \t]*:/ || line ~ /:\/\//) foreign = 1
+                    else if (line !~ /local[\"\047]?[ \t]*:/) bare = 1
+                }
+            }
+            if (!found) refuse("its include: does not include ci/gitlab/gitlab-ci-base.yml")
+            if (foreign || (bare && project)) refuse("it includes the base from another project")
+            if (found > 1) refuse("it includes the base more than once")
+            if (uncomment(L[at]) ~ old)
+                sub(/gitlab-ci-base[.]yml/, "gitlab-ci-base.mise.yml", L[at])
+
+            # The image: the host file keeps its own, else default: gets one.
+            status = "added"
+            if (image) {
+                status = "image:"
+            } else if (def) {
+                rest = uncomment(L[def])
+                sub(/^[^:]*:[ \t]*/, "", rest)
+                sub(/^&[^ \t]+[ \t]*/, "", rest)
+                ind = ""
+                if (rest != "") {
+                    if (rest !~ /image[\"\047]?[ \t]*:/) refuse("its default: is written on one line and has no image")
+                    status = "default: image:"
+                } else {
+                    def_end = block_end(def)
+                    for (i = def + 1; i <= def_end; i++) {
+                        if (!is_content(L[i])) continue
+                        match(L[i], /^[ \t]*/)
+                        if (ind == "") ind = substr(L[i], 1, RLENGTH)
+                        if (RLENGTH != length(ind)) continue
+                        child = substr(L[i], RLENGTH + 1)
+                        if (is_key(child, "image")) status = "default: image:"
+                        if (child ~ /^<<[ \t]*:/) merged = 1
+                    }
+                    if (status == "added" && merged) refuse("its default: merges an anchor, which may set the image")
+                    if (ind == "") ind = "  "
+                }
+            }
+
+            print status
+            for (i = 1; i <= n; i++) {
+                print L[i]
+                if (status != "added") continue
+                if (def && i == def) print ind "image: " img eol
+                if (!def && i == inc_end) {
+                    print eol
+                    print "# The mise base names no image: its jobs run in this image." eol
+                    print "# " note ", pinned by tag and digest." eol
+                    print "default:" eol
+                    print "  image: " img eol
+                    if (i < n && L[i + 1] !~ /^[ \t\r]*$/) print eol
+                }
+            }
+        }
+    ' "$src")" || rc=$?
+    if [[ "$rc" -eq 3 ]]; then
+        echo "cpf-gitlab-variant.sh: cannot switch $src: $out" >&2
+        echo "cpf-gitlab-variant.sh: switch it by hand: include /$MISE_BASE instead of /$DEFAULT_BASE, and set \`default: image: $MISE_IMAGE\` (GitLab rejects it together with a top-level image:)" >&2
+        exit 1
+    elif [[ "$rc" -ne 0 ]]; then
+        echo "cpf-gitlab-variant.sh: cannot read $src (awk rc $rc)" >&2
+        exit 1
+    fi
+    status="${out%%$'\n'*}"
+    printf '%s\n' "${out#*$'\n'}"
+    if [[ "$status" != added ]]; then
+        echo "cpf-gitlab-variant.sh: $src already sets $status; it must be a jdxcode/mise *-debian image, e.g. $MISE_IMAGE" >&2
     fi
 }
 

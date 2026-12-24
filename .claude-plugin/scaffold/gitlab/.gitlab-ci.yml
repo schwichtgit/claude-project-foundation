@@ -1,6 +1,6 @@
 # Host project GitLab CI configuration.
 # Plugin-owned jobs are in ci/gitlab/gitlab-ci-base.yml (overwrite tier),
-# or ci/gitlab/gitlab-ci-base.mise.yml in a project with a mise.toml.
+# or ci/gitlab/gitlab-ci-base.mise.yml in a project with a mise config.
 # This file is skip tier -- specforge upgrade will not modify it.
 # Add project-specific jobs below the extension point marker.
 #
@@ -11,7 +11,7 @@
 # pinned by tag and digest, e.g.
 #
 #   default:
-#     image: jdxcode/mise:2026.12.16-debian@sha256:dec4e9f65533b5d5c5ade66799c8fdb88cc338e781d28cef3322f345b6925e9a
+#     image: jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e
 #
 # This file is project-owned, so Renovate may bump that digest here.
 #
@@ -56,7 +56,7 @@ include:
 #
 # plugin-validation:
 #   stage: lint
-#   image: alpine:latest
+#   image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 #   before_script:
 #     - apk add --no-cache jq
 #   script:
@@ -76,7 +76,7 @@ include:
 #       HOOKS_REL=$(jq -r '.hooks' .claude-plugin/plugin.json)
 #       jq empty ".claude-plugin/$HOOKS_REL"
 #       jq -r '.. | .command? // empty' ".claude-plugin/$HOOKS_REL" | while IFS= read -r cmd; do
-#         SCRIPT=$(echo "$cmd" | sed 's|\${CLAUDE_PLUGIN_ROOT}|.claude-plugin|g')
+#         SCRIPT=$(echo "$cmd" | sed 's|"||g; s|\${CLAUDE_PLUGIN_ROOT}|.claude-plugin|g')
 #         test -f "$SCRIPT" || { echo "FAIL: $SCRIPT (from $cmd)"; exit 1; }
 #       done
 #   rules:
