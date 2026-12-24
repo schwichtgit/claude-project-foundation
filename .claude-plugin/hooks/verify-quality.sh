@@ -15,6 +15,8 @@
 # any check (no jq, no runtime) allows the stop.
 
 set -uo pipefail
+# With CDPATH set, cd prints the directory it goes to.
+unset CDPATH
 
 # With stdin closed, the pipe of $(cat) would become cat's own stdin, and it
 # would wait for itself.

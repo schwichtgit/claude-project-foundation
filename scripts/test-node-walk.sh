@@ -11,7 +11,10 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 # fails the gate unless the policy sets test_failures = "warn".
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-VERIFY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime/verify.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+VERIFY="$PLUGIN/scaffold/common/.cpf/runtime/verify.sh"
 PASS=0
 FAIL=0
 pass() {

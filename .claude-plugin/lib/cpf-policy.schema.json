@@ -61,7 +61,7 @@
       "properties": {
         "sync_command": {
           "type": "string",
-          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen (uv.lock). Part of the known-content fingerprint: a changed command is new content and never runs automatically."
+          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen --inexact (uv.lock), with --extra or --group for the extras and groups that hold linters or are already installed. Part of the known-content fingerprint: a changed command is new content and never runs automatically."
         },
         "sync_on_switch": {
           "type": "boolean",
@@ -103,14 +103,14 @@
           "items": {
             "type": "string"
           },
-          "description": "Glob patterns selecting files in scope. Consumed by config generators."
+          "description": "Glob patterns selecting files in scope. `*` also matches `/`. Alternatives in braces (**/*.{json,yml}) are expanded; ranges ({1..3}) and unclosed braces are rejected. The file sets hold at every boundary."
         },
         "exclude": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Glob patterns excluded from scope. Consumed by config generators."
+          "description": "Glob patterns excluded from scope, in the syntax of include. Also consumed by the config generators."
         },
         "orchestrator": {
           "type": "string",
@@ -120,13 +120,13 @@
         "severity": {
           "type": "string",
           "enum": ["error", "warning", "info"],
-          "description": "How the hook's overall exit code maps to caller-visible severity."
+          "description": "What a finding does: error blocks, warning is reported, info is a note. A linter uses the severity of its own section (shellcheck, prettier, markdownlint, eslint, ruff, black, go, yaml) at every boundary; verify-quality.severity is the default for a linter without one."
         },
         "on_missing_runner": {
           "type": "string",
           "enum": ["fail", "warn", "skip"],
           "default": "fail",
-          "description": "Behavior when no per-service runner can be resolved for a tool (no copy pinned by the project's mise config, no $dir/.venv/bin/<tool>, and no `uv run --project $dir <tool>`). fail (default) blocks the gate, warn reports it, skip ignores it. INFRA-025: applies to the verify-quality legacy walker's Python branch; per-service opt-out via [tool.cpf.hooks] skip in pyproject.toml is logged as SKIP regardless of this field."
+          "description": "Behavior when no per-service runner can be resolved for a tool (no copy pinned by the project's mise config, none in the .venv, and none that uv.lock lists and uv installs), or when npm, go or cargo is missing. fail (default) blocks the gate, warn reports it, skip ignores it. Applies to tools the project uses: configured, among its dependencies, or in uv.lock. Per-service opt-out via [tool.cpf.hooks] skip in pyproject.toml is logged as SKIP regardless of this field."
         },
         "on_missing_tests": {
           "type": "string",

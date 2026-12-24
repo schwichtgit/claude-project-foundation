@@ -112,7 +112,7 @@ verify() {
     shift
     RC=0
     OUT="$(cd "$P" && env PATH="${TEST_PATH:-$SYS_PATH}" CLAUDE_PROJECT_DIR="$P" \
-        "$BASH" "$P/.cpf/runtime/verify.sh" --boundary "$b" "$@" 2>&1 | tr -d '\000'; exit "${PIPESTATUS[0]}")" || RC=$?
+        "$BASH" "$P/.cpf/runtime/verify.sh" --boundary "$b" "$@" 2>&1 | LC_ALL=C tr -d '\000'; exit "${PIPESTATUS[0]}")" || RC=$?
 }
 # commit [git arguments]: a real commit in ${C:-$P}, so the hook runs in
 # git's environment (GIT_INDEX_FILE, GIT_DIR).
@@ -482,7 +482,7 @@ verify agent
 want "agent (custom orchestrator): an eslint error in a changed file fails" 2 "ESLint (packages/a)"
 echo '{"hooks": {"verify-quality": {"severity": "error", "orchestrator": "none"}}}' >"$P/.cpf/policy.json"
 verify agent
-want "agent: an eslint error fails like at git and ci" 2 "FAIL: ESLint (.)"
+want "agent: an eslint error fails like at git and ci" 2 "FAIL: ESLint (packages/a)"
 rm -rf "${P:?}/node_modules"
 verify ci
 want "eslint configured but not installed fails, never silent" 2 "configured but not installed"
@@ -629,7 +629,7 @@ new_project bare "{$NONE}"
 printf '[project]\nname = "x"\n' >"$P/pyproject.toml"
 verify agent
 want "a Python project with nothing configured: one line, no failure" 0 \
-    "nothing is configured to check in . (no ruff, pytest, mypy or black)" "Warnings: 0"
+    "no tests or type checks are configured in . (no pytest or mypy)" "Warnings: 0"
 new_project reqs "{$NONE}"
 echo pytest >"$P/requirements.txt"
 echo 'def test_x(): pass' >"$P/test_x.py"
@@ -666,12 +666,10 @@ for orch in '"orchestrator": "custom", "custom_command": "true"' '"orchestrator"
     label="${orch#*: \"}"
     label="${label%%\"*}"
     TEST_PATH="$WORK/taskbin:$SYS_PATH" verify agent
-    if [[ "$label" != none ]]; then
-        if [[ ! -s "$WORK/lint.log" ]]; then
-            pass "$label: no change, no language lint"
-        else
-            fail "$label: no change, but linted: $(cat "$WORK/lint.log")" "$OUT"
-        fi
+    if [[ ! -s "$WORK/lint.log" ]]; then
+        pass "$label: no change, no language lint"
+    else
+        fail "$label: no change, but linted: $(cat "$WORK/lint.log")" "$OUT"
     fi
     : >"$WORK/lint.log"
     echo 'BAD' >"$P/a.py"
@@ -679,16 +677,12 @@ for orch in '"orchestrator": "custom", "custom_command": "true"' '"orchestrator"
     git -C "$P" add staged.js
     echo 'BAD' >"$P/new.py"
     TEST_PATH="$WORK/taskbin:$SYS_PATH" verify agent
-    if [[ "$label" == none ]]; then
-        # The walk has given both tools the whole directory.
-        if [[ "$(sort "$WORK/lint.log")" == "eslint ." ]]; then
-            pass "none: the walk's directories are not linted again file by file"
-        else
-            fail "none: linted twice: $(tr '\n' ';' <"$WORK/lint.log")" "$OUT"
-        fi
+    want "$label: modified, staged and untracked files are linted" 2 "a.py: BAD" "new.py: BAD" "staged.js: BAD"
+    not_in_out "$label: an unchanged file is not" "old.py"
+    if [[ "$(grep -c '^eslint' "$WORK/lint.log")" -eq 1 ]]; then
+        pass "$label: a file is linted once"
     else
-        want "$label: modified, staged and untracked files are linted" 2 "a.py: BAD" "new.py: BAD" "staged.js: BAD"
-        not_in_out "$label: an unchanged file is not" "old.py"
+        fail "$label: linted twice: $(tr '\n' ';' <"$WORK/lint.log")" "$OUT"
     fi
 done
 new_project nohead "{$OFF}"
@@ -905,6 +899,409 @@ for args in "agent" "git --staged" "ci"; do
             "install and pin it" "or turn it off" "pins.sh report"
     done
 done
+
+echo ""
+echo "=== a Python tool counts as used only where the project has it ==="
+# uv, as it behaves without the tool: "Failed to spawn", or the tool from
+# PATH. A file $P/.uvenv/<tool> stands for the environment uv makes.
+# shellcheck disable=SC2016  # the body of the stub
+stub "$WORK/uvbin/uv" <<'EOF'
+echo "uv $*" >>"$CPF_TEST_LOG"
+[[ "$1 $2 $3" == "run --frozen --project" ]] || exit 0
+export VIRTUAL_ENV="$4/.uvenv"
+shift 4
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+command -v "$1" >/dev/null || { echo "error: Failed to spawn: $1" >&2; exit 2; }
+exec "$@"
+EOF
+stub "$WORK/uvbin/ruff" <<<'echo "ruff from PATH"; exit 1'
+stub "$WORK/uvbin/pytest" <<<'echo "pytest from PATH"; exit 1'
+export CPF_TEST_LOG="$WORK/uv.log"
+# In a subdirectory: a uv.lock at the root is the toolchain's input, and the
+# agent and git boundaries would ask for a sync first.
+uv_project() { # <name> <pyproject text> [<locked package>]
+    new_project "$1" "{$NONE}"
+    mkdir "$P/svc"
+    printf '[project]\nname = "x"\n%s\n' "$2" >"$P/svc/pyproject.toml"
+    printf 'version = 1\n' >"$P/svc/uv.lock"
+    [[ -z "${3:-}" ]] || printf '\n[[package]]\nname = "%s"\nversion = "1.0.0"\n' "$3" >>"$P/svc/uv.lock"
+    echo 'import os' >"$P/svc/a.py"
+    git -C "$P" add -A
+}
+uv_project uvplain 'dependencies = []'
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    TEST_PATH="$WORK/uvbin:$SYS_PATH" verify $args
+    want "$args: a uv project without ruff and pytest passes, whatever is on PATH" 0 "Failed: 0"
+    not_in_out "$args: and no copy from PATH runs" "from PATH"
+done
+uv_project uvlocked 'dependencies = []' ruff
+stub "$P/svc/.uvenv/bin/ruff" <<<'echo "ruff from the lock"; exit 1'
+echo '.uvenv' >>"$P/.gitignore"
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    TEST_PATH="$WORK/uvbin:$SYS_PATH" verify $args
+    want "$args: a ruff that uv.lock lists runs through uv" 2 "FAIL: Ruff lint (svc)" "ruff from the lock"
+done
+# Locked for an extra: uv does not install it, and would run the PATH copy.
+rm -rf "${P:?}/svc/.uvenv"
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    TEST_PATH="$WORK/uvbin:$SYS_PATH" verify $args
+    want "$args: locked but not installed by uv: fails, not the PATH copy" 2 \
+        "ruff not found in .venv or through uv.lock" "uv.lock lists it" "1 file(s) not checked"
+    not_in_out "$args: and no copy from PATH runs" "from PATH"
+done
+uv_project uvconfigured "$(printf 'dependencies = []\n[tool.ruff]')"
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    TEST_PATH="$WORK/uvbin:$SYS_PATH" verify $args
+    want "$args: configured but not in the lock follows on_missing_runner" 2 "Ruff lint (svc): ruff not found"
+done
+echo '{"hooks": {"verify-quality": {"severity": "error", "orchestrator": "none", "on_missing_runner": "skip"}}}' >"$P/.cpf/policy.json"
+TEST_PATH="$WORK/uvbin:$SYS_PATH" verify ci
+want "on_missing_runner = skip: passes, with a line" 0 "SKIP: Ruff lint (svc)"
+unset CPF_TEST_LOG
+
+echo ""
+echo "=== services: requirements.txt, a tool at the root, opt-outs ==="
+new_project reqsvc "{$NONE}"
+mkdir -p "$P/svc" "$P/docs" "$P/lib"
+echo 'ruff==0.9.0' >"$P/svc/requirements.txt"
+echo 'BAD' >"$P/svc/a.py"
+log_stub "$P/svc/.venv/bin/ruff" ruff
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: a service with only a requirements.txt is linted" 2 "FAIL: Ruff lint (svc)" "a.py: BAD"
+done
+rm -rf "${P:?}/svc"
+# The files of a project without the tool go to the nearest parent that has it.
+printf '[tool.ruff]\n' >"$P/pyproject.toml"
+log_stub "$P/.venv/bin/ruff" ruff
+echo sphinx >"$P/docs/requirements.txt"
+printf '[project]\nname = "lib"\n' >"$P/lib/pyproject.toml"
+echo 'BAD' >"$P/docs/conf.py"
+echo 'BAD' >"$P/lib/a.py"
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: the root's ruff checks projects without one" 2 "FAIL: Ruff lint (docs)" "FAIL: Ruff lint (lib)"
+done
+printf '[project]\nname = "lib"\n\n[tool.cpf.hooks]\nskip = [\n  "ruff", # generated\n]\n' >"$P/lib/pyproject.toml"
+rm -rf "${P:?}/docs"
+git -C "$P" add -A
+verify ci
+want "an opt-out over several lines holds" 0 "SKIP: opted out (ruff, lib)"
+
+new_project optout "{$NONE}"
+mkdir -p "$P/a/b" "$P/c/d" "$P/e/f"
+printf '[project]\nname = "x"\n[tool.cpf.hooks]\nskip = ["pytest"]\n' >"$P/a/b/pyproject.toml"
+printf '[project]\nname = "x"\n# no pytest here yet\ndependencies = [] # nor "pytest"\n' >"$P/c/d/pyproject.toml"
+verify agent
+want "a nested project that opts out of pytest, or only mentions it, is not reported" 0
+not_in_out "and there is no line about it" "nested project"
+printf '[project]\nname = "x"\ndependencies = ["a # b", "pytest>=8"]\n' >"$P/e/f/pyproject.toml"
+verify agent
+want "one that depends on pytest is" 2 "1 nested project(s) not checked: e/f ("
+
+echo ""
+echo "=== black: the project's own excludes ==="
+# black: --include walks the directory without the project's excludes; a file
+# named on the command line is always checked.
+black_stub() {
+    stub "$1" <<'EOF'
+files=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check) ;;
+        --include)
+            while IFS= read -r f; do
+                [[ "$f" != ./migrations/* && "${f#.}" =~ $2 ]] && files+=("$f")
+            done < <(find . -name '*.py')
+            shift
+            ;;
+        .) ;;
+        *) files+=("$1") ;;
+    esac
+    shift
+done
+[[ "${#files[@]}" -gt 0 ]] || exit 0
+! grep -l UNFORMATTED "${files[@]}"
+EOF
+}
+new_project black "{$NONE}"
+mkdir -p "$P/svc/migrations" "$P/svc/app"
+printf '[tool.black]\nextend-exclude = "migrations"\n' >"$P/svc/pyproject.toml"
+echo UNFORMATTED >"$P/svc/migrations/m.py"
+echo fine >"$P/svc/app/a (1)+[x].py"
+echo UNFORMATTED >"$P/svc/app/.hidden.txt"
+black_stub "$P/svc/.venv/bin/black"
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: a file black excludes is not checked" 0 "PASS: Black (svc)"
+done
+echo UNFORMATTED >"$P/svc/app/a (1)+[x].py"
+echo UNFORMATTED >"$P/svc/app/not staged.py"
+git -C "$P" add "svc/app/a (1)+[x].py"
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: another file is" 2 "FAIL: Black (svc)" "app/a (1)+[x].py"
+    not_in_out "$args: the excluded one is not named" "migrations"
+    [[ "$args" == agent ]] || not_in_out "$args: nor a file that is not in scope" "not staged.py"
+done
+
+echo ""
+echo "=== the walk leaves out what git ignores, dependencies and fixtures ==="
+new_project ignored "{$NONE}"
+mkdir -p "$P/dist" "$P/vendor" "$P/testdata" "$P/fixtures" "$P/app" "$WORK/failnpm"
+echo 'dist/' >>"$P/.gitignore"
+for d in dist vendor testdata fixtures; do echo '{"scripts": {"test": "x"}}' >"$P/$d/package.json"; done
+# shellcheck disable=SC2016  # the body of the stub
+stub "$WORK/failnpm/npm" <<<'echo "npm in $PWD"; exit 1'
+TEST_PATH="$WORK/failnpm:$SYS_PATH" verify agent
+want "dist/ (ignored), vendor/, testdata/ and fixtures/ are not projects" 0 "No recognized project type"
+echo '{"scripts": {"test": "x"}}' >"$P/app/package.json"
+TEST_PATH="$WORK/failnpm:$SYS_PATH" verify agent
+want "an untracked project that is not ignored is walked" 2 "FAIL: Tests (app)" "npm in $P/app"
+
+echo ""
+echo "=== npm and cargo ==="
+new_project nonpm "{$NONE}"
+echo '{"scripts": {"test": "x"}}' >"$P/package.json"
+verify agent
+want "tests without npm fail, named" 2 "Tests (.): npm not found; npm test did not run"
+echo '{"hooks": {"verify-quality": {"severity": "error", "orchestrator": "none", "on_missing_runner": "skip"}}}' >"$P/.cpf/policy.json"
+verify agent
+want "on_missing_runner = skip holds for npm" 0 "SKIP: Tests (.): npm not found"
+new_project cargodir "{$NONE}"
+mkdir "$P/rs"
+printf '[package]\nname = "x"\n' >"$P/rs/Cargo.toml"
+# shellcheck disable=SC2016  # the body of the stub
+stub "$WORK/cargopwd/cargo" <<<'echo "cargo $* in $PWD"; exit 1'
+TEST_PATH="$WORK/cargopwd:$SYS_PATH" verify agent
+want "cargo runs in the service's directory" 2 "cargo check in $P/rs" \
+    "cargo clippy -- -D warnings in $P/rs" "cargo test in $P/rs"
+
+echo ""
+echo "=== an ESLint config without its own package.json ==="
+new_project eslintdir "{$NONE}"
+mkdir -p "$P/web/src" "$P/old"
+echo '{"name": "root"}' >"$P/package.json"
+echo '[]' >"$P/web/eslint.config.js"
+echo x >"$P/web/src/a.js"
+echo '{}' >"$P/old/.eslintrc.json"
+echo x >"$P/old/b.js"
+echo x >"$P/plain.js"
+# shellcheck disable=SC2016  # the body of the stub
+stub "$P/node_modules/.bin/eslint" <<<'echo "$PWD: $*"; exit 1'
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: ESLint runs where the config is" 2 "$P/web: --quiet eslint.config.js src/a.js" "$P/old: --quiet b.js"
+    not_in_out "$args: not where there is none" "plain.js"
+done
+# One .eslintrc above another: eslint combines them, from the package.
+echo '{}' >"$P/.eslintrc.json"
+rm "$P/web/eslint.config.js"
+git -C "$P" add -A
+verify ci
+want "nested .eslintrc files stay one run, in the package" 2 "$P: --quiet old/b.js plain.js web/src/a.js"
+
+echo ""
+echo "=== YAML that prettier ignores is still parsed ==="
+new_project yamlignore '{"prettier": {"include": ["**/*.yml"], "severity": "error"}, '"$OFF"'}'
+# prettier: 2 for a file that does not parse, 1 for one that is not formatted;
+# without --ignore-path it skips what .prettierignore names.
+# shellcheck disable=SC2016  # the body of the stub
+stub "$P/node_modules/.bin/prettier" <<'EOF'
+skip=1 rc=0
+for f in "$@"; do
+    case "$f" in --ignore-path) skip=0 ;; -*) continue ;; esac
+    [[ -f "$f" ]] || continue
+    [[ "$skip" -eq 1 ]] && grep -qxF "$f" .prettierignore && continue
+    if grep -q BROKEN "$f"; then echo "[error] $f: SyntaxError"; rc=2; fi
+    if [[ "$rc" -eq 0 ]] && grep -q UNFORMATTED "$f"; then rc=1; fi
+done
+exit "$rc"
+EOF
+printf 'bad.yml\nugly.yml\n' >"$P/.prettierignore"
+echo 'a: UNFORMATTED' >"$P/ugly.yml"
+echo 'a: 1' >"$P/a.yml"
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    TEST_PATH="$WORK/nopy:$SYS_PATH" verify $args
+    want "$args: an ignored file that only is not formatted passes" 0 "PASS: YAML syntax"
+done
+echo 'a: BROKEN' >"$P/bad.yml"
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    TEST_PATH="$WORK/nopy:$SYS_PATH" verify $args
+    want "$args: a broken file that prettier ignores fails" 2 "FAIL: YAML syntax" "bad.yml: SyntaxError"
+done
+
+echo ""
+echo "=== globs that match nothing are not silent ==="
+new_project braces '{"prettier": {"include": ["**/*.{md,{yml,json5}}"], "severity": "error"}, '"$OFF"'}'
+prettier_stub
+echo UNFORMATTED >"$P/a.md"
+git -C "$P" add -A
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: a brace glob selects its files" 2 "Prettier (1 file(s))" "a.md"
+done
+new_project range '{"prettier": {"include": ["v{1..3}/*.md"], "severity": "error"}, '"$OFF"'}'
+for args in "agent" "git --staged" "ci"; do
+    # shellcheck disable=SC2086  # boundary and option
+    verify $args
+    want "$args: a glob with a range is refused by name" 2 "policy.json cannot be used" 'unsupported braces in "v{1..3}/*.md"'
+done
+S='"severity": "error", "include": ["**/*.nothing"]'
+new_project zero "{\"prettier\": {$S}, \"markdownlint\": {$S}, \"eslint\": {$S}, \"ruff\": {$S}, \"black\": {$S}, \"go\": {$S}, \"yaml\": {$S}, $OFF}"
+for args in "agent" "ci"; do
+    verify "$args"
+    want "$args: linters without files say so" 0 "Prettier (0 files; check include and exclude of hooks.prettier" "Markdownlint (0 files"
+done
+want "ci: the language linters the policy names too" 0 "ESLint (0 files" "Ruff (0 files" "Black (0 files" "Go (0 files" "YAML (0 files"
+echo x >"$P/a.txt"
+git -C "$P" add -A
+verify git --staged
+want "a commit without such files passes" 0
+not_in_out "and says nothing" "(0 files"
+
+echo ""
+echo "=== a process a command leaves behind does not hold the gate ==="
+new_project background '{"verify-quality": {"severity": "error", "orchestrator": "custom", "custom_command": "echo started; sleep 30 & echo $! >pid; false"}}'
+T0="$SECONDS"
+verify agent
+T1=$((SECONDS - T0))
+want "the command's own result and output count" 2 "FAIL: custom_command" "| started"
+if [[ "$T1" -lt 15 ]]; then
+    pass "the gate does not wait for a background process"
+else
+    fail "the gate took $T1 s"
+fi
+kill "$(cat "$P/pid")" 2>/dev/null
+
+new_project cdpath "{$OFF}"
+RC=0
+OUT="$(cd "$P" && env PATH="$SYS_PATH" CDPATH=. "$BASH" .cpf/runtime/verify.sh --boundary ci 2>&1)" || RC=$?
+want "an exported CDPATH changes nothing" 0 "Failed: 0"
+
+echo ""
+echo "=== a change that decides the verdict on unchanged files ==="
+# Every tool with one committed file, so a tool that lists files checks files
+# that did not change. In app/: at the root, lockfiles are the toolchain's.
+new_project config '{"prettier": {"include": ["**/*.json5"], "severity": "error"}, "markdownlint": {"include": ["**/*.md"], "severity": "error"}, "yaml": {"severity": "error"}, '"$OFF"'}'
+mkdir -p "$P/app/sub"
+printf '[project]\nname = "app"\ndependencies = [\n  "requests>=2",\n]\n\n[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\naddopts = "-q"\n' >"$P/app/pyproject.toml"
+printf 'version = 1\n\n[[package]]\nname = "requests"\nversion = "2.0.0"\n\n[[package]]\nname = "ruff"\nversion = "0.9.0"\n' >"$P/app/uv.lock"
+echo '{"name": "app", "version": "1.0.0", "scripts": {"build": "x"}, "devDependencies": {"eslint": "9.0.0", "prettier": "3.0.0"}}' >"$P/app/package.json"
+printf 'lockfileVersion: "9.0"\npackages:\n  lodash@4.0.0:\n    resolution: {}\n    engines: {}\n    x: 1\n  prettier@3.0.0:\n    resolution: {}\n' >"$P/app/pnpm-lock.yaml"
+echo '[]' >"$P/app/eslint.config.js"
+printf 'module app\n' >"$P/app/go.mod"
+printf 'package app\n' | tee "$P/app/x.go" >"$P/app/y.go"
+printf '%s' "$GOOD_SH" >"$P/app/x.sh"
+for f in x.py x.js x.md x.json5 x.yml; do echo BAD >"$P/app/$f"; done
+log_stub "$P/app/.venv/bin/ruff" ruff
+log_stub "$P/node_modules/.bin/eslint" eslint
+log_stub "$P/node_modules/.bin/markdownlint-cli2" markdownlint
+prettier_stub
+git -C "$P" add -A
+git -C "$P" commit -q --no-verify -m "chore: files"
+# whole_case <label> <tools expected, sorted> <command that changes something>
+whole_case() {
+    local got want agent
+    git -C "$P" reset -q --hard
+    (cd "$P" && eval "$3")
+    git -C "$P" add -A
+    TEST_PATH="$WORK/gobin:$WORK/nopy:$SYS_PATH" verify git --staged
+    got="$(sed -n 's/^  .* differs from HEAD: \([a-z]*\) checks all of its .*/\1/p' <<<"$OUT" | sort | tr '\n' ' ')"
+    if [[ "${got% }" == "$2" ]]; then pass "git: $1: ${2:-only what changed}"; else fail "git: $1: got ${got:-nothing}, expected ${2:-nothing}" "$OUT"; fi
+    [[ -n "${4:-}" ]] || return 0
+    # At Stop prettier, markdownlint and shellcheck check every file anyway.
+    TEST_PATH="$WORK/gobin:$WORK/nopy:$SYS_PATH" verify agent
+    got="$(sed -n 's/^  .* differs from HEAD: \([a-z]*\) checks all of its .*/\1/p' <<<"$OUT" | sort | tr '\n' ' ')"
+    agent=""
+    for want in $2; do
+        case "$want" in prettier | markdownlint | shellcheck) ;; *) agent+="$want " ;; esac
+    done
+    if [[ "$got" == "$agent" ]]; then pass "agent: $1"; else fail "agent: $1: got ${got:-nothing}, expected ${agent:-nothing}" "$OUT"; fi
+}
+whole_case "a source file" "" 'echo x >>app/x.py' agent
+whole_case "[tool.ruff]" "ruff" 'echo "select = [\"E501\"]" >>app/pyproject.toml; sed "s/= 100/= 80/" app/pyproject.toml >t && mv t app/pyproject.toml' agent
+whole_case "pyproject.toml: another dependency, version, pytest" "" \
+    'sed -e "s/requests>=2/requests>=3/" -e "s/-q/-v/" -e "s/^name.*/&\nversion = \"2\"/" app/pyproject.toml >t && mv t app/pyproject.toml' agent
+whole_case "pyproject.toml: requires-python" "ruff" 'sed "s/^name.*/&\nrequires-python = \">=3.12\"/" app/pyproject.toml >t && mv t app/pyproject.toml'
+whole_case "a table that is not known" "ruff" 'printf "\n[tool.other]\nx = 1\n" >>app/pyproject.toml'
+whole_case "a deleted pyproject.toml" "ruff" 'echo "[tool.ruff]" >pyproject.toml; git rm -q app/pyproject.toml'
+whole_case "a new ruff.toml" "ruff" 'echo "line-length = 80" >app/ruff.toml'
+whole_case "uv.lock: ruff" "ruff" 'sed "s/0.9.0/0.9.1/" app/uv.lock >t && mv t app/uv.lock' agent
+whole_case "uv.lock: another package" "" 'sed "s/2.0.0/2.0.1/" app/uv.lock >t && mv t app/uv.lock'
+whole_case "a new eslint.config.js in a renamed place" "eslint" 'git mv app/eslint.config.js eslint.config.js' agent
+whole_case "a config that ESLint configs import" "eslint" 'mkdir -p tools/eslint; echo 1 >tools/eslint/base.js'
+whole_case "a document about ESLint" "" 'mkdir -p docs/eslint; echo 1 >docs/eslint/guide.txt'
+whole_case "package.json: scripts and version" "" 'jq ".version = \"2.0.0\" | .scripts.build = \"y\"" app/package.json >t && mv t app/package.json' agent
+whole_case "package.json: a dependency" "eslint" 'jq ".devDependencies.eslint = \"9.1.0\"" app/package.json >t && mv t app/package.json'
+whole_case "package.json: prettier" "eslint prettier" 'jq ".devDependencies.prettier = \"3.1.0\"" app/package.json >t && mv t app/package.json'
+whole_case "lockfile: prettier" "prettier" 'sed "s/prettier@3.0.0/prettier@3.1.0/" app/pnpm-lock.yaml >t && mv t app/pnpm-lock.yaml'
+whole_case "lockfile: another package" "" 'sed "s/lodash@4.0.0/lodash@4.1.0/" app/pnpm-lock.yaml >t && mv t app/pnpm-lock.yaml'
+whole_case ".prettierrc" "prettier" 'echo "{}" >app/.prettierrc' agent
+whole_case ".editorconfig" "prettier" 'echo "root = true" >.editorconfig'
+whole_case ".markdownlint.json" "markdownlint" 'echo "{}" >app/sub/.markdownlint.json'
+whole_case ".shellcheckrc" "shellcheck" 'echo "disable=SC2086" >.shellcheckrc'
+whole_case "go.mod" "go" 'echo "go 1.21" >>app/go.mod' agent
+whole_case "a changed Go file" "" 'echo "// x" >>app/x.go'
+whole_case "a deleted Go file, and nothing else" "go" 'rm app/x.go' agent
+whole_case "a deleted config, and nothing else" "eslint" 'rm app/eslint.config.js; echo "[]" >eslint.config.js; git add -A; git rm -q -f app/x.md'
+whole_case "mise.toml" "go markdownlint prettier ruff shellcheck" 'echo "[tools]" >mise.toml'
+whole_case "policy: a section" "yaml" 'jq ".hooks.yaml.exclude = [\"z/**\"]" .cpf/policy.json >t && mv t .cpf/policy.json' agent
+whole_case "policy: the default severity" "eslint go markdownlint prettier ruff shellcheck yaml" \
+    'jq ".hooks[\"verify-quality\"].severity = \"warning\"" .cpf/policy.json >t && mv t .cpf/policy.json'
+whole_case "policy: tests and pins" "" 'jq ".pins = {severity: \"warn\"} | .hooks[\"verify-quality\"].test_failures = \"warn\"" .cpf/policy.json >t && mv t .cpf/policy.json'
+whole_case "a new cpf runtime" "eslint go markdownlint prettier ruff shellcheck yaml" 'echo "# x" >>.cpf/runtime/report.sh'
+# The unchanged file is judged as the commit has it, not as it is on disk.
+git -C "$P" reset -q --hard
+echo 'export default [1]' >"$P/app/eslint.config.js"
+git -C "$P" add -A
+echo fine >"$P/app/x.js"
+commit
+want "the whole set is read from the commit, not from disk" 1 "app/eslint.config.js differs from HEAD: eslint checks all" "x.js: BAD"
+git -C "$P" reset -q --hard
+mkdir "$P/new"
+echo '# x' >"$P/new/later.md"
+echo '{}' >"$P/.markdownlint.json"
+echo ok >"$P/app/x.md"
+git -C "$P" add -A
+git -C "$P" reset -q new
+git -C "$P" add -N new/later.md
+verify git --staged
+want "git add -N is not in the whole set" 0 "markdownlint checks all of its 1 file(s)"
+# A project in a subdirectory: a config above it counts.
+new_project above "{$OFF}"
+mkdir -p "$WORK/outer/proj"
+cp -R "$P/.cpf" "$WORK/outer/proj/"
+P="$WORK/outer/proj"
+printf '%s' "$BAD_SH" >"$P/a.sh"
+git init -q -b feat "$WORK/outer"
+git -C "$WORK/outer" add -A
+git -C "$WORK/outer" commit -q -m "chore: base"
+echo 'external-sources=true' >"$WORK/outer/.shellcheckrc"
+mkdir "$WORK/outer/other"
+echo '{}' >"$WORK/outer/other/.prettierrc"
+git -C "$WORK/outer" add -A
+verify git --staged
+want "a config above the project counts, one beside it does not" 2 "../.shellcheckrc differs from HEAD: shellcheck" "a.sh"
+not_in_out "and nothing else is widened" "prettier checks"
 
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"

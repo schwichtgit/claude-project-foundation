@@ -310,14 +310,14 @@ write_policy "$FIX" '{
 }'
 CPF_POLICY_FILE="$FIX/.cpf/policy.json" \
     bash "$GENERATOR" --project-dir "$FIX" >/dev/null 2>&1
-HOOK_FRAGMENT="$(bash "$FRAGMENT_HELPER" emit-find-fragment "$FIX" | tr -d '\n' | sed 's/[[:space:]]\+$//')"
+HOOK_FRAGMENT="$(bash "$FRAGMENT_HELPER" emit-find-fragment "$FIX" | tr -d '\n' | sed 's/[[:space:]]*$//')"
 # Reproduce the ci-base inline loop verbatim.
 INLINE_FRAGMENT=""
 while IFS= read -r glob || [ -n "$glob" ]; do
     case "$glob" in '' | \#*) continue ;; esac
     INLINE_FRAGMENT="$INLINE_FRAGMENT -not -path '$glob'"
 done <"$FIX/.cpf/shellcheck-excludes.txt"
-INLINE_FRAGMENT="$(echo "$INLINE_FRAGMENT" | sed 's/^[[:space:]]\+//;s/[[:space:]]\+$//')"
+INLINE_FRAGMENT="$(echo "$INLINE_FRAGMENT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 if [[ "$HOOK_FRAGMENT" == "$INLINE_FRAGMENT" ]]; then
     pass "hook fragment == ci-base inline fragment"
 else

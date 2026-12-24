@@ -15,8 +15,9 @@
 # Tool resolution never silently uses a different version than the
 # project pins. It only looks at files, so it stays cheap enough for every
 # hook run; pins.sh compares running versions against the pins.
-#   python tools  <svc>/.venv/bin/<tool>, else `uv run --frozen` when a
-#                 uv.lock exists; otherwise unavailable (never $PATH).
+#   python tools  <svc>/.venv/bin/<tool>; else, when the nearest uv.lock
+#                 lists the tool, the .venv beside that lock or `uv run
+#                 --frozen`; otherwise unavailable (never $PATH).
 #   node tools    <node root>/node_modules/.bin/<bin>, where the node root
 #                 is policy "node": {"root": "<dir>"} (default: the project
 #                 root, for monorepos whose tooling lives in e.g. frontend/).
@@ -41,7 +42,8 @@
 # not installable, locked package not installed); verify.sh fails on it at
 # the ci boundary instead of running the fallback.
 
-CPF_RUNTIME_LIB_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# CDPATH: with it set, cd prints the directory it goes to.
+CPF_RUNTIME_LIB_DIR="$(CDPATH='' cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=lib/cpf-mise.sh
 # shellcheck disable=SC1091
 source "$CPF_RUNTIME_LIB_DIR/cpf-mise.sh"
@@ -101,6 +103,7 @@ cpf_path_matches_any() {
 #              dependencies such as node_modules/ are never in scope)
 #   --changed  files that differ from HEAD (staged or not) and
 #              untracked-not-ignored ones; without a commit, the default
+#   --index    every file of the index: what the commit will contain
 #   default    tracked plus untracked-not-ignored files in a git work tree,
 #              else every regular file outside .git/
 # Returns nonzero with git's message on stderr when git cannot read the
@@ -108,8 +111,13 @@ cpf_path_matches_any() {
 # nothing checked. `find` is only for a project that is not in a git
 # checkout. Paths are relative to CPF_PROJECT_ROOT also when that is a
 # subdirectory of the repository.
+# With CPF_CHANGES_FILE set, --staged and --changed also write everything that
+# differs from HEAD there, deletions included: NUL-separated, first the
+# project's path in the repository, then per entry a status letter (A, M, D,
+# T) and the path from the top of the repository.
 # A caller that asks several times stores one listing in a file and names it
 # with cpf_use_candidates <file> <mode>.
+CPF_CHANGES_FILE=""
 CPF_CANDIDATES_FILE=""
 CPF_CANDIDATES_MODE=""
 cpf_use_candidates() {
@@ -125,7 +133,7 @@ cpf_candidate_files() {
     (
         set -o pipefail
         cd "$CPF_PROJECT_ROOT" || exit 1
-        if ! err="$(git rev-parse --is-inside-work-tree 2>&1)"; then
+        if ! err="$(git rev-parse --is-inside-work-tree --show-prefix 2>&1)"; then
             if [[ "$mode" == "--staged" ]] || _cpf_in_git_checkout; then
                 printf '%s\n' "$err" >&2
                 exit 1
@@ -134,28 +142,36 @@ cpf_candidate_files() {
                 | while IFS= read -r -d '' f; do printf '%s\0' "${f#./}"; done
             exit 0
         fi
+        prefix="${err#*$'\n'}"
+        [[ "$prefix" != "$err" ]] || prefix=""
+        [[ -z "$CPF_CHANGES_FILE" ]] || printf '%s\0' "$prefix" >&3
         if [[ "$mode" == "--staged" ]]; then
-            # ":<old mode> <new mode> <old sha> <new sha> <status>" NUL path NUL
-            git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff \
-                --relative --diff-filter=ACMT \
-                | while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
-                    meta="${meta#* }"
-                    [[ "$meta" == 100* ]] || continue
-                    printf '%s\0' "$f"
-                done
+            git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff | _cpf_raw_diff_files index
             exit
         fi
-        if [[ "$mode" == "--changed" ]] && ! git rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1; then
+        if [[ "$mode" == "--index" ]]; then
+            git ls-files -s -z | while IFS= read -r -d '' f; do
+                [[ "$f" != 100* ]] || printf '%s\0' "${f#*$'\t'}"
+            done
+            exit
+        fi
+        if [[ "$mode" == "--changed" ]]; then
+            if git diff HEAD --raw -z --no-abbrev --no-renames --no-ext-diff --ignore-submodules=all \
+                | _cpf_raw_diff_files; then
+                git ls-files -z --others --exclude-standard \
+                    | while IFS= read -r -d '' f; do
+                        [[ -z "$CPF_CHANGES_FILE" ]] || printf 'A%s\0' "$prefix$f" >&3
+                        [[ -L "$f" || ! -f "$f" ]] || printf '%s\0' "$f"
+                    done
+                exit
+            fi
+            # No commit yet, or an error.
+            ! git rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1 || exit 1
             mode="all"
         fi
         prev=""
         case "$mode" in
             --tracked) git ls-files -z --cached ;;
-            --changed)
-                git diff HEAD --name-only -z --no-renames --no-ext-diff --ignore-submodules=all \
-                    --relative --diff-filter=ACMT \
-                    && git ls-files -z --others --exclude-standard
-                ;;
             *) git ls-files -z --cached --others --exclude-standard ;;
         esac \
             | while IFS= read -r -d '' f; do
@@ -164,7 +180,31 @@ cpf_candidate_files() {
                 prev="$f"
                 printf '%s\0' "$f"
             done
-    )
+    ) 3>"${CPF_CHANGES_FILE:-/dev/null}"
+}
+
+# For cpf_candidate_files: read `git diff --raw -z`, print the regular files
+# the project has after the change, and log every entry (CPF_CHANGES_FILE).
+# An entry: ":<old mode> <new mode> <old sha> <new sha> <status>" NUL path NUL.
+# <index>: judge a file by its mode in the index, not by what is on disk.
+# $prefix of its caller is the project's path in the repository; changes
+# outside the project are only logged.
+_cpf_raw_diff_files() {
+    local meta f
+    while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
+        [[ -z "$CPF_CHANGES_FILE" ]] || printf '%s%s\0' "${meta##* }" "$f" >&3
+        [[ "$f" == "$prefix"* ]] || continue
+        f="${f#"$prefix"}"
+        case "${meta##* }" in [ACMT]) ;; *) continue ;; esac
+        if [[ "${1:-}" == "index" ]]; then
+            meta="${meta#* }"
+            [[ "$meta" == 100* ]] || continue
+        elif [[ -L "$f" || ! -f "$f" ]]; then
+            continue
+        fi
+        printf '%s\0' "$f"
+    done
+    return 0
 }
 
 # Return 0 when the project is in a git checkout, readable or not.
@@ -269,11 +309,18 @@ cpf_tool_skips_lockfile() {
     return 0
 }
 
-# Return 0 if .cpf/policy.json declares hooks.<tool>.
+# Return 0 if .cpf/policy.json declares hooks.<tool>. The section names are
+# read once per run.
+_CPF_POLICY_SECTIONS=""
+_CPF_POLICY_SECTIONS_OF=""
 cpf_policy_has_section() {
     local file
     file="$(cpf_policy_file)"
-    jq -e --arg t "$1" '.hooks | has($t)' "$file" >/dev/null 2>&1
+    if [[ "$file" != "$_CPF_POLICY_SECTIONS_OF" ]]; then
+        _CPF_POLICY_SECTIONS_OF="$file"
+        _CPF_POLICY_SECTIONS="$(jq -r '.hooks | keys[]' "$file" 2>/dev/null)" || _CPF_POLICY_SECTIONS=""
+    fi
+    [[ $'\n'"$_CPF_POLICY_SECTIONS"$'\n' == *$'\n'"$1"$'\n'* ]]
 }
 
 # --- Tool resolution ------------------------------------------------------------
@@ -281,8 +328,13 @@ cpf_policy_has_section() {
 # Resolve a pinned Python tool for a service directory. Sets CPF_TOOL_CMD.
 # A tool the mise config declares comes from mise; when mise has no install
 # of it, CPF_TOOL_PIN_ERROR is set and there is no other source.
+#
+# `uv run <tool>` runs a <tool> from $PATH when the environment has none, so
+# uv is only used for a tool the lock lists, and only when the environment
+# uv makes really has it: a tool in an extra or a group that uv does not
+# install by default is in the lock but not in the environment.
 cpf_python_tool() {
-    local svc_dir="$1" tool="$2"
+    local svc_dir="$1" tool="$2" lock_dir pkg="$2"
     CPF_TOOL_CMD=()
     CPF_TOOL_PIN_ERROR=""
     if _cpf_mise_tool "$tool"; then
@@ -295,12 +347,34 @@ cpf_python_tool() {
         CPF_TOOL_CMD=("$svc_dir/.venv/bin/$tool")
         return 0
     fi
+    lock_dir="$(cpf_uv_lock_dir "$svc_dir")"
+    [[ -n "$lock_dir" ]] || return 1
+    # The shellcheck-py package installs `shellcheck`.
+    [[ "$tool" != "shellcheck" ]] || pkg="shellcheck-py"
+    [[ -n "$(cpf_uv_lock_version "$pkg" "$lock_dir/uv.lock")" ]] || return 1
+    if [[ -x "$lock_dir/.venv/bin/$tool" ]]; then
+        CPF_TOOL_CMD=("$lock_dir/.venv/bin/$tool")
+        return 0
+    fi
+    # shellcheck disable=SC2016  # expanded by the inner shell
     if command -v uv >/dev/null 2>&1 \
-        && [[ -f "$svc_dir/uv.lock" || -f "$CPF_PROJECT_ROOT/uv.lock" ]]; then
+        && uv run --frozen --project "$svc_dir" \
+            sh -c '[ -x "$VIRTUAL_ENV/bin/$1" ]' sh "$tool" >/dev/null 2>&1; then
         CPF_TOOL_CMD=(uv run --frozen --project "$svc_dir" "$tool")
         return 0
     fi
     return 1
+}
+
+# The nearest directory with a uv.lock, from <dir> up to the project root (a
+# uv workspace has one lock, at its root). Empty when there is none.
+cpf_uv_lock_dir() {
+    local dir="${1%/}"
+    while [[ ! -f "$dir/uv.lock" ]]; do
+        [[ "$dir" == "$CPF_PROJECT_ROOT"/* ]] || return 0
+        dir="${dir%/*}"
+    done
+    printf '%s\n' "$dir"
 }
 
 # Project-relative directory holding package.json, package-lock.json, and
@@ -503,9 +577,10 @@ _cpf_mise_tool() {
     return 1
 }
 
-# Version of <package> in <root>/uv.lock, empty when it is not locked.
+# Version of <package> in a uv.lock (default: <root>/uv.lock), empty when it
+# is not locked.
 cpf_uv_lock_version() {
-    local pkg="$1" lock="$CPF_PROJECT_ROOT/uv.lock"
+    local pkg="$1" lock="${2:-$CPF_PROJECT_ROOT/uv.lock}"
     [[ -f "$lock" ]] || return 0
     awk -v p="$pkg" '
         /^\[\[package\]\]/ { hit = 0; next }

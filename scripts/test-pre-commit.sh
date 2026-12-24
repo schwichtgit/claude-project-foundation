@@ -116,7 +116,7 @@ echo "=== credential assignments: both quote styles, not variable references ===
 # Built from parts so this file holds no credential pattern itself.
 kw="pass""word"
 R="$(new_repo creds)"
-for v in "$kw = 'mysecretpass'" "$kw=\"testpassword\"" "$kw = \"hunter2hunter2\""; do
+for v in "$kw = 'mysecretpass'" "$kw=\"sunshine2026\"" "$kw = \"hunter2hunter2\""; do
     printf '%s\n' "$v" >"$R/settings.py"
     (cd "$R" && git add settings.py)
     run_hook "$R"
@@ -194,7 +194,7 @@ fi
 
 R="$(new_repo ruff-uv)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"
-printf 'version = 1\n' >"$R/uv.lock"
+printf 'version = 1\n\n[[package]]\nname = "ruff"\nversion = "0.9.0"\n' >"$R/uv.lock"
 printf 'x = 1\n' >"$R/app.py"
 # No .venv: a project whose toolchain sync is its own command (here one
 # that creates no .venv) and has synced, so the toolchain is current.
@@ -303,6 +303,43 @@ if grep -q 'SECRET: AWS key pattern in latin1.txt' <<<"$LAST_OUT"; then
 else
     fail "key after an invalid UTF-8 byte: $LAST_OUT"
 fi
+# The tools of a stock Mac in a UTF-8 locale: its tr stops at a byte that is
+# not valid UTF-8, and every image was rejected.
+STOCK_BASH="$(command -v bash)"
+[[ "$(uname -s)" != Darwin ]] || STOCK_BASH=/bin/bash
+stock_hook() {
+    LAST_RC=0
+    LAST_OUT="$(cd "$R" && env -i HOME="$HOME" LANG=en_US.UTF-8 PATH="/usr/bin:/bin:$BIN:/usr/local/bin" \
+        "$STOCK_BASH" "$HOOK" 2>&1)" || LAST_RC=$?
+}
+git -C "$R" rm -rq --cached . >/dev/null 2>&1
+printf '\211PNG\r\n\032\n\000\000\000\rIHDR\377\376\000\351' >"$R/img.png"
+printf 'caf\351\n' >"$R/latin1.txt"
+git -C "$R" add img.png latin1.txt
+stock_hook
+if [[ "$LAST_RC" -eq 0 ]]; then
+    pass "a binary and a Latin-1 file can be committed"
+else
+    fail "binary and Latin-1 files (rc=$LAST_RC): $LAST_OUT"
+fi
+printf '\211PNG\000\377 k=AKI%s \000' "AABCDEFGHIJKLMNOP" >"$R/img.png"
+git -C "$R" add img.png
+stock_hook
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'SECRET: AWS key pattern in img.png' <<<"$LAST_OUT"; then
+    pass "a key in a binary file is found"
+else
+    fail "a key in a binary file (rc=$LAST_RC): $LAST_OUT"
+fi
+# An object git cannot read is a failed check.
+BLOB="$(git -C "$R" rev-parse :latin1.txt)"
+mv "$R/.git/objects/${BLOB:0:2}/${BLOB:2}" "$WORKDIR/blob"
+stock_hook
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'cannot read the staged content of latin1.txt' <<<"$LAST_OUT"; then
+    pass "staged content that cannot be read fails"
+else
+    fail "unreadable staged content (rc=$LAST_RC): $LAST_OUT"
+fi
+mv "$WORKDIR/blob" "$R/.git/objects/${BLOB:0:2}/${BLOB:2}"
 rm "$R/.cpf/runtime/lib/cpf-secrets.sh"
 run_hook "$R"
 if [[ "$LAST_RC" -ne 0 ]] && grep -q 'cpf-secrets.sh is missing' <<<"$LAST_OUT"; then

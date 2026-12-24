@@ -10,7 +10,10 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 # against fixture policy files in a single mktemp_d workdir.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LIB="$REPO_ROOT/.claude-plugin/lib/cpf-policy.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older loader).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+LIB="$PLUGIN/lib/cpf-policy.sh"
 BUNDLED_POLICY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/policy.json"
 
 PASSED=0
@@ -400,6 +403,37 @@ fi
 # --- 7: the validator, the schema and the runtime agree. The cases are
 # generated from the schema, so a key or value added to one of them only
 # fails here.
+# Brace alternatives are expanded by the loader; what it cannot expand, the
+# validator rejects.
+echo ""
+echo "=== braces in globs ==="
+braces() { # <glob as JSON string text> <expected list, comma separated, or "invalid">
+    local file got
+    file="$(write_policy braces "{\"hooks\": {\"prettier\": {\"severity\": \"error\", \"include\": [\"$1\"]}}}")"
+    if cpf_validate_policy "$file" >/dev/null 2>&1; then
+        got="$(CPF_POLICY_FILE="$file" cpf_policy_list prettier include | tr '\n' ' ')"
+        got="${got% }"
+    else
+        got="invalid"
+    fi
+    if [[ "$got" == "$2" ]]; then pass "$1 => $2"; else fail "$1 => $got, expected $2"; fi
+}
+braces '**/*.{json,yml}' '**/*.json **/*.yml'
+braces '{a,b}/{c,d}' 'a/c a/d b/c b/d'
+braces 'x{,.{y,z}}' 'x x.y x x.z'
+braces 'app/{id}/a.{ts,js}' 'app/{id}/a.ts app/{id}/a.js'
+braces 'src/[a,b].ts' 'src/[a,b].ts'
+braces '\\{a,b\\}' '\{a,b\}'
+braces 'v{1..3}/*.md' invalid
+braces '**/*.{json,yml' invalid
+RANGE="$(write_policy range '{"hooks": {"h": {"severity": "error", "exclude": ["ok/**", "v{1..3}"]}}}')"
+ERR_OUT="$(cpf_validate_policy "$RANGE" 2>&1 || true)"
+if grep -q 'h: exclude: unsupported braces in "v{1..3}"' <<<"$ERR_OUT"; then
+    pass "the validator names the section, the key and the glob"
+else
+    fail "message for unsupported braces: $ERR_OUT"
+fi
+
 echo ""
 echo "=== validator, schema and runtime agree ==="
 

@@ -10,13 +10,18 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 # assertions in this script. Fixtures live in mktemp_d workdirs. The only
 # external dependencies are jq, bash, and shellcheck. Real pytest, ruff,
 # mypy, and black are NEVER invoked -- only the fake binaries the fixtures
-# install via .venv/bin/<tool> and a mocked uv at <workdir>/bin/uv.
+# install via .venv/bin/<tool> and a mocked uv at <workdir>/bin/uv. The
+# walk runs pytest and mypy; the language lint runs ruff and black on the
+# fixture's .py files.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Pinned shellcheck (.tool-versions); never the OS binary.
 SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
-HOOK="$REPO_ROOT/.claude-plugin/hooks/verify-quality.sh"
-POLICY_LIB="$REPO_ROOT/.claude-plugin/lib/cpf-policy.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+HOOK="$PLUGIN/hooks/verify-quality.sh"
+POLICY_LIB="$PLUGIN/lib/cpf-policy.sh"
 
 PASSED=0
 FAILED=0
@@ -38,6 +43,7 @@ WORKDIR=""
 trap '[[ -n "$WORKDIR" && -d "$WORKDIR" ]] && rm -rf "$WORKDIR"' EXIT
 
 WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'cpf-resolver')"
+WORKDIR="$(cd -P "$WORKDIR" && pwd -P)"
 
 # -- Mock uv binary ---------------------------------------------------------
 # Records each invocation to CPF_TEST_UV_LOG. CPF_TEST_UV_BEHAVIOR controls
@@ -62,7 +68,7 @@ install_fake_venv_tool() {
     mkdir -p "$svc/.venv/bin"
     cat >"$svc/.venv/bin/$tool" <<MOCK
 #!/bin/bash
-echo "${svc}/.venv/bin/${tool} \$*" >>"\${CPF_TEST_VENV_LOG:-/dev/null}"
+echo "${svc}/.venv/bin/${tool} \$* (in \$PWD)" >>"\${CPF_TEST_VENV_LOG:-/dev/null}"
 exit 0
 MOCK
     chmod +x "$svc/.venv/bin/$tool"
@@ -150,7 +156,9 @@ echo "=== step 2: uv fallback when .venv missing ==="
 FIX="$WORKDIR/fix2"
 mkdir -p "$FIX/svc-uv"
 printf '[project]\nname="uv-svc"\n' >"$FIX/svc-uv/pyproject.toml"
-printf 'version = 1\n' >"$FIX/svc-uv/uv.lock"
+printf 'version = 1\n\n[[package]]\nname = "%s"\nversion = "8.3.3"\n' pytest >"$FIX/svc-uv/uv.lock"
+printf '\n[[package]]\nname = "%s"\nversion = "0.9.0"\n' ruff >>"$FIX/svc-uv/uv.lock"
+echo 'x = 1' >"$FIX/svc-uv/a.py"
 # No .venv installed.
 write_policy "$FIX" '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error" } }
@@ -219,7 +227,7 @@ if [[ "$LAST_RC" -eq 2 ]] && grep -q 'FAIL: no resolver for svc-bare: pytest' <<
 else
     fail "step 3: default: expected FAIL and exit 2, got $LAST_RC"
 fi
-if grep -q 'nothing is configured to check in svc-plain' <<<"$LAST_OUT" \
+if grep -q 'no tests or type checks are configured in svc-plain' <<<"$LAST_OUT" \
     && ! grep -q 'no resolver for svc-plain' <<<"$LAST_OUT"; then
     pass "step 3: a service that configures no tool is one line, no failure"
 else
@@ -347,6 +355,7 @@ name = "optout"
 [tool.cpf.hooks]
 skip = ["pytest"]
 TOML
+echo 'x = 1' >"$FIX/svc-optout/a.py"
 install_fake_venv_tool "$FIX/svc-optout" pytest
 install_fake_venv_tool "$FIX/svc-optout" ruff
 write_policy "$FIX" '{
@@ -431,6 +440,7 @@ strict = true
 [tool.black]
 line-length = 100
 TOML
+echo 'x = 1' >"$FIX/svc-typed/a.py"
 install_fake_venv_tool "$FIX/svc-typed" pytest
 install_fake_venv_tool "$FIX/svc-typed" ruff
 install_fake_venv_tool "$FIX/svc-typed" mypy
@@ -452,6 +462,14 @@ if grep -q "$FIX/svc-typed/.venv/bin/black" "$FIX/venv.log" 2>/dev/null; then
 else
     fail "bonus: black not invoked despite section present"
 fi
+# mypy reads its config, and tests their files, from the working directory.
+for want in "pytest . --tb=no -q" "mypy ." "ruff check --force-exclude a.py" "black --check a.py"; do
+    if grep -qF "$FIX/svc-typed/.venv/bin/$want (in $FIX/svc-typed)" "$FIX/venv.log"; then
+        pass "bonus: ${want%% *} runs in the service's directory"
+    else
+        fail "bonus: ${want%% *} does not run in the service's directory: $(grep "/${want%% *} " "$FIX/venv.log")"
+    fi
+done
 
 # ===========================================================================
 # Bonus 3: mypy + black NOT invoked when their pyproject sections are absent
@@ -462,6 +480,7 @@ echo "=== bonus: mypy + black skipped silently without pyproject section ==="
 FIX="$WORKDIR/fix-no-mypy"
 mkdir -p "$FIX/svc-min"
 printf '[project]\nname="min"\n' >"$FIX/svc-min/pyproject.toml"
+echo 'x = 1' >"$FIX/svc-min/a.py"
 install_fake_venv_tool "$FIX/svc-min" pytest
 install_fake_venv_tool "$FIX/svc-min" ruff
 install_fake_venv_tool "$FIX/svc-min" mypy
@@ -493,6 +512,7 @@ echo "=== bonus: failing check surfaces tool output ==="
 FIX="$WORKDIR/fix-output"
 mkdir -p "$FIX/svc-lint/.venv/bin"
 printf '[project]\nname="lint"\n' >"$FIX/svc-lint/pyproject.toml"
+echo 'x = 1' >"$FIX/svc-lint/a.py"
 install_fake_venv_tool "$FIX/svc-lint" pytest
 cat >"$FIX/svc-lint/.venv/bin/ruff" <<'MOCK'
 #!/bin/bash

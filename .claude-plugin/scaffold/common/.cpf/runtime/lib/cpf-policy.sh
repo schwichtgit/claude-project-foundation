@@ -43,15 +43,36 @@ cpf_policy_get() {
     ' "$file" 2>/dev/null || true
 }
 
+# Brace alternatives in a glob ("**/*.{json,yml}") are expanded here: neither
+# bash `[[ == ]]` nor the generated ignore files know them. Groups may be
+# nested; "{id}" without a comma and "\{" are literal. Ranges ("{1..3}") are
+# not expanded: CPF_POLICY_BAD_GLOB finds them.
+# shellcheck disable=SC2016  # jq code
+_CPF_POLICY_BRACES='
+    def braces:
+        if index("{") == null then . else
+            (capture("^(?<a>.*?)(?<!\\\\)\\{(?<m>[^{}]*,[^{}]*)(?<!\\\\)\\}(?<b>.*)$"; "s") // null) as $g
+            | if $g == null then .
+              else ($g.m | split(",")[]) as $m | ($g.a + $m + $g.b) | braces end
+        end;
+'
+# What is left of an unsupported brace pattern after the expansion: a range,
+# or alternatives whose braces do not match.
+# shellcheck disable=SC2016  # jq code
+CPF_POLICY_BAD_GLOB="$_CPF_POLICY_BRACES"'
+    def bad_glob:
+        [braces] | any(.[]; test("(?<!\\\\)\\{([^{}]*\\.\\.[^{}]*\\}|[^}]*,)"));
+'
+
 cpf_policy_list() {
     local hook="${1:-}" field="${2:-}"
     [[ -z "$hook" || -z "$field" ]] && return 0
     local file
     file="$(cpf_policy_file)"
     [[ -f "$file" ]] || return 0
-    jq -r --arg h "$hook" --arg f "$field" '
+    jq -r --arg h "$hook" --arg f "$field" "$_CPF_POLICY_BRACES"'
         (.hooks[$h][$f] // []) |
-        if type == "array" then .[] else empty end
+        if type == "array" then .[] | if type == "string" then braces else . end else empty end
     ' "$file" 2>/dev/null || true
 }
 
@@ -76,7 +97,7 @@ cpf_validate_policy() {
     # The same rules as cpf-policy.schema.json (test-policy.sh compares
     # them key by key).
     local errors
-    if ! errors="$(jq -r '
+    if ! errors="$(jq -r "$CPF_POLICY_BAD_GLOB"'
         # Value errors of one key, prefixed with its section.
         def enum($at; $k; $allowed):
             if has($k) and (.[$k] as $v | any($allowed[]; . == $v) | not)
@@ -87,7 +108,10 @@ cpf_validate_policy() {
             then "\($at): \($k) must be a \($want)" else empty end;
         def strings($at; $k):
             if has($k) and ((.[$k] | type) != "array" or any(.[$k][]; type != "string"))
-            then "\($at): \($k) must be an array of strings" else empty end;
+            then "\($at): \($k) must be an array of strings"
+            elif has($k) then .[$k][] | select(bad_glob)
+              | "\($at): \($k): unsupported braces in \"\(.)\" (use {a,b}; a range or an unclosed brace matches nothing)"
+            else empty end;
         def known($at; $allowed):
             keys[] | . as $k | select(any($allowed[]; . == $k) | not)
             | "\($at): unknown field \"\($k)\"";

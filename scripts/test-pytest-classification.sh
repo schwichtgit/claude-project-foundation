@@ -14,8 +14,11 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Pinned shellcheck (.tool-versions); never the OS binary.
 SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
-HOOK="$REPO_ROOT/.claude-plugin/hooks/verify-quality.sh"
-POLICY_LIB="$REPO_ROOT/.claude-plugin/lib/cpf-policy.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+HOOK="$PLUGIN/hooks/verify-quality.sh"
+POLICY_LIB="$PLUGIN/lib/cpf-policy.sh"
 
 PASSED=0
 FAILED=0

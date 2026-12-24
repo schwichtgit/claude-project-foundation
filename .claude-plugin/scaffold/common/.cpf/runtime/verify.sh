@@ -19,8 +19,20 @@
 #                    gofmt, go vet, YAML syntax: over the files that differ
 #                    from HEAD (agent), the staged files (git), or every
 #                    tracked file (ci)
-#   project checks   verify-quality orchestrator: built-in walk, `task`, or
-#                    `custom` (agent)
+#   project checks   verify-quality orchestrator: built-in walk (tests and
+#                    type checks), `task`, or `custom` (agent)
+#
+# A linter runs from one place only, with the same file set, excludes and
+# severity at every boundary: hooks.<tool>.severity in the policy, else
+# hooks.verify-quality.severity, else error.
+#
+# At Stop and commit a linter checks its whole file set, as CI does, when
+# something that decides its verdict differs from HEAD: its configuration, its
+# part of .cpf/policy.json, or its pinned version (_cpf_config_changes).
+#
+# Only the built-in walk runs tests, type checks and Clippy: they need the
+# whole project built, so they are not part of the git and ci boundaries. A
+# project that wants them in CI runs them in a job of its own.
 #
 # With --staged every linter reads what the commit contains, not the
 # working tree (_cpf_prepare_lint_root).
@@ -38,6 +50,8 @@
 # REMOVE AT v0.2.0 markers tag the legacy fallback (no .cpf/policy.json).
 
 set -euo pipefail
+# With CDPATH set, cd prints the directory it goes to.
+unset CDPATH
 
 BOUNDARY="agent"
 STAGED_MODE="all"
@@ -324,12 +338,25 @@ CHECKS_RUN=0
 CPF_OUTPUT_TAIL_LINES="${CPF_OUTPUT_TAIL_LINES:-20}"
 CPF_OUTPUT_LINE_CHARS="${CPF_OUTPUT_LINE_CHARS:-240}"
 
-# Run "$@" with stdout+stderr captured. Sets _CPF_RC and _CPF_OUT. The
-# `|| _CPF_RC=$?` form keeps a failing tool from tripping the ERR trap
-# (which would exit 0 and silently pass the gate).
-_cpf_capture() {
+# _cpf_capture_in <dir> <command...>: run it from <dir> with stdout and stderr
+# captured. Sets _CPF_RC and _CPF_OUT. The `|| _CPF_RC=$?` form keeps a
+# failing tool from ending the run. The directory is an argument, instead of
+# a `(cd dir && run_check ...)` by the caller, because that subshell would
+# drop the FAILED and WARNINGS counts.
+#
+# The output goes to a file, not through $(...): a process the command leaves
+# in the background (a server, a daemon) keeps the pipe open, and the gate
+# would wait for as long as that process lives. A new file each time: such a
+# process may still write to the old one.
+_CPF_CAPTURES=0
+_cpf_capture_in() {
+    local dir="$1" out
+    shift
+    _CPF_CAPTURES=$((_CPF_CAPTURES + 1))
+    out="$_CPF_TMP/out.$_CPF_CAPTURES"
     _CPF_RC=0
-    _CPF_OUT="$("$@" 2>&1)" || _CPF_RC=$?
+    (cd "$dir" && "$@") >"$out" 2>&1 || _CPF_RC=$?
+    _CPF_OUT="$(<"$out")"
 }
 
 # _cpf_tail <lines> <chars>: the last lines of stdin, each cut to <chars>
@@ -351,24 +378,6 @@ _cpf_tail() {
                 print out line
             }' \
         | LC_ALL=C cut -c "1-$2"
-}
-
-# Same as _cpf_capture, but runs "$@" from $PROJECT_ROOT. The cd happens
-# inside the command substitution's subshell, so it does not leak.
-_cpf_capture_in_root() {
-    _CPF_RC=0
-    _CPF_OUT="$(cd "$PROJECT_ROOT" && "$@" 2>&1)" || _CPF_RC=$?
-}
-
-# Same as _cpf_capture, but runs "$@" from <dir>. Callers pass the
-# directory instead of wrapping the check in `(cd dir && run_check ...)`:
-# that subshell would drop the FAILED and WARNINGS counts, so a failing
-# check printed FAIL and the run still passed.
-_cpf_capture_in_dir() {
-    local dir="$1"
-    shift
-    _CPF_RC=0
-    _CPF_OUT="$(cd "$dir" && "$@" 2>&1)" || _CPF_RC=$?
 }
 
 # Print a line of cpf's own that holds a file or directory name. The name
@@ -419,8 +428,22 @@ _cpf_load_files() {
     local tool="$1"
     shift
     _CPF_LIST="$_CPF_TMP/files.$tool"
-    cpf_tool_files "$tool" "$FILE_MODE" "$@" >"$_CPF_LIST"
+    if [[ "$_CPF_WHOLE" != *$'\001'"$tool:"* ]]; then
+        cpf_tool_files "$tool" "$FILE_MODE" "$@" >"$_CPF_LIST"
+        _cpf_count_files "$_CPF_LIST"
+        return 0
+    fi
+    local candidates="$CPF_CANDIDATES_FILE" f why
+    _cpf_prepare_lint_root
+    cpf_use_candidates "$_CPF_WHOLE_FILE" whole
+    # Not every entry of the index is in the commit (git add -N).
+    while IFS= read -r -d '' f; do
+        [[ ! -f "$CPF_LINT_ROOT/$f" ]] || printf '%s\0' "$f"
+    done < <(cpf_tool_files "$tool" whole "$@") >"$_CPF_LIST"
+    cpf_use_candidates "$candidates" "$FILE_MODE"
     _cpf_count_files "$_CPF_LIST"
+    why="${_CPF_WHOLE#*$'\001'"$tool:"}"
+    [[ "$_CPF_COUNT" -eq 0 ]] || _cpf_say "  ${why%%$'\001'*} differs from HEAD: $tool checks all of its $_CPF_COUNT file(s)"
 }
 
 _cpf_count_files() {
@@ -472,7 +495,7 @@ _cpf_index_is_on_disk() {
     # git calls a path outside a sparse checkout unchanged: look for it.
     while IFS= read -r -d '' f; do
         [[ -f "$PROJECT_ROOT/$f" && ! -L "$PROJECT_ROOT/$f" ]] || return 1
-    done <"$CPF_CANDIDATES_FILE"
+    done <"${_CPF_WHOLE_FILE:-$CPF_CANDIDATES_FILE}"
     return 0
 }
 
@@ -486,7 +509,7 @@ _cpf_export_index() {
     # part of the commit all the same.
     while IFS= read -r -d '' f; do
         [[ -e "$dest/$f" ]] || printf '%s\0' "$f"
-    done <"$CPF_CANDIDATES_FILE" >"$missing"
+    done <"${_CPF_WHOLE_FILE:-$CPF_CANDIDATES_FILE}" >"$missing"
     if [[ -s "$missing" ]]; then
         # Newer git asks for the option; older git does not know it.
         (cd "$PROJECT_ROOT" && git checkout-index -q -z --stdin --ignore-skip-worktree-bits \
@@ -529,6 +552,222 @@ _cpf_export_index() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Changes that decide a linter's verdict on files that did not change. A tool
+# such a change concerns checks its whole file set. The whole set, not only
+# the files below the changed config: configs extend and import each other.
+# Of files that hold other things too (package.json, pyproject.toml,
+# lockfiles, the policy) only the part that matters is compared; what is not
+# known to be irrelevant counts. Not seen: a config that is imported under a
+# name that does not contain the tool's.
+# ---------------------------------------------------------------------------
+
+# "\001<tool>:<path that changed>\001..."; empty when there is none. The
+# whole set is in _CPF_WHOLE_FILE.
+_CPF_WHOLE=""
+_CPF_WHOLE_FILE=""
+_cpf_whole() {
+    local why="$1" tool sep=$'\001'
+    shift
+    for tool in "$@"; do
+        [[ "$_CPF_WHOLE" != *"$sep$tool:"* ]] || continue
+        _CPF_WHOLE="${_CPF_WHOLE:-$sep}$tool:$why$sep"
+    done
+}
+
+# _cpf_config_changes: read CPF_CHANGES_FILE, set _CPF_WHOLE.
+_cpf_config_changes() {
+    local entry full rel prefix status
+    _CPF_WHOLE=""
+    _CPF_WHOLE_FILE=""
+    {
+        IFS= read -r -d '' prefix || return 0
+        while IFS= read -r -d '' entry; do
+            status="${entry:0:1}"
+            full="${entry:1}"
+            if [[ "$full" == "$prefix"* ]]; then
+                rel="${full#"$prefix"}"
+            elif [[ "$full" != */* || "$prefix" == "${full%/*}"/* ]]; then
+                # Above the project, where the tools look too.
+                rel="../${full##*/}"
+            else
+                continue
+            fi
+            _cpf_config_change "$status" "$rel" "$full"
+        done
+    } <"$CPF_CHANGES_FILE"
+    CPF_CHANGES_FILE=""
+    [[ -n "$_CPF_WHOLE" ]] || return 0
+    if [[ "$FILE_MODE" == "--staged" ]]; then
+        _CPF_WHOLE_FILE="$_CPF_TMP/whole"
+        cpf_candidate_files --index >"$_CPF_WHOLE_FILE" 2>"$_CPF_TMP/whole.err" \
+            || _cpf_abort "git cannot list the files of $PROJECT_ROOT" "$(cat "$_CPF_TMP/whole.err")"
+    else
+        _CPF_WHOLE_FILE="$_CPF_TMP/candidatesall"
+    fi
+}
+
+# _cpf_config_change <status> <path> <path in the repository>
+_cpf_config_change() {
+    local status="$1" rel="$2" full="$3" tool
+    case "$rel" in
+        .cpf/runtime/*)
+            _cpf_whole "$rel" shellcheck prettier markdownlint eslint ruff black go yaml
+            return 0
+            ;;
+        .cpf/policy.json)
+            _cpf_config_versions "$full" "$rel"
+            for tool in shellcheck prettier markdownlint eslint ruff black go yaml; do
+                _cpf_part_differs _cpf_policy_part "$tool" || continue
+                case "$tool" in ruff | black) _cpf_whole "$rel" ruff black ;; *) _cpf_whole "$rel" "$tool" ;; esac
+            done
+            return 0
+            ;;
+        .cpf/shellcheck-*) _cpf_whole "$rel" shellcheck ;;
+        mise.toml | .mise.toml | mise.lock | mise/* | .mise/* | .config/mise.toml | .config/mise/*)
+            _cpf_whole "$rel" shellcheck prettier markdownlint ruff black go
+            ;;
+        .tool-versions)
+            _cpf_config_versions "$full" "$rel"
+            ! _cpf_part_differs _cpf_tool_version_part shellcheck || _cpf_whole "$rel" shellcheck
+            ;;
+    esac
+    case "${rel##*/}" in
+        pyproject.toml)
+            # A new or deleted one also changes which project owns a file.
+            _cpf_config_versions "$full" "$rel"
+            if [[ "$status" != M ]] || _cpf_part_differs _cpf_pyproject_part; then _cpf_whole "$rel" ruff black; fi
+            ;;
+        requirements*.txt)
+            _cpf_config_versions "$full" "$rel"
+            if [[ "$status" != M ]] || _cpf_part_differs awk '/ruff|black/'; then _cpf_whole "$rel" ruff black; fi
+            ;;
+        uv.lock)
+            _cpf_config_versions "$full" "$rel"
+            ! _cpf_part_differs _cpf_uv_part ruff black || _cpf_whole "$rel" ruff black
+            ! _cpf_part_differs _cpf_uv_part shellcheck-py || _cpf_whole "$rel" shellcheck
+            ;;
+        *ruff*.toml) _cpf_whole "$rel" ruff black ;;
+        package.json)
+            _cpf_config_versions "$full" "$rel"
+            if [[ "$status" != M ]] || _cpf_part_differs _cpf_package_part eslint; then _cpf_whole "$rel" eslint; fi
+            ! _cpf_part_differs _cpf_package_part prettier || _cpf_whole "$rel" prettier
+            ! _cpf_part_differs _cpf_package_part markdownlint || _cpf_whole "$rel" markdownlint
+            ;;
+        package-lock.json | npm-shrinkwrap.json | pnpm-lock.yaml | yarn.lock | bun.lock)
+            _cpf_config_versions "$full" "$rel"
+            ! _cpf_part_differs _cpf_lock_part "$(_cpf_eslint_packages)" || _cpf_whole "$rel" eslint
+            ! _cpf_part_differs _cpf_lock_part prettier || _cpf_whole "$rel" prettier
+            ! _cpf_part_differs _cpf_lock_part markdownlint || _cpf_whole "$rel" markdownlint
+            ;;
+        bun.lockb) _cpf_whole "$rel" eslint prettier markdownlint ;;
+        .gitignore)
+            _cpf_whole "$rel" prettier ruff black
+            # ESLint reads it only when its config says so.
+            ! (cd "$PROJECT_ROOT" && git grep -q gitignore -- '*eslint*') 2>/dev/null || _cpf_whole "$rel" eslint
+            ;;
+        .editorconfig | package.yaml) _cpf_whole "$rel" prettier ;;
+        .shellcheckrc | shellcheckrc) _cpf_whole "$rel" shellcheck ;;
+        .golangci.* | go.mod | go.sum | go.work | go.work.sum) _cpf_whole "$rel" go ;;
+        # Its package, and those that import it, may need what it declared.
+        *.go) [[ "$status" != D ]] || _cpf_whole "$rel" go ;;
+        tsconfig*.json | jsconfig.json | .babelrc* | babel.config.*) _cpf_whole "$rel" eslint ;;
+    esac
+    # The tools' own configs, and what they are likely to import: a name or a
+    # directory with the tool's name in it, but not a document or a script.
+    case "${rel##*/}" in
+        .eslint* | .prettier* | .markdownlint*) ;;
+        *.js | *.cjs | *.mjs | *.ts | *.cts | *.mts | *.json | *.jsonc | *.json5 | *.yaml | *.yml | *.toml) ;;
+        *) return 0 ;;
+    esac
+    case "$rel" in *eslint*) _cpf_whole "$rel" eslint ;; esac
+    case "$rel" in *prettier*) _cpf_whole "$rel" prettier ;; esac
+    case "$rel" in *markdownlint*) _cpf_whole "$rel" markdownlint ;; esac
+    return 0
+}
+
+# The file at HEAD and as it is checked (the index for a commit), for
+# _cpf_part_differs. One that does not exist is empty.
+_cpf_config_versions() {
+    (
+        cd "$PROJECT_ROOT" || exit 0
+        git show "HEAD:$1" >"$_CPF_TMP/config.old" 2>/dev/null || : >"$_CPF_TMP/config.old"
+        if [[ "$FILE_MODE" == "--staged" ]]; then
+            git show ":$1" 2>/dev/null
+        else
+            cat "$2" 2>/dev/null
+        fi >"$_CPF_TMP/config.new"
+    ) || true
+}
+
+# _cpf_part_differs <command...>: return 0 when what the command prints for
+# the two versions differs. One it cannot read differs.
+_cpf_part_differs() {
+    local old new
+    old="$("$@" <"$_CPF_TMP/config.old" 2>/dev/null)" || return 0
+    new="$("$@" <"$_CPF_TMP/config.new" 2>/dev/null)" || return 0
+    [[ "$old" != "$new" ]]
+}
+
+_cpf_policy_part() {
+    jq -c --arg t "$1" '[.hooks[$t], (.hooks["verify-quality"] | {severity, on_missing_runner}), .node]'
+}
+
+# pyproject.toml without the tables ruff and black do not read. A line that
+# names one of them, or the Python version they infer rules from, always counts.
+_cpf_pyproject_part() {
+    awk '
+        /^[ \t]*\[/ {
+            t = $0
+            gsub(/[][ \t\r]|#.*$/, "", t)
+            skip = (t ~ /^(project|project\.(urls|scripts|gui-scripts|entry-points.*)|build-system)$/ \
+                || t ~ /^tool\.(pytest|mypy|coverage)($|\.)/)
+        }
+        !skip || /ruff|black|requires-python/'
+}
+
+_cpf_tool_version_part() {
+    awk -v tool="$1" '$1 == tool'
+}
+
+_cpf_uv_part() {
+    local lock="$_CPF_TMP/config.lock" pkg
+    cat >"$lock"
+    for pkg in "$@"; do printf '%s %s\n' "$pkg" "$(cpf_uv_lock_version "$pkg" "$lock")"; done
+}
+
+# package.json: for ESLint all but what says nothing about code, since rules
+# read the dependencies; for the others their config, version and plugins.
+_cpf_package_part() {
+    if [[ "$1" == "eslint" ]]; then
+        jq -cS 'del(.scripts, .version, .description, .keywords, .author, .contributors, .license,
+            .repository, .homepage, .bugs, .funding, .prettier, .["lint-staged"], .["markdownlint-cli2"])'
+    else
+        jq -cS --arg t "$1" '
+            (.prettier | if type == "string" then . else null end) as $shared
+            | [ if $t == "prettier" then .prettier else .["markdownlint-cli2"] end,
+                .overrides, .resolutions, .pnpm,
+                ([.dependencies, .devDependencies, .optionalDependencies, .peerDependencies] | map(
+                    (. // {}) | with_entries(select((.key | contains($t)) or ($t == "prettier" and .key == $shared))))) ]'
+    fi
+}
+
+# The lines of a lockfile that name a package matching <regex>, and the two
+# after each: npm and yarn 1 write the version below the name.
+_cpf_lock_part() {
+    awk -v names="$1" '$0 ~ names { n = 3 } n > 0 { print; n-- }'
+}
+
+# The packages an ESLint verdict may depend on, as a regex: by name, and what
+# the ESLint configs import.
+_cpf_eslint_packages() {
+    local names
+    names="$(cd "$PROJECT_ROOT" && git grep -hoE "(from|import|require\\() *['\"][^'\"./][^'\"]*" -- '*eslint*' 2>/dev/null \
+        | sed "s/.*['\"]//" | grep -E '^[A-Za-z0-9@/_-]+$' | grep -vxE 'fs|path|url|module|process' \
+        | sort -u | tr '\n' '|')" || true
+    printf '%s' "${names}eslint|typescript|babel|globals|stylistic"
+}
+
 # _cpf_capture_files [--prefix <p>] <dir> <list> <command...>: run the
 # command from <dir> (relative to CPF_LINT_ROOT) with the listed files as
 # arguments, relative to <dir>. Sets _CPF_RC and _CPF_OUT. xargs splits a
@@ -548,25 +787,26 @@ _cpf_capture_files() {
         [[ -z "$prefix" && "$f" == [-!]* ]] && f="./$f"
         printf '%s%s\0' "$prefix" "$f"
     done <"$list" >"$args"
-    _CPF_RC=0
-    _CPF_OUT="$(cd "$CPF_LINT_ROOT/$dir" && _cpf_tree_env && xargs -0 "$@" <"$args" 2>&1)" || _CPF_RC=$?
+    _cpf_capture_in "$CPF_LINT_ROOT/$dir" _cpf_in_tree_env xargs -0 "$@" <"$args"
 }
 
 # Environment for a tool that runs in the exported tree. git's variables
 # (set in a hook) point at the real checkout. A mise shim refuses a config
-# at a path it does not trust; the copy is as trusted as the original.
-_cpf_tree_env() {
-    [[ "$CPF_LINT_ROOT" != "$PROJECT_ROOT" ]] || return 0
-    unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX
-    if cpf_mise_active; then
-        export MISE_TRUSTED_CONFIG_PATHS="$CPF_LINT_ROOT${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
+# at a path it does not trust; the copy is as trusted as the original. Runs
+# "$@"; for _cpf_capture_in, whose subshell the variables stay in.
+_cpf_in_tree_env() {
+    if [[ "$CPF_LINT_ROOT" != "$PROJECT_ROOT" ]]; then
+        unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX
+        if cpf_mise_active; then
+            export MISE_TRUSTED_CONFIG_PATHS="$CPF_LINT_ROOT${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
+        fi
     fi
-    return 0
+    "$@"
 }
 
 # run_check [--in <dir>] <name> <command...>
 run_check() {
-    local dir=""
+    local dir="."
     if [[ "$1" == "--in" ]]; then
         dir="$2"
         shift 2
@@ -574,11 +814,7 @@ run_check() {
     local name="$1"
     shift
     _cpf_say "  [check] $name"
-    if [[ -n "$dir" ]]; then
-        _cpf_capture_in_dir "$dir" "$@"
-    else
-        _cpf_capture "$@"
-    fi
+    _cpf_capture_in "$dir" "$@"
     CHECKS_RUN=$((CHECKS_RUN + 1))
     if [[ "$_CPF_RC" -eq 0 ]]; then
         echo "    PASS"
@@ -591,7 +827,7 @@ run_check() {
 
 # run_optional_check [--in <dir>] <name> <command...>
 run_optional_check() {
-    local dir=""
+    local dir="."
     if [[ "$1" == "--in" ]]; then
         dir="$2"
         shift 2
@@ -599,11 +835,7 @@ run_optional_check() {
     local name="$1"
     shift
     _cpf_say "  [optional] $name"
-    if [[ -n "$dir" ]]; then
-        _cpf_capture_in_dir "$dir" "$@"
-    else
-        _cpf_capture "$@"
-    fi
+    _cpf_capture_in "$dir" "$@"
     CHECKS_RUN=$((CHECKS_RUN + 1))
     if [[ "$_CPF_RC" -eq 0 ]]; then
         echo "    PASS"
@@ -611,19 +843,6 @@ run_optional_check() {
         WARNINGS=$((WARNINGS + 1))
         _cpf_say "    WARN: $name" >&2
         _cpf_emit_tail
-    fi
-}
-
-# run_lint_check <tool> [--in <dir>] <name> <command...>: a linter or
-# formatter of the built-in walk. Its severity is hooks.<tool>.severity in
-# the policy, error without one: the same as at the git and ci boundaries.
-run_lint_check() {
-    local tool="$1"
-    shift
-    if [[ "$(_cpf_tool_severity "$tool")" == "error" ]]; then
-        run_check "$@"
-    else
-        run_optional_check "$@"
     fi
 }
 
@@ -683,33 +902,31 @@ _cpf_runner_missing() {
 # ---------------------------------------------------------------------------
 
 # Read the per-service opt-out list from `[tool.cpf.hooks] skip = [...]` in
-# the given service's pyproject.toml. Pure-bash parsing -- no Python or jq
-# dependency. Returns one tool name per line on stdout. Missing file or
-# missing section => empty output.
+# the given service's pyproject.toml, one tool name per line. awk only -- no
+# Python or jq. Missing file or missing section => empty output.
 cpf_pyproject_skip_list() {
-    local svc_dir="$1"
-    local pyproject="$svc_dir/pyproject.toml"
+    local pyproject="$1/pyproject.toml"
     [[ -f "$pyproject" ]] || return 0
-
-    awk '
-        /^\[tool\.cpf\.hooks\]/ { in_section = 1; next }
-        /^\[/ { in_section = 0 }
-        in_section && /^[[:space:]]*skip[[:space:]]*=/ {
-            line = $0
-            sub(/^[^=]*=/, "", line)
-            # Strip everything outside the bracket pair, then split on commas.
-            sub(/^[[:space:]]*\[/, "", line)
-            sub(/\][[:space:]]*$/, "", line)
-            n = split(line, parts, ",")
+    awk -v sq="'" '
+        !in_list && /^[ \t]*\[/ { in_section = ($0 ~ /^[ \t]*\[tool\.cpf\.hooks\]/); next }
+        in_section && !in_list && /^[ \t]*skip[ \t]*=/ { in_list = 1; first = 1; sub(/^[^=]*=/, "") }
+        in_list {
+            sub(/#.*$/, "")
+            if ($0 ~ /\]/ || (first && $0 !~ /\[/)) in_list = 0
+            first = 0
+            n = split($0, parts, ",")
             for (i = 1; i <= n; i++) {
-                tool = parts[i]
-                gsub(/[[:space:]"'"'"']/, "", tool)
-                if (length(tool) > 0) {
-                    print tool
-                }
+                gsub("[][ \t\r\"" sq "]", "", parts[i])
+                if (parts[i] != "") print parts[i]
             }
         }
     ' "$pyproject"
+}
+
+# Return 0 when the service in <dir> opts out of <tool>.
+_cpf_opted_out() {
+    grep -q 'tool\.cpf\.hooks' "$1/pyproject.toml" 2>/dev/null || return 1
+    grep -Fxq -- "$2" <<<"$(cpf_pyproject_skip_list "$1")"
 }
 
 # Return 0 if the given pyproject.toml has the `[tool.<name>]` section.
@@ -722,14 +939,12 @@ cpf_pyproject_has_section() {
 
 # Resolve the runner for <tool> in <svc_dir>. Sets the global
 # `_CPF_RUNNER_CMD` array to the argv prefix that should be invoked. Returns
-# 0 if a runner was resolved, 1 if neither `.venv/bin/<tool>` exists nor
-# `uv` plus a lockfile is available. NEVER falls back to bare `<tool>` from
-# $PATH -- that is the central contract of INFRA-025.
+# 0 if a runner was resolved, 1 if neither `.venv/bin/<tool>` exists nor a
+# uv.lock lists the tool. NEVER falls back to bare `<tool>` from $PATH --
+# that is the central contract of INFRA-025 (cpf_python_tool).
 #
 # The uv fallback passes `--frozen` so the hook never re-locks: `uv.lock` is
-# read, never written. `--frozen` errors without a lockfile, so the fallback
-# is only taken when `uv.lock` exists in the service dir or at the project
-# root (uv workspace); otherwise the tool counts as unresolved.
+# read, never written.
 resolve_python_runner() {
     local svc_dir="$1" tool="$2"
     _CPF_RUNNER_CMD=()
@@ -757,12 +972,13 @@ resolve_python_runner() {
 #
 # Usage:
 #   run_pytest_classified <rel_dir> <on_missing_tests> <cmd...>
-# where <cmd...> is the full argv (resolver prefix + svc_dir + --tb=no -q).
+# where <cmd...> is the full argv (resolver prefix + . + --tb=no -q), run in
+# <rel_dir>: pytest and the tests find their files from there.
 run_pytest_classified() {
     local rel_dir="$1" on_missing_tests="$2"
     shift 2
     _cpf_say "  [check] Pytest ($rel_dir)"
-    _cpf_capture "$@"
+    _cpf_capture_in "$PROJECT_ROOT/$rel_dir" "$@"
     local rc="$_CPF_RC"
     CHECKS_RUN=$((CHECKS_RUN + 1))
     case "$rc" in
@@ -800,14 +1016,30 @@ run_pytest_classified() {
 }
 
 # ---------------------------------------------------------------------------
-# Legacy walker. Preserved from the alpha.11 hook body verbatim except for
-# the Python branch, which INFRA-025 refactored in place to use per-service
-# runner resolution. The Node, Rust, and Go branches are unchanged. The
-# function is wrapped so the dispatcher can call it for `orchestrator = "none"`
-# and the ADR-006 missing-policy fallback can route through the same code
-# path.
+# Built-in walk: the tests and type checks of the project at the root and of
+# those in its direct subdirectories, each run in its own directory. Linters
+# are not run here: run_language_lint does that at every boundary. The
+# dispatcher calls it for `orchestrator = "none"` and for the ADR-006
+# missing-policy fallback.
 # REMOVE AT v0.2.0
 # ---------------------------------------------------------------------------
+
+# Return 0 when the walk takes the direct subdirectory <name>: it holds a
+# project, and is neither dependencies or test fixtures (as in
+# _cpf_report_unwalked) nor ignored by git (build output). When git cannot
+# say (no repository, a submodule), it is taken.
+_cpf_walks_dir() {
+    local manifest
+    case "$1" in
+        node_modules | vendor | testdata | fixtures | __fixtures__) return 1 ;;
+    esac
+    for manifest in package.json pyproject.toml requirements.txt Cargo.toml go.mod; do
+        [[ -f "$PROJECT_ROOT/$1/$manifest" ]] || continue
+        git -C "$PROJECT_ROOT" check-ignore -q -- "$1/$manifest" 2>/dev/null || return 0
+    done
+    return 1
+}
+
 run_legacy_walk_and_detect() {
     # INFRA-026: resolve on_missing_tests once for the whole walk. The
     # fallback path (no policy loaded) defaults to skip so exit code 5
@@ -823,13 +1055,14 @@ run_legacy_walk_and_detect() {
         *) on_missing_tests="skip" ;;
     esac
 
-    local search_dirs=("$PROJECT_ROOT")
+    local dir search_dirs=("$PROJECT_ROOT")
 
     # Also one level of subdirectories. Projects further down are not run
     # (a root test command often covers them); _cpf_report_unwalked names
     # the ones nothing covers.
     for dir in "$PROJECT_ROOT"/*/; do
-        [[ -d "$dir" ]] && search_dirs+=("$dir")
+        dir="${dir%/}"
+        _cpf_walks_dir "${dir##*/}" && search_dirs+=("$dir")
     done
 
     local found_project=false
@@ -838,7 +1071,6 @@ run_legacy_walk_and_detect() {
         [[ ! -d "$dir" ]] && continue
         local rel_dir="${dir#"$PROJECT_ROOT"/}"
         [[ "$rel_dir" == "$dir" ]] && rel_dir="."
-        [[ "$rel_dir" == */ ]] && rel_dir="${rel_dir%/}"
 
         # Node.js
         if [[ -f "$dir/package.json" ]]; then
@@ -853,20 +1085,6 @@ run_legacy_walk_and_detect() {
 
             # Project-local installs only, never npx: npx can download a
             # package (an unrelated one, for `tsc`) when none is installed.
-            # A config in a parent directory is linted with that directory.
-            if _cpf_eslint_config "$rel_dir" && [[ "$_CPF_ESLINT_DIR" == "$rel_dir" ]]; then
-                _cpf_walked_add eslint "$rel_dir"
-                # An .eslintrc config looks at .js files only unless told.
-                local eslint_ext=()
-                [[ "$_CPF_ESLINT_FLAT" -eq 1 ]] || eslint_ext=(--ext ".js,.jsx,.ts,.tsx")
-                if _cpf_node_bin "$rel_dir" eslint; then
-                    run_lint_check eslint --in "$dir" "ESLint ($rel_dir)" "$_CPF_NODE_BIN" . \
-                        --quiet --no-error-on-unmatched-pattern ${eslint_ext[@]+"${eslint_ext[@]}"}
-                else
-                    _cpf_runner_missing "ESLint ($rel_dir): configured but not installed; not run"
-                fi
-            fi
-
             if [[ -f "$dir/tsconfig.json" ]]; then
                 if _cpf_node_bin "$rel_dir" tsc; then
                     run_check --in "$dir" "TypeScript ($rel_dir)" "$_CPF_NODE_BIN" --noEmit
@@ -886,15 +1104,16 @@ run_legacy_walk_and_detect() {
             npm_test="$(jq -r '.scripts.test // empty' "$dir/package.json" 2>/dev/null || true)"
             if [[ "$npm_test" == *"no test specified"* ]]; then
                 _cpf_say "  SKIP: Tests ($rel_dir): package.json has the npm init placeholder test script"
+            elif [[ -n "$npm_test" ]] && ! command -v npm >/dev/null 2>&1; then
+                _cpf_runner_missing --tests "Tests ($rel_dir): npm not found; npm test did not run"
             elif [[ -n "$npm_test" ]]; then
                 run_test_check --in "$dir" "Tests ($rel_dir)" npm test
             fi
         fi
 
         # Python (INFRA-025: per-service runner resolution; never falls back
-        # to bare $PATH binaries). Baseline lint+test pair is always
-        # attempted; type-check and formatter are attempted only if the
-        # corresponding pyproject section is present. Per-service opt-out via
+        # to bare $PATH binaries). pytest is always attempted; mypy only if
+        # its pyproject section is present. Per-service opt-out via
         # [tool.cpf.hooks] skip in the service's pyproject.toml runs BEFORE
         # resolver attempts.
         if [[ -f "$dir/pyproject.toml" || -f "$dir/requirements.txt" ]]; then
@@ -902,31 +1121,21 @@ run_legacy_walk_and_detect() {
             echo ""
             _cpf_say "Python project: $rel_dir"
 
-            local svc_dir="${dir%/}"
-            local svc_tools=()
-            svc_tools+=("ruff")
-            svc_tools+=("pytest")
-            if cpf_pyproject_has_section "$svc_dir" "mypy"; then
+            local svc_tools=("pytest")
+            if cpf_pyproject_has_section "$dir" "mypy"; then
                 svc_tools+=("mypy")
             fi
-            if cpf_pyproject_has_section "$svc_dir" "black"; then
-                svc_tools+=("black")
-            fi
-
-            local svc_skip_list
-            svc_skip_list="$(cpf_pyproject_skip_list "$svc_dir")"
 
             local missing=() missing_configured=() resolved_any=0
             local svc_tool
             for svc_tool in "${svc_tools[@]}"; do
                 # Per-service opt-out is applied first.
-                if [[ -n "$svc_skip_list" ]] \
-                    && grep -Fxq "$svc_tool" <<<"$svc_skip_list"; then
+                if _cpf_opted_out "$dir" "$svc_tool"; then
                     echo "  SKIP: opted out ($svc_tool)" >&2
                     continue
                 fi
 
-                if ! resolve_python_runner "$svc_dir" "$svc_tool"; then
+                if ! resolve_python_runner "$dir" "$svc_tool"; then
                     missing+=("$svc_tool")
                     if _cpf_python_uses "$rel_dir" "$svc_tool"; then
                         missing_configured+=("$svc_tool")
@@ -938,30 +1147,17 @@ run_legacy_walk_and_detect() {
                 _cpf_walked_add "$svc_tool" "$rel_dir"
 
                 case "$svc_tool" in
-                    ruff)
-                        run_check "Ruff lint ($rel_dir)" \
-                            "${_CPF_RUNNER_CMD[@]}" check "$svc_dir"
-                        # A project with [tool.black] formats with black.
-                        if ! cpf_pyproject_has_section "$svc_dir" black; then
-                            run_lint_check ruff "Ruff format ($rel_dir)" \
-                                "${_CPF_RUNNER_CMD[@]}" format --check "$svc_dir"
-                        fi
-                        ;;
                     pytest)
                         # INFRA-026: classifier below maps pytest exit codes
                         # explicitly (0 PASS, 1 FAIL, 2-4 INTERNAL FAIL, 5
                         # SKIP/WARN per on_missing_tests). Preserves the
                         # `--tb=no -q` flags INFRA-025 established.
                         run_pytest_classified "$rel_dir" "$on_missing_tests" \
-                            "${_CPF_RUNNER_CMD[@]}" "$svc_dir" --tb=no -q
+                            "${_CPF_RUNNER_CMD[@]}" . --tb=no -q
                         ;;
                     mypy)
-                        run_check "Mypy ($rel_dir)" \
-                            "${_CPF_RUNNER_CMD[@]}" "$svc_dir"
-                        ;;
-                    black)
-                        run_lint_check black "Black ($rel_dir)" \
-                            "${_CPF_RUNNER_CMD[@]}" --check "$svc_dir"
+                        # mypy reads its config from the working directory.
+                        run_check --in "$dir" "Mypy ($rel_dir)" "${_CPF_RUNNER_CMD[@]}" .
                         ;;
                 esac
             done
@@ -971,7 +1167,7 @@ run_legacy_walk_and_detect() {
             if [[ "${#missing_configured[@]}" -gt 0 ]]; then
                 _cpf_python_missing "$rel_dir" "${missing_configured[@]}"
             elif [[ "${#missing[@]}" -gt 0 && "$resolved_any" -eq 0 ]]; then
-                _cpf_say "  nothing is configured to check in $rel_dir (no ruff, pytest, mypy or black)"
+                _cpf_say "  no tests or type checks are configured in $rel_dir (no pytest or mypy)"
             fi
         fi
 
@@ -989,9 +1185,11 @@ run_legacy_walk_and_detect() {
             fi
 
             if command -v cargo >/dev/null 2>&1; then
-                run_check "Cargo check ($rel_dir)" cargo check --manifest-path "$dir/Cargo.toml"
-                run_check "Clippy ($rel_dir)" cargo clippy --manifest-path "$dir/Cargo.toml" -- -D warnings
-                run_test_check "Cargo test ($rel_dir)" cargo test --manifest-path "$dir/Cargo.toml"
+                # In the project's directory: from another one, cargo skips
+                # its .cargo/config.toml and rustup its rust-toolchain.toml.
+                run_check --in "$dir" "Cargo check ($rel_dir)" cargo check
+                run_check --in "$dir" "Clippy ($rel_dir)" cargo clippy -- -D warnings
+                run_test_check --in "$dir" "Cargo test ($rel_dir)" cargo test
             else
                 _cpf_runner_missing --tests "Rust ($rel_dir): cargo not found; cargo check, clippy and cargo test did not run"
             fi
@@ -1004,23 +1202,21 @@ run_legacy_walk_and_detect() {
             _cpf_say "Go project: $rel_dir"
 
             # A module with no packages (one that only pins tools in its
-            # go.mod) makes `go vet ./...` fail with "matched no packages".
-            # There is nothing to vet or test, so skip it. Only a
-            # successful, empty `go list` means that: when go list itself
-            # fails (a broken go.mod, a failed download), go vet runs and
-            # reports the error.
-            local go_pkgs="" go_list_rc=0
-            _cpf_walked_add govet "$rel_dir"
+            # go.mod) makes `go test ./...` fail with "matched no packages".
+            # Only a successful, empty `go list` means that; when go list
+            # itself fails (a broken go.mod, a failed download), that is
+            # the finding. -vet=off: go vet is the language lint's.
             if ! command -v go >/dev/null 2>&1; then
-                _cpf_runner_missing --tests "Go ($rel_dir): go not found; go vet and go test did not run"
+                _cpf_runner_missing --tests "Go ($rel_dir): go not found; go test did not run"
                 continue
             fi
-            go_pkgs="$(cd "$dir" && go list ./... 2>/dev/null)" || go_list_rc=$?
-            if [[ "$go_list_rc" -eq 0 && -z "$go_pkgs" ]]; then
+            local go_pkgs=""
+            if ! go_pkgs="$(cd "$dir" && go list ./... 2>/dev/null)"; then
+                run_check --in "$dir" "go list ($rel_dir)" go list ./...
+            elif [[ -z "$go_pkgs" ]]; then
                 _cpf_say "  SKIP: no Go packages in $rel_dir (tools-only module)"
             else
-                run_check --in "$dir" "go vet ($rel_dir)" go vet ./...
-                run_test_check --in "$dir" "go test ($rel_dir)" go test ./... -count=1
+                run_test_check --in "$dir" "go test ($rel_dir)" go test ./... -count=1 -vet=off
             fi
         fi
     done
@@ -1032,8 +1228,7 @@ run_legacy_walk_and_detect() {
 }
 # END run_legacy_walk_and_detect -- REMOVE AT v0.2.0
 
-# What the walk ran (or reported as missing), as tool:directory. The agent's
-# language lint, which comes after it, leaves those files out.
+# What the walk ran (or reported as missing), as tool:directory.
 _CPF_WALKED=$'\001'
 _cpf_walked_add() {
     _CPF_WALKED+="$1:$2"$'\001'
@@ -1098,7 +1293,8 @@ _cpf_unwalked_project() {
             ! _cpf_in_node_workspace "$dir"
             ;;
         pyproject.toml | requirements.txt)
-            _cpf_python_uses "$dir" pytest || cpf_pyproject_has_section "$at" mypy || return 1
+            { ! _cpf_opted_out "$at" pytest && _cpf_python_uses "$dir" pytest; } \
+                || { ! _cpf_opted_out "$at" mypy && cpf_pyproject_has_section "$at" mypy; } || return 1
             ! _cpf_walked_above pytest "$dir"
             ;;
         Cargo.toml)
@@ -1195,8 +1391,7 @@ _cpf_in_cargo_workspace() {
         jq -e --arg f "$dir/Cargo.toml" '
             (.workspace_default_members // .workspace_members) as $run
             | any(.packages[]; .manifest_path == $f and (.id as $id | $run | index($id) != null))' \
-            <<<"$(cargo metadata --no-deps --offline --format-version 1 \
-                --manifest-path "$at/Cargo.toml" 2>/dev/null)" >/dev/null 2>&1
+            <<<"$(cd "$at" && cargo metadata --no-deps --offline --format-version 1 2>/dev/null)" >/dev/null 2>&1
         return
     done
     return 1
@@ -1250,7 +1445,7 @@ run_custom_orchestrator() {
     echo "Custom orchestrator (cwd: $PROJECT_ROOT, severity: $severity)"
     echo "  [check] $custom_command"
 
-    _cpf_capture_in_root sh -c "$custom_command"
+    _cpf_capture_in "$PROJECT_ROOT" sh -c "$custom_command"
     local rc="$_CPF_RC"
     CHECKS_RUN=$((CHECKS_RUN + 1))
 
@@ -1285,11 +1480,11 @@ run_custom_orchestrator() {
 # ---------------------------------------------------------------------------
 # Static linters. File sets come from .cpf/policy.json include/exclude
 # (cpf_tool_files). prettier and markdownlint run only when the policy has a
-# section for them; shellcheck runs on **/*.sh by default. Each tool's
-# policy severity applies (error blocks, warning warns, info reports);
-# ShellCheck uses verify-quality.severity. Tools resolve to the project's
-# pinned copies (see lib/cpf-tools.sh); an unpinned fallback is a warning
-# (never a failure: pins.sh enforces pins in CI when the policy says so).
+# section for them; shellcheck runs on **/*.sh by default. Severities are in
+# _cpf_tool_severity (error blocks, warning warns, info reports). Tools
+# resolve to the project's pinned copies (see lib/cpf-tools.sh); an unpinned
+# fallback is a warning (never a failure: pins.sh enforces pins in CI when
+# the policy says so).
 # No copy at all, with files in scope, is a failure (_cpf_tool_missing).
 # ---------------------------------------------------------------------------
 
@@ -1377,12 +1572,25 @@ _cpf_report_failure() {
     esac
 }
 
+# The tool's own section of the policy decides, else verify-quality's
+# (SEVERITY), else error.
 _cpf_tool_severity() {
-    local tool="$1" sev=""
+    local sev=""
     if [[ "$POLICY_LOADED" -eq 1 ]]; then
-        sev="$(cpf_policy_get "$tool" severity)"
+        sev="$(cpf_policy_get "$1" severity)"
     fi
-    printf '%s\n' "${sev:-error}"
+    printf '%s\n' "${sev:-${SEVERITY:-error}}"
+}
+
+# A linter the policy names has no file in scope. Say so: an over-broad
+# exclude or a mistyped include would otherwise look like "nothing to check".
+# Not for a commit or the changed files, where that is normal.
+# Args: title, policy section.
+_cpf_no_files() {
+    [[ "$FILE_MODE" != "--staged" && "$FILE_MODE" != "--changed" ]] || return 0
+    [[ "$POLICY_LOADED" -eq 1 ]] && cpf_policy_has_section "$2" || return 0
+    echo ""
+    echo "$1 (0 files; check include and exclude of hooks.$2 in .cpf/policy.json if unexpected)"
 }
 
 run_shellcheck_pass() {
@@ -1425,13 +1633,16 @@ run_shellcheck_pass() {
         echo "  PASS"
         return 0
     fi
-    _cpf_report_failure "shellcheck reported issues" "${SEVERITY:-error}"
+    _cpf_report_failure "shellcheck reported issues" "$(_cpf_tool_severity shellcheck)"
 }
 
 _CPF_PRETTIER_RAN=0
 run_prettier_pass() {
     _cpf_load_files prettier
-    [[ "$_CPF_COUNT" -eq 0 ]] && return 0
+    if [[ "$_CPF_COUNT" -eq 0 ]]; then
+        _cpf_no_files Prettier prettier
+        return 0
+    fi
     echo ""
     local have=1
     cpf_node_tool prettier || have=0
@@ -1459,7 +1670,10 @@ run_prettier_pass() {
 
 run_markdownlint_pass() {
     _cpf_load_files markdownlint
-    [[ "$_CPF_COUNT" -eq 0 ]] && return 0
+    if [[ "$_CPF_COUNT" -eq 0 ]]; then
+        _cpf_no_files Markdownlint markdownlint
+        return 0
+    fi
     echo ""
     local have=1
     cpf_node_tool markdownlint-cli2 || have=0
@@ -1491,12 +1705,12 @@ run_markdownlint_pass() {
 # Language lint (agent: the files that differ from HEAD, whatever the
 # orchestrator; git: the staged files; ci: every tracked file), the same
 # code for all. Each tool runs in the directory that owns the files: the
-# nearest package.json (eslint), pyproject.toml (ruff, black), or go.mod
-# (go vet). File sets and severities can be narrowed in .cpf/policy.json
-# with a section named eslint, ruff, black, go, or yaml; without one every
-# file of the language is in scope and a finding is an error. A tool the
-# project does not use is not required (no ESLint config, no ruff); one it
-# uses but that is not installed follows on_missing_runner.
+# nearest package.json or ESLint config (eslint), pyproject.toml or
+# requirements.txt (ruff, black), or go.mod (go vet). File sets and severities
+# can be narrowed in .cpf/policy.json with a section named eslint, ruff,
+# black, go, or yaml; without one every file of the language is in scope. A
+# tool the project does not use is not required (no ESLint config, no ruff);
+# one it uses but that is not installed follows on_missing_runner.
 # ---------------------------------------------------------------------------
 
 # _cpf_owner <file> <marker...>: the nearest directory, from the file's up
@@ -1605,48 +1819,93 @@ _cpf_lint_result() {
 }
 
 _cpf_lint_eslint() {
-    local i d f list
+    local i d rest="$_CPF_TMP/eslint.rest"
     _cpf_load_files eslint '**/*.js' '**/*.jsx' '**/*.ts' '**/*.tsx' \
         '**/*.mjs' '**/*.cjs' '**/*.mts' '**/*.cts'
-    [[ "$_CPF_COUNT" -gt 0 ]] || return 0
+    if [[ "$_CPF_COUNT" -eq 0 ]]; then
+        _cpf_no_files ESLint eslint
+        return 0
+    fi
     _cpf_prepare_lint_root
-    _cpf_group_files "$_CPF_LIST" package.json
+    # From the package's directory, or that of a config below it: ESLint 9
+    # looks for its config from the working directory up, not from the file.
+    _cpf_group_files "$_CPF_LIST" package.json eslint.config.{js,mjs,cjs,ts,mts,cts}
+    : >"$rest"
     for ((i = 0; i < ${#_CPF_GROUPS[@]}; i++)); do
         d="${_CPF_GROUPS[i]:-.}"
-        list="$_CPF_TMP/group.$i"
-        _cpf_eslint_config "$d" || continue
-        _cpf_walked eslint "$_CPF_ESLINT_DIR" && continue
-        if [[ "$_CPF_ESLINT_FLAT" -eq 0 ]]; then
-            # An .eslintrc config describes .js files unless it says more;
-            # these four are parsed as scripts and fail on `import`.
-            while IFS= read -r -d '' f; do
-                case "$f" in *.mjs | *.cjs | *.mts | *.cts) continue ;; esac
-                printf '%s\0' "$f"
-            done <"$list" >"$list.legacy"
-            list="$list.legacy"
+        if _cpf_eslint_config "$d"; then
+            _cpf_eslint_group "$d" "$_CPF_TMP/group.$i"
+        else
+            cat "$_CPF_TMP/group.$i" >>"$rest"
         fi
-        _cpf_count_files "$list"
-        [[ "$_CPF_COUNT" -gt 0 ]] || continue
-        if ! _cpf_node_bin "$d" eslint; then
-            _cpf_runner_missing "ESLint ($d): configured but not installed; $_CPF_COUNT file(s) not checked"
-            continue
-        fi
-        # From the package's directory: ESLint 9 looks for its config from
-        # the working directory up, not from the file.
-        _cpf_capture_files "$d" "$list" "$_CPF_NODE_BIN" --quiet
-        _cpf_lint_result "ESLint ($d)" eslint
     done
+    [[ -s "$rest" ]] || return 0
+    # No config at the package or above: an .eslintrc further down. (With one
+    # above, the package's directory is right: eslint combines them.)
+    _cpf_group_files "$rest" .eslintrc{,.js,.cjs,.yaml,.yml,.json}
+    for ((i = 0; i < ${#_CPF_GROUPS[@]}; i++)); do
+        d="${_CPF_GROUPS[i]}"
+        if [[ -n "$d" ]] && _cpf_eslint_config "$d"; then
+            _cpf_eslint_group "$d" "$_CPF_TMP/group.$i"
+        fi
+    done
+}
+
+# _cpf_eslint_group <dir> <list>: after _cpf_eslint_config <dir>.
+_cpf_eslint_group() {
+    local d="$1" list="$2" f
+    if [[ "$_CPF_ESLINT_FLAT" -eq 0 ]]; then
+        # An .eslintrc config describes .js files unless it says more;
+        # these four are parsed as scripts and fail on `import`.
+        while IFS= read -r -d '' f; do
+            case "$f" in *.mjs | *.cjs | *.mts | *.cts) continue ;; esac
+            printf '%s\0' "$f"
+        done <"$list" >"$list.legacy"
+        list="$list.legacy"
+    fi
+    _cpf_count_files "$list"
+    [[ "$_CPF_COUNT" -gt 0 ]] || return 0
+    if ! _cpf_node_bin "$d" eslint; then
+        _cpf_runner_missing "ESLint ($d): configured but not installed; $_CPF_COUNT file(s) not checked"
+        return 0
+    fi
+    _cpf_capture_files "$d" "$list" "$_CPF_NODE_BIN" --quiet
+    _cpf_lint_result "ESLint ($d)" eslint
+}
+
+# What a pyproject.toml or requirements file says about tools: without
+# comments, the [tool.cpf.hooks] table (an opt-out is not a use), and the
+# project's name and description.
+_cpf_python_config() {
+    awk -v sq="'" -v txt="$([[ "$1" == *.txt ]] && echo 1)" '
+        function uncomment(s,   i, c, q) {
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (q != "") { if (c == q) q = "" }
+                else if (c == "\"" || c == sq) q = c
+                else if (c == "#") return substr(s, 1, i - 1)
+            }
+            return s
+        }
+        # In a requirement, "#egg=" is part of a URL.
+        txt { sub(/(^|[ \t])#.*$/, ""); print; next }
+        { $0 = uncomment($0) }
+        /^[ \t]*\[.*\][ \t\r]*$/ { skip = ($0 ~ /^[ \t]*\[tool\.cpf\.hooks\]/) }
+        skip || /^[ \t]*(name|description)[ \t]*=/ { next }
+        { print }
+    ' "$1"
 }
 
 # _cpf_python_uses <dir> <tool>: does the project use the tool? Its config,
 # its name in the project's dependencies or lock, or (pytest) test files.
 _cpf_python_uses() {
     local dir="$1" tool="$2" at="${CPF_LINT_ROOT:-$PROJECT_ROOT}/$1" f
-    for f in "$at/pyproject.toml" "$at"/requirements*.txt "$at/uv.lock"; do
+    for f in "$at/pyproject.toml" "$at"/requirements*.txt; do
         [[ -f "$f" ]] || continue
         # A dependency or a [tool.<name>] table, not a longer name.
-        grep -qE "(^|[^A-Za-z0-9_.-]|tool\\.)$tool([^A-Za-z0-9_-]|\$)" "$f" && return 0
+        grep -qE "(^|[^A-Za-z0-9_.-]|tool\\.)$tool([^A-Za-z0-9_-]|\$)" <<<"$(_cpf_python_config "$f")" && return 0
     done
+    _cpf_python_locked "$dir" "$tool" && return 0
     case "$tool" in
         ruff)
             [[ -f "$at/ruff.toml" || -f "$at/.ruff.toml" ]] && return 0
@@ -1667,12 +1926,27 @@ _cpf_python_uses() {
     return 1
 }
 
+# Return 0 when the uv.lock of the project in <dir> lists <tool>.
+_cpf_python_locked() {
+    local lock_dir
+    lock_dir="$(cpf_uv_lock_dir "$PROJECT_ROOT/$1")"
+    [[ -n "$lock_dir" && -n "$(cpf_uv_lock_version "$2" "$lock_dir/uv.lock")" ]]
+}
+
+# Why a tool the project in <dir> uses was not found, for messages.
+_cpf_python_not_found() {
+    printf '%s not found in .venv or through uv.lock' "$2"
+    if _cpf_python_locked "$1" "$2"; then
+        printf ' (uv.lock lists it: uv is not installed, or "uv sync" leaves it out, as it does an extra or a group that is no default)'
+    fi
+}
+
 # Python tools a service uses that do not resolve. Args: dir, tools.
 _cpf_python_missing() {
     local dir="$1" tool message
     shift
     for tool in "$@"; do
-        message="no resolver for $dir: $tool not found in .venv or through uv.lock; not run"
+        message="no resolver for $dir: $(_cpf_python_not_found "$dir" "$tool"); not run"
         if [[ "$tool" == "pytest" ]]; then
             _cpf_runner_missing --tests "$message"
         else
@@ -1681,56 +1955,158 @@ _cpf_python_missing() {
     done
 }
 
-# _cpf_lint_python_tool <dir> <list> <count> <label> <tool> <args...>
-_cpf_lint_python_tool() {
-    local d="$1" list="$2" count="$3" label="$4" tool="$5" svc="$PROJECT_ROOT"
-    shift 5
-    [[ "$d" == "." ]] || svc="$PROJECT_ROOT/$d"
-    _cpf_walked_above "$tool" "$d" && return 0
-    if grep -Fxq "$tool" <<<"$(cpf_pyproject_skip_list "$CPF_LINT_ROOT/$d")"; then
-        _cpf_say "  SKIP: opted out ($tool, $d)" >&2
-        return 0
-    fi
-    if cpf_python_tool "$svc" "$tool"; then
-        _cpf_capture_files . "$list" "${CPF_TOOL_CMD[@]}" "$@"
-        # uv resolved, the lock does not have the tool.
-        if [[ "$_CPF_RC" -eq 0 ]] || ! grep -qF "Failed to spawn: \`$tool\`" <<<"$_CPF_OUT"; then
-            _cpf_lint_result "$label" "$tool"
-            return 0
+# _cpf_python_linter <dir> <tool>: find the linter for the files of the
+# project in <dir>: its own, else that of the nearest parent project that has
+# or uses the tool (one ruff at the root for several services). A project
+# with a uv.lock of its own says there what it uses. Returns 0 with
+# CPF_TOOL_CMD, 1 when a project uses the tool but has no copy (or the pin is
+# broken, CPF_TOOL_PIN_ERROR), 2 on an opt-out, 3 when nobody uses it.
+_cpf_python_linter() {
+    local d="$1" tool="$2" at
+    while :; do
+        at="$CPF_LINT_ROOT/$d"
+        if [[ "$d" == "." || -f "$at/pyproject.toml" || -f "$at/requirements.txt" ]]; then
+            ! _cpf_opted_out "$at" "$tool" || return 2
+            if [[ "$d" == "." ]]; then
+                cpf_python_tool "$PROJECT_ROOT" "$tool" && return 0
+            else
+                cpf_python_tool "$PROJECT_ROOT/$d" "$tool" && return 0
+            fi
+            [[ -z "${CPF_TOOL_PIN_ERROR:-}" ]] || return 1
+            ! _cpf_python_uses "$d" "$tool" || return 1
         fi
-    elif [[ -n "${CPF_TOOL_PIN_ERROR:-}" ]]; then
-        _cpf_pin_broken "$tool" "$CPF_TOOL_PIN_ERROR" || return 0
+        [[ "$d" != "." && ! -f "$at/uv.lock" ]] || return 3
+        if [[ "$d" == */* ]]; then d="${d%/*}"; else d="."; fi
+    done
+}
+
+# _cpf_lint_python_tool <dir> <list> <label> <tool> <args...>. The linter is
+# looked up once for ruff check and ruff format.
+_CPF_LINTER_KEY=""
+_CPF_LINTER_RC=0
+_cpf_lint_python_tool() {
+    local d="$1" list="$2" label="$3" tool="$4"
+    shift 4
+    if [[ "$tool|$d" != "$_CPF_LINTER_KEY" ]]; then
+        _CPF_LINTER_KEY="$tool|$d"
+        _CPF_LINTER_RC=0
+        _cpf_python_linter "$d" "$tool" || _CPF_LINTER_RC=$?
     fi
-    if _cpf_python_uses "$d" "$tool"; then
-        _cpf_runner_missing "$label: $tool not found in .venv or through uv.lock; $count file(s) not checked"
-    fi
+    case "$_CPF_LINTER_RC" in
+        0)
+            _cpf_capture_files "$d" "$list" "${CPF_TOOL_CMD[@]}" "$@"
+            if [[ "$tool" == "black" && "$_CPF_RC" -ne 0 ]]; then
+                _cpf_black_walk "$d" "$list" "${CPF_TOOL_CMD[@]}" "$@"
+            fi
+            _cpf_lint_result "$label" "$tool"
+            ;;
+        1)
+            if [[ -n "${CPF_TOOL_PIN_ERROR:-}" ]]; then
+                _cpf_pin_broken "$tool" "$CPF_TOOL_PIN_ERROR" || true
+            else
+                _cpf_count_files "$list"
+                _cpf_runner_missing "$label: $(_cpf_python_not_found "$d" "$tool"); $_CPF_COUNT file(s) not checked"
+            fi
+            ;;
+        2) _cpf_say "  SKIP: opted out ($tool, $d)" >&2 ;;
+    esac
     return 0
 }
 
-_cpf_lint_python() {
-    local i d f list
-    _cpf_load_files ruff '**/*.py' '**/*.pyi'
-    # Generated by protoc.
+# black checks a file named on its command line also when the project's own
+# exclude or extend-exclude leaves it out. So when named files fail, ask again
+# the way `black .` decides: let it walk the directory, with --include, a
+# regex on "/<path below black's root>", naming the files. That root is the
+# directory itself or any parent, so the path may start with any tail of the
+# directory's path. Args: dir, list, command.
+_cpf_black_walk() {
+    local d="$1" list="$2" tail alts="" regex out="" rc=0 regexes="$_CPF_TMP/black.regex"
+    local nl=$'\n' mark=$'\001'
+    shift 2
+    tail="$(cd "$PROJECT_ROOT" && git rev-parse --show-prefix 2>/dev/null)" || tail=""
+    [[ "$d" == "." ]] || tail="$tail$d/"
+    while [[ -n "$tail" ]]; do
+        alts+="${alts:+|}$(_cpf_regex_escape <<<"$tail")"
+        tail="${tail#*/}"
+    done
+    [[ -z "$alts" ]] || alts="($alts)?"
+    # One regex per line, each short enough for a command line argument. A
+    # newline in a file name is matched by "[^/]".
+    while IFS= read -r -d '' regex; do
+        [[ "$d" == "." ]] || regex="${regex#"$d"/}"
+        printf '%s\n' "${regex//$nl/$mark}"
+    done <"$list" | _cpf_regex_escape | LC_ALL=C awk '
+        { gsub("\001", "[^/]") }
+        length(all) + length($0) > 60000 { print all; all = "" }
+        { all = all (all == "" ? "" : "|") $0 }
+        END { print all }' >"$regexes"
+    while IFS= read -r regex; do
+        _cpf_capture_in "$CPF_LINT_ROOT/$d" _cpf_in_tree_env "$@" --include "^/$alts($regex)\$" .
+        [[ "$_CPF_RC" -eq 0 ]] || rc="$_CPF_RC"
+        out+="$_CPF_OUT"$'\n'
+    done <"$regexes"
+    _CPF_RC="$rc"
+    _CPF_OUT="$out"
+}
+_cpf_regex_escape() {
+    LC_ALL=C sed 's/[][\.^$*+?(){}|#& ~-]/\\&/g'
+}
+
+# Return 0 when black, not ruff, formats the project in <dir>: of the projects
+# from there up, the nearest that configures one of them decides.
+_cpf_uses_black() {
+    local d="$1" at
+    while :; do
+        at="$CPF_LINT_ROOT/$d"
+        cpf_pyproject_has_section "$at" black && return 0
+        cpf_pyproject_has_section "$at" ruff && return 1
+        [[ "$d" != "." && ! -f "$at/ruff.toml" && ! -f "$at/.ruff.toml" && ! -f "$at/uv.lock" ]] || return 1
+        if [[ "$d" == */* ]]; then d="${d%/*}"; else d="."; fi
+    done
+}
+
+# _cpf_group_python_files <policy section>: the Python files in scope, without
+# those protoc generates, by project. Sets _CPF_GROUPS and _CPF_COUNT.
+_cpf_group_python_files() {
+    local f
+    _cpf_load_files "$1" '**/*.py' '**/*.pyi'
     while IFS= read -r -d '' f; do
         case "$f" in *_pb2.py | *_pb2_grpc.py | *_pb2.pyi) continue ;; esac
         printf '%s\0' "$f"
     done <"$_CPF_LIST" >"$_CPF_TMP/python"
     _cpf_count_files "$_CPF_TMP/python"
+    _CPF_GROUPS=()
     [[ "$_CPF_COUNT" -gt 0 ]] || return 0
     _cpf_prepare_lint_root
-    _cpf_group_files "$_CPF_TMP/python" pyproject.toml
+    _cpf_group_files "$_CPF_TMP/python" pyproject.toml requirements.txt
+}
+
+_cpf_lint_python() {
+    local i d black_set=0
+    # black checks ruff's files unless its own section names files.
+    if [[ "$POLICY_LOADED" -eq 1 ]] && cpf_policy_has_section black \
+        && [[ -n "$(cpf_policy_list black include)$(cpf_policy_list black exclude)" ]]; then
+        black_set=1
+    fi
+    _cpf_group_python_files ruff
+    [[ "$_CPF_COUNT" -gt 0 ]] || _cpf_no_files Ruff ruff
     for ((i = 0; i < ${#_CPF_GROUPS[@]}; i++)); do
         d="${_CPF_GROUPS[i]:-.}"
-        list="$_CPF_TMP/group.$i"
-        _cpf_count_files "$list"
         # --force-exclude: the project's own excludes also hold for files
         # named on the command line, as they do for a directory.
-        _cpf_lint_python_tool "$d" "$list" "$_CPF_COUNT" "Ruff lint ($d)" ruff check --force-exclude
-        if cpf_pyproject_has_section "$CPF_LINT_ROOT/$d" black; then
-            _cpf_lint_python_tool "$d" "$list" "$_CPF_COUNT" "Black ($d)" black --check
-        else
-            _cpf_lint_python_tool "$d" "$list" "$_CPF_COUNT" "Ruff format ($d)" ruff format --check --force-exclude
+        _cpf_lint_python_tool "$d" "$_CPF_TMP/group.$i" "Ruff lint ($d)" ruff check --force-exclude
+        if ! _cpf_uses_black "$d"; then
+            _cpf_lint_python_tool "$d" "$_CPF_TMP/group.$i" "Ruff format ($d)" ruff format --check --force-exclude
+        elif [[ "$black_set" -eq 0 ]]; then
+            _cpf_lint_python_tool "$d" "$_CPF_TMP/group.$i" "Black ($d)" black --check
         fi
+    done
+    [[ "$black_set" -eq 1 ]] || return 0
+    _cpf_group_python_files black
+    [[ "$_CPF_COUNT" -gt 0 ]] || _cpf_no_files Black black
+    for ((i = 0; i < ${#_CPF_GROUPS[@]}; i++)); do
+        d="${_CPF_GROUPS[i]:-.}"
+        ! _cpf_uses_black "$d" || _cpf_lint_python_tool "$d" "$_CPF_TMP/group.$i" "Black ($d)" black --check
     done
 }
 
@@ -1748,7 +2124,10 @@ _cpf_load_go_files() {
 
 _cpf_lint_gofmt() {
     _cpf_load_go_files
-    [[ "$_CPF_COUNT" -gt 0 ]] || return 0
+    if [[ "$_CPF_COUNT" -eq 0 ]]; then
+        _cpf_no_files Go go
+        return 0
+    fi
     if ! command -v gofmt >/dev/null 2>&1; then
         _cpf_runner_missing "gofmt not found; $_CPF_COUNT file(s) not checked"
         return 0
@@ -1800,9 +2179,6 @@ _cpf_lint_go() {
             else
                 _cpf_runner_missing "golangci-lint ($d): configured but not installed; $_CPF_COUNT file(s) not checked"
             fi
-        fi
-        if [[ "$golangci" -eq 0 ]] && _cpf_walked govet "$d"; then
-            continue
         fi
         if ! command -v go >/dev/null 2>&1; then
             _cpf_runner_missing "go vet ($d): go not found; $_CPF_COUNT file(s) not checked"
@@ -1890,9 +2266,12 @@ _cpf_is_helm_template() {
 # YAML syntax, in every project. The events are read, not loaded: several
 # documents in one file and application tags (GitLab's !reference) are valid.
 _cpf_lint_yaml() {
-    local f py covered=$'\001' list="$_CPF_TMP/yaml"
+    local f py list="$_CPF_TMP/yaml"
     _cpf_load_files yaml '**/*.yml' '**/*.yaml'
-    [[ "$_CPF_COUNT" -gt 0 ]] || return 0
+    if [[ "$_CPF_COUNT" -eq 0 ]]; then
+        _cpf_no_files YAML yaml
+        return 0
+    fi
     _cpf_prepare_lint_root
     while IFS= read -r -d '' f; do
         _cpf_is_helm_template "$f" || printf '%s\0' "$f"
@@ -1919,26 +2298,52 @@ sys.exit(bad)
         _cpf_lint_result "YAML syntax" yaml
         return 0
     fi
-    # No python with PyYAML. prettier parses the files it checks, so only
-    # the ones it did not see are unchecked.
+    # No python with PyYAML. prettier parses the files it checks.
     if [[ "$_CPF_PRETTIER_RAN" -eq 1 ]]; then
-        while IFS= read -r -d '' f; do
-            case "$f" in *.yml | *.yaml) covered+="$f"$'\001' ;; esac
-        done <"$_CPF_TMP/files.prettier"
+        _cpf_yaml_unparsed "$list" >"$list.rest"
+        [[ -s "$list.rest" ]] || return 0
+        # Without the project's ignore files. Status 1 is only a file that
+        # is not formatted, 2 one that does not parse.
+        cpf_node_tool prettier || true
+        # shellcheck disable=SC2016  # expanded by the inner shell
+        _cpf_capture_files . "$list.rest" sh -c '"$@"; rc=$?; [ "$rc" -ne 1 ] || rc=0; exit "$rc"' sh \
+            "${CPF_TOOL_CMD[@]}" --check --with-node-modules --ignore-path "$_CPF_TMP/no-ignore-file"
+        _cpf_lint_result "YAML syntax" yaml
+        return 0
     fi
-    _CPF_COUNT=0
-    while IFS= read -r -d '' f; do
-        [[ "$covered" == *$'\001'"$f"$'\001'* ]] || _CPF_COUNT=$((_CPF_COUNT + 1))
-    done <"$list"
-    [[ "$_CPF_COUNT" -gt 0 ]] || return 0
     _cpf_tool_missing "YAML syntax: no python with PyYAML; $_CPF_COUNT YAML file(s) not checked" \
         "install it: pyyaml in the project's .venv (uv add --dev pyyaml), or python3 with PyYAML on PATH" \
         "or let prettier check them (hooks.prettier.include), or exclude them in a hooks.yaml section of .cpf/policy.json"
 }
 
+# Print the files of <list> that the prettier pass has not parsed: not in its
+# file set, or left out by one of the ignore files it reads, which it does
+# without a word. git knows the same patterns: ask it in an empty repository,
+# where nothing else applies.
+_cpf_yaml_unparsed() {
+    local f sep=$'\001' parsed=$'\001' ignored=$'\001'
+    while IFS= read -r -d '' f; do
+        case "$f" in *.yml | *.yaml) parsed+="$f$sep" ;; esac
+    done <"$_CPF_TMP/files.prettier"
+    while IFS= read -r -d '' f; do
+        ignored+="$f$sep"
+    done < <(
+        unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX
+        for f in .prettierignore .gitignore; do
+            [[ -s "$CPF_LINT_ROOT/$f" ]] || continue
+            git init -q "$_CPF_TMP/ignore" >/dev/null 2>&1
+            git -C "$_CPF_TMP/ignore" -c core.excludesFile="$CPF_LINT_ROOT/$f" \
+                check-ignore -z --no-index --stdin <"$1" || [[ $? -eq 1 ]] || cat "$1"
+        done
+    )
+    while IFS= read -r -d '' f; do
+        [[ "$parsed" == *"$sep$f$sep"* && "$ignored" != *"$sep$f$sep"* ]] || printf '%s\0' "$f"
+    done <"$1"
+}
+
 run_language_lint() {
     _cpf_count_files "$CPF_CANDIDATES_FILE"
-    [[ "$_CPF_COUNT" -gt 0 ]] || return 0
+    [[ "$_CPF_COUNT" -gt 0 || -n "$_CPF_WHOLE" ]] || return 0
     CPF_GATE_FILES="$_CPF_COUNT"
     echo ""
     if [[ "$STAGED_MODE" == "--staged" ]]; then
@@ -1963,7 +2368,11 @@ run_language_lint() {
 _cpf_check_policy_file() {
     local file="${CPF_POLICY_FILE:-$PROJECT_ROOT/.cpf/policy.json}" problem
     [[ -e "$file" || -L "$file" ]] || return 0
-    if ! problem="$(jq -r -s '
+    # bad_glob: unsupported braces in a glob, which would match nothing.
+    # shellcheck source=lib/cpf-policy.sh
+    # shellcheck disable=SC1091
+    [[ ! -f "$POLICY_LIB" ]] || source "$POLICY_LIB" 2>/dev/null || true
+    if ! problem="$(jq -r -s "${CPF_POLICY_BAD_GLOB:-def bad_glob: false;}"'
         if length != 1 then "not one JSON document"
         elif (.[0] | type) != "object" then "not a JSON object"
         elif (.[0].hooks | type) != "object" then "no \"hooks\" object at the top level"
@@ -1972,8 +2381,11 @@ _cpf_check_policy_file() {
           | if type != "object" then "hooks.\($k) is not an object"
             else
               ("include", "exclude") as $f | select(has($f))
-              | select((.[$f] | type) != "array" or any(.[$f][]; type != "string"))
-              | "hooks.\($k).\($f) is not a list of strings"
+              | if (.[$f] | type) != "array" or any(.[$f][]; type != "string")
+                then "hooks.\($k).\($f) is not a list of strings"
+                else .[$f][] | select(bad_glob)
+                  | "hooks.\($k).\($f): unsupported braces in \"\(.)\" (use {a,b}; a range or an unclosed brace matches nothing)"
+                end
             end
         end' "$file" 2>&1)" || [[ -n "$problem" ]]; then
         _cpf_gate_begin policy "Policy file"
@@ -2000,12 +2412,22 @@ _cpf_load_run_settings() {
 # would see "no files" and pass.
 _cpf_load_candidates() {
     local list="$_CPF_TMP/candidates$FILE_MODE"
+    case "$FILE_MODE" in
+        --staged | --changed)
+            CPF_CHANGES_FILE="$_CPF_TMP/changes"
+            : >"$CPF_CHANGES_FILE"
+            ;;
+    esac
     if ! cpf_candidate_files "$FILE_MODE" >"$list" 2>"$list.err"; then
         _cpf_gate_begin files "File list"
         CHECKS_RUN=$((CHECKS_RUN + 1))
         _cpf_abort "git cannot list the files of $PROJECT_ROOT" "$(cat "$list.err")"
     fi
     cpf_use_candidates "$list" "$FILE_MODE"
+    if [[ -n "$CPF_CHANGES_FILE" ]]; then
+        _cpf_config_changes
+        CPF_CHANGES_FILE=""
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2126,7 +2548,7 @@ else
         POLICY_LOADED=1
         ORCHESTRATOR="$(cpf_policy_get verify-quality orchestrator)"
         SEVERITY="$(cpf_policy_get verify-quality severity)"
-        CUSTOM_COMMAND="$(cpf_policy_get verify-quality custom_command)"
+        [[ "$ORCHESTRATOR" != "custom" ]] || CUSTOM_COMMAND="$(cpf_policy_get verify-quality custom_command)"
         : "${SEVERITY:=error}"
     fi
 fi

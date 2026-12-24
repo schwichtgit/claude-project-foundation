@@ -5,12 +5,15 @@ set -euo pipefail
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 
-# The verify-quality walk skips Go modules that have no packages (a
-# go.mod that only pins tools) instead of failing on `go vet ./...`
-# "matched no packages", and still vets a module that has packages.
+# Go at the agent boundary: the walk skips modules that have no packages (a
+# go.mod that only pins tools) instead of failing on "matched no packages"
+# and tests the others; go vet is the language lint's.
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-VERIFY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime/verify.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+VERIFY="$PLUGIN/scaffold/common/.cpf/runtime/verify.sh"
 PASS=0
 FAIL=0
 pass() {
@@ -80,7 +83,7 @@ git -C "$P2" add -A
 rc=0
 OUT="$(cd "$P2" && CLAUDE_PROJECT_DIR="$P2" bash "$VERIFY" --boundary agent 2>&1)" || rc=$?
 if [[ "$rc" -eq 2 ]] && ! grep -q 'SKIP: no Go packages' <<<"$OUT"; then
-    pass "a broken go.mod is not skipped as tools-only; go vet fails the run"
+    pass "a broken go.mod is not skipped as tools-only; it fails the run"
 else
     fail "broken go.mod: exit $rc; $(grep -E 'SKIP|go vet' <<<"$OUT" | head -3)"
 fi
@@ -112,6 +115,50 @@ if [[ "$rc" -eq 0 ]] && grep -q 'WARN: go test (m)' <<<"$OUT"; then
 else
     fail "test_failures = warn: exit $rc; $(grep -E 'go test|policy' <<<"$OUT" | head -3)"
 fi
+
+# go vet follows the policy's go section at the agent boundary too.
+P4="$WORK/severity"
+mkdir -p "$P4/.cpf"
+printf 'module example.com/s\n\ngo 1.21\n' >"$P4/go.mod"
+cp "$P/bad/main.go" "$P4/main.go"
+printf '{"hooks": {"verify-quality": {"severity": "error"}, "go": {"severity": "warning"}}}\n' >"$P4/.cpf/policy.json"
+git -C "$P4" init -q -b feat
+git -C "$P4" add -A
+for b in agent ci; do
+    rc=0
+    OUT="$(cd "$P4" && CLAUDE_PROJECT_DIR="$P4" bash "$VERIFY" --boundary "$b" 2>&1)" || rc=$?
+    if [[ "$rc" -eq 0 ]] && grep -q 'WARN: go vet (.)' <<<"$OUT"; then
+        pass "$b: go.severity = warning: a go vet finding warns"
+    else
+        fail "$b: go.severity = warning: exit $rc; $(grep -E 'go vet' <<<"$OUT" | head -3)"
+    fi
+done
+
+# Deleting a file breaks one that did not change: seen before CI sees it.
+P5="$WORK/deleted"
+mkdir -p "$P5/lib" "$P5/.cpf"
+printf 'module example.com/d\n\ngo 1.21\n' >"$P5/go.mod"
+printf 'package main\n\nimport "example.com/d/lib"\n\nfunc main() { lib.F() }\n' >"$P5/main.go"
+printf 'package lib\n\nfunc F() { g() }\n' >"$P5/lib/f.go"
+printf 'package lib\n\nfunc g() {}\n' >"$P5/lib/g.go"
+printf '{"hooks": {"verify-quality": {"severity": "error", "orchestrator": "custom", "custom_command": "true"}}}\n' >"$P5/.cpf/policy.json"
+git -C "$P5" init -q -b feat
+git -C "$P5" add -A
+git -C "$P5" commit -q -m "chore: base"
+for gone in lib/g.go lib; do
+    git -C "$P5" reset -q --hard
+    git -C "$P5" rm -r -q "$gone"
+    for b in "agent" "git --staged"; do
+        rc=0
+        # shellcheck disable=SC2086  # boundary and option
+        OUT="$(cd "$P5" && CLAUDE_PROJECT_DIR="$P5" bash "$VERIFY" --boundary $b 2>&1)" || rc=$?
+        if [[ "$rc" -eq 2 ]] && grep -q 'FAIL: go vet (.)' <<<"$OUT"; then
+            pass "$b: deleting $gone breaks an unchanged file: go vet fails"
+        else
+            fail "$b: deleting $gone: exit $rc; $(grep -E 'go vet' <<<"$OUT" | head -3)"
+        fi
+    done
+done
 
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"
