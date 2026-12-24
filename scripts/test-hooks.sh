@@ -642,13 +642,16 @@ py_args() {
     : >"$FMT_LOG"
     (cd "$PYP" && printf '{"tool_input":{"file_path":"%s"}}' "$PYP/svc/a.py" \
         | HOME="$FMT/nohome" XDG_CONFIG_HOME="$FMT/xdg" CLAUDE_PROJECT_DIR="$PYP" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
-    head -n 1 "$FMT_LOG"
+    grep '^format' "$FMT_LOG"
 }
 printf '[project]\nrequires-python = ">=3.8"\n[tool.ruff]\nline-length = 60\n' >"$PYP/pyproject.toml"
 echo 'line-length = 40' >"$FMT/xdg/ruff/ruff.toml"
 check "[tool.ruff] of the project is used" 0 test "$(py_args)" = "format --force-exclude $PYP/svc/a.py"
 printf '[project]\nrequires-python = ">=3.8"\n' >"$PYP/pyproject.toml"
 check "user-wide ruff config: defaults, requires-python kept" 0 test "$(py_args)" = "format --isolated --target-version py38 --force-exclude $PYP/svc/a.py"
+check "ruff: fixes before the format" 0 test "$(head -n 1 "$FMT_LOG" | cut -d ' ' -f 1)" = check
+printf '[project]\nrequires-python = ">=3.6"\n' >"$PYP/pyproject.toml"
+check "a Python older than ruff knows: its oldest" 0 test "$(py_args)" = "format --isolated --target-version py37 --force-exclude $PYP/svc/a.py"
 rm "$FMT/xdg/ruff/ruff.toml"
 check "no config anywhere: no extra arguments" 0 test "$(py_args)" = "format --force-exclude $PYP/svc/a.py"
 

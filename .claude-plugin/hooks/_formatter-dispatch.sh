@@ -293,8 +293,9 @@ format_file() {
                 _cpf_neutral ruff "$file_path"
                 # --force-exclude: the project's own excludes count for a
                 # file named on the command line too.
-                _cpf_run_tool "${py_cmd[@]}" format ${CPF_NEUTRAL[@]+"${CPF_NEUTRAL[@]}"} --force-exclude "$file_path" || rc=$?
+                # Fixes first: they can leave blank lines that the format removes.
                 _cpf_run_tool "${py_cmd[@]}" check --fix ${CPF_NEUTRAL[@]+"${CPF_NEUTRAL[@]}"} --force-exclude "$file_path" || rc=$?
+                _cpf_run_tool "${py_cmd[@]}" format ${CPF_NEUTRAL[@]+"${CPF_NEUTRAL[@]}"} --force-exclude "$file_path" || rc=$?
             elif _cpf_resolve_python_tool "$file_path" black; then
                 _cpf_in_scope black "$_CPF_REL" || return 0
                 py_cmd=("${_CPF_PY_TOOL[@]}")

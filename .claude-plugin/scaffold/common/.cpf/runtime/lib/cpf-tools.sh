@@ -174,7 +174,13 @@ _cpf_neutral_args() {
     while :; do
         if [[ -f "$dir/pyproject.toml" ]]; then
             text="$(<"$dir/pyproject.toml")"
-            [[ ! "$text" =~ $re ]] || CPF_NEUTRAL+=(--target-version "py3${BASH_REMATCH[2]}")
+            # Only versions every release of the tools takes: older ones as
+            # the oldest, newer ones not at all.
+            if [[ "$text" =~ $re && "${#BASH_REMATCH[2]}" -le 2 ]]; then
+                text="$((10#${BASH_REMATCH[2]}))"
+                [[ "$text" -ge 7 ]] || text=7
+                [[ "$text" -gt 13 ]] || CPF_NEUTRAL+=(--target-version "py3$text")
+            fi
             return 0
         fi
         [[ "$dir" == "$3"/* ]] || return 0
