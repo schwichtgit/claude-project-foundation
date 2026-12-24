@@ -9,15 +9,28 @@
 #                             sets "pins": {"severity": "error"}. The
 #                             default, "warn", reports those and exits 0.
 #
+# Toolchain (lib/cpf-toolchain.sh, lib/cpf-toolchain-cli.sh): is the
+# installed toolchain the one the pins ask for, per worktree?
+#   pins.sh status [--json]   stamp compare in milliseconds: 0 current,
+#                             1 stale (prints what changed and the
+#                             command), 3 a sync is running
+#   pins.sh ensure [--background] [--auto]
+#                             sync when stale (lock, sync steps, the full
+#                             check below, stamp, known-good set)
+#   pins.sh wait [--max <s>]  wait for a running sync
+#   pins.sh trigger <event>   for the git and session hooks; exits 0
+# Exit 2 is a usage error only.
+#
 # Findings have a kind:
 #   broken    the project declares a pin that is not honored: the pinned
 #             version cannot be installed or does not run, the lockfile and
 #             package.json disagree, a locked package is not installed, or
-#             two pins disagree. The project chose a pin, so this always
-#             fails check (verify.sh fails on it at the ci boundary too).
+#             two pins disagree. Or no copy is found at all of a linter the
+#             policy turns on that has files in scope. verify.sh fails on
+#             these at every boundary, so they always fail check.
 #   unpinned  no pin is declared, or the declaration is not a pin (a range,
 #             the npm shellcheck downloader), or the project's CI installs
-#             a linter around the pins. Governed by pins.severity.
+#             a tool around the pins. Governed by pins.severity.
 #
 # cpf does not pin tools for a project. It reports what is and is not
 # pinned, and how to pin it; each project chooses its pins. verify.sh
@@ -33,29 +46,39 @@
 #                      (lib/cpf-shellcheck.sh), or shellcheck-py in uv.lock
 #                      (its wheel bundles the binary)
 #   prettier,          an exact version in package.json (dev)dependencies,
-#   markdownlint-cli2  the same version in package-lock.json, installed in
-#                      node_modules, all under the node root (policy
-#                      "node": {"root": "<dir>"}, default the project root)
-#   any of them        an exact version in mise.toml [tools] (`shellcheck`,
-#   (optional mise)    `"aqua:koalaman/shellcheck"`, `"npm:prettier"`), or the
-#                      version mise.lock locks, run through `mise which`
+#   markdownlint-cli2  locked by package-lock.json, pnpm-lock.yaml,
+#                      yarn.lock or bun.lock, and the same version installed
+#                      in node_modules, all under the node root (policy
+#                      "node": {"root": "<dir>"}, default the project root); a
+#                      workspace package without its own lockfile uses the
+#                      project root's
+#   any of them        an exact version in a mise config's [tools]
+#   (optional mise)    (`shellcheck`, `"aqua:koalaman/shellcheck"`,
+#                      `"npm:prettier"`), or the version mise.lock locks, run
+#                      through `mise which`
 # Not pins: the npm `shellcheck` package (it downloads the latest release
 # at install time), version ranges, mise "latest" or "22", $PATH,
 # apt/brew/npm -g installs. Two pin sources that disagree are broken.
 #
 # mise is optional (lib/cpf-mise.sh): without a mise config nothing here
-# calls mise. With a config but no mise on PATH, or a config mise does not
-# trust, the tools mise would pin are reported as unpinned. With mise,
-# every tool the config declares is reported (linters and the toolchain:
-# go, node, rust, task, python, ...) with its pin and the version mise
-# resolves (`mise ls --local --json`); a declared tool that is not
-# installed, or that resolves to another version, is a broken pin.
+# calls mise. With a config but no mise on PATH, the tools mise would pin
+# are reported as unpinned. With mise, every tool the project's configs
+# declare is reported (linters and the toolchain: go, node, rust, task,
+# python, ...) with its pin and the version mise resolves; a declared tool
+# that is not installed, or that resolves to another version, is a broken
+# pin. So is everything when mise refuses (config not trusted, a command
+# fails): whether the pins are honored is then unknown.
 #
-# The project's CI files are scanned for linter installs that bypass the
-# pins. Lines marked `cpf: unpinned fallback` (cpf's own CI templates,
-# which fall back only when a project has no pins) are skipped.
+# The project's CI files are scanned for installs that bypass the pins:
+# linters installed by a system package manager, globally or without an
+# exact version, actions that bundle their own linter, and setup actions
+# without a version (they install the newest release). Lines marked
+# `cpf: unpinned fallback` (cpf's own CI templates, which fall back only
+# when a project has no pin) are reported only when the linter they install
+# has no pin.
 #
-# Requires bash, jq, and awk. Never writes to the project.
+# Requires bash, jq, and awk. report and check never write to the project;
+# status writes only the stamp in the git dir, and ensure runs the sync.
 
 set -euo pipefail
 
@@ -63,8 +86,9 @@ MODE="${1:-}"
 JSON=0
 case "$MODE" in
     report | check) ;;
+    status | ensure | wait | trigger | _sync) ;;
     *)
-        echo "usage: pins.sh report [--json] | pins.sh check" >&2
+        echo "usage: pins.sh report [--json] | check | status [--json] | ensure [--background] [--auto] | wait [--max <s>] | trigger <event> [args]" >&2
         exit 2
         ;;
 esac
@@ -81,13 +105,42 @@ CPF_RUNTIME_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=lib/cpf-tools.sh
 # shellcheck disable=SC1091
 source "$CPF_RUNTIME_DIR/lib/cpf-tools.sh"
+
+case "$MODE" in
+    status | ensure | wait | trigger | _sync)
+        # shellcheck source=lib/cpf-toolchain-cli.sh
+        # shellcheck disable=SC1091
+        source "$CPF_RUNTIME_DIR/lib/cpf-toolchain-cli.sh"
+        shift
+        cpf_toolchain_cli "$MODE" "$@"
+        exit $?
+        ;;
+esac
 POLICY_FILE="${CPF_POLICY_FILE:-$PROJECT_ROOT/.cpf/policy.json}"
 
 SEVERITY="warn"
+POLICY_LOADED=0
+POLICY_ERROR=""
 if [[ -f "$POLICY_FILE" ]]; then
-    SEVERITY="$(jq -r '.pins.severity // "warn"' "$POLICY_FILE" 2>/dev/null || echo warn)"
+    # An unreadable policy is a finding, not the defaults.
+    if ! jq -en 'input | type == "object" and (.hooks | type == "object")' "$POLICY_FILE" >/dev/null 2>&1; then
+        POLICY_ERROR="not a JSON object with \"hooks\"; which linters are on is unknown"
+    else
+        # The linters' file sets (cpf_tool_files) come from the policy.
+        # shellcheck source=lib/cpf-policy.sh
+        # shellcheck disable=SC1091
+        source "$CPF_RUNTIME_DIR/lib/cpf-policy.sh"
+        POLICY_LOADED=1
+        SEVERITY="$(jq -r '.pins.severity // "warn" | tostring' "$POLICY_FILE" 2>/dev/null || echo "?")"
+        case "$SEVERITY" in
+            warn | error) ;;
+            *)
+                POLICY_ERROR="pins.severity must be warn or error (got \"$SEVERITY\")"
+                SEVERITY=warn
+                ;;
+        esac
+    fi
 fi
-[[ "$SEVERITY" == error ]] || SEVERITY=warn
 
 # Rows use the ASCII unit separator: read with a whitespace IFS would
 # merge empty fields.
@@ -111,40 +164,56 @@ run_version() {
 }
 
 policy_has() {
-    [[ -f "$POLICY_FILE" ]] \
+    [[ "$POLICY_LOADED" -eq 1 ]] \
         && jq -e --arg t "$1" '.hooks | has($t)' "$POLICY_FILE" >/dev/null 2>&1
 }
 
-# Sets the run's mise state and prints its one warning, in this shell.
-cpf_mise_active || true
+# Does a linter have files in scope? Args as for cpf_tool_files. Yes when
+# git cannot list them: unknown is not "nothing to check".
+in_scope() {
+    local tool="$1" f
+    shift
+    IFS= read -r -d '' f < <(cpf_tool_files "$tool" all "$@" 2>/dev/null || printf 'unknown\0')
+}
+
+# What mise resolves for the project, asked once. Sets the run's mise state
+# (and prints its one warning) in this shell.
+cpf_mise_path_setup
+cpf_mise_missing_installs
 MISE_CONFIG_NAME=""
 MISE_CONFIG_PATH=""
 if MISE_CONFIG_PATH="$(cpf_mise_config)"; then
     MISE_CONFIG_NAME="${MISE_CONFIG_PATH#"$PROJECT_ROOT"/}"
 fi
-# tool SEP version, for mise pins that are not installed.
-MISE_PENDING=""
+MISE_WHY=""
+MISE_FIX="run mise ls --current in the project root to see why"
+case "$_CPF_MISE_STATE" in
+    missing)
+        MISE_WHY="mise is not installed"
+        MISE_FIX="install mise (https://mise.jdx.dev) and run mise install"
+        ;;
+    untrusted) MISE_FIX="${CPF_MISE_ERROR#*; run: }" ;;
+esac
 
-# Why the mise pins are not in use, for unpinned findings: empty when
-# mise is active. Reads the state (call it directly, not in $(...)).
-mise_unused_reason() {
-    case "$_CPF_MISE_STATE" in
-        missing) MISE_WHY="mise is not installed" ; MISE_FIX="install mise (https://mise.jdx.dev) and run mise install" ;;
-        untrusted) MISE_WHY="mise does not trust $MISE_CONFIG_NAME" ; MISE_FIX="mise trust $MISE_CONFIG_PATH" ;;
-        *) MISE_WHY="" ; MISE_FIX="" ;;
-    esac
+# What to do about a pin mise does not honor.
+mise_fix() {
+    if cpf_mise_broken; then
+        printf '%s\n' "$MISE_FIX"
+    else
+        echo "mise install"
+    fi
 }
 
-# mise.toml and mise.lock must agree on <tool>. Args: tool declared locked.
+# mise.toml and mise.lock must agree on <tool>; reads what cpf_mise_pin
+# just set. Args: tool.
 check_mise_lock() {
-    local tool="$1" declared="$2" locked="$3" lock_name
-    [[ -n "$declared" && -n "$locked" ]] || return 0
-    lock_name="$(basename "$(cpf_mise_lock_file)")"
-    if [[ "$declared" == latest || "$locked" == "$declared" || "$locked" == "$declared".* ]]; then
+    local tool="$1" declared="$CPF_MISE_DECLARED" locked="$CPF_MISE_LOCKED"
+    [[ "$declared" =~ ^[0-9]+(\.[0-9]+)*$ && -n "$locked" ]] || return 0
+    if [[ "$locked" == "$declared" || "$locked" == "$declared".* ]]; then
         return 0
     fi
-    add_finding broken "$tool" "$MISE_CONFIG_NAME asks for $declared but $lock_name locks $locked" \
-        "run mise install (it updates $lock_name), or set the same version in both"
+    add_finding broken "$tool" "$CPF_MISE_DECLARED_IN asks for $declared but $CPF_MISE_LOCKED_IN locks $locked" \
+        "run mise install (it updates $CPF_MISE_LOCKED_IN), or set the same version in both"
 }
 
 # The mise pin of <tool> agrees with another pin source. Args: tool
@@ -157,7 +226,6 @@ check_mise_agrees() {
 }
 
 NODE_ROOT="$(cpf_node_root)"
-NODE_DIR="$PROJECT_ROOT/$NODE_ROOT"
 # Display prefix for files under the node root ("" for the project root).
 NODE_PREFIX="${NODE_ROOT#.}"
 NODE_PREFIX="${NODE_PREFIX:+${NODE_PREFIX#/}/}"
@@ -167,13 +235,13 @@ NODE_PREFIX="${NODE_PREFIX:+${NODE_PREFIX#/}/}"
 check_shellcheck() {
     local tv="" py="" pyv="" wrap expected running
     if [[ -f "$PROJECT_ROOT/.tool-versions" ]]; then
-        tv="$(awk '$1 == "shellcheck" { print $2; exit }' "$PROJECT_ROOT/.tool-versions")"
+        tv="$(awk '$1 == "shellcheck" { sub(/\r$/, ""); print $2; exit }' "$PROJECT_ROOT/.tool-versions")"
     fi
     py="$(cpf_uv_lock_version shellcheck-py)"
     # The shellcheck-py version 0.11.0.1 ships ShellCheck 0.11.0.
     [[ -n "$py" ]] && pyv="$(awk -F. '{ print $1 "." $2 "." $3 }' <<<"$py")"
 
-    wrap="$(cpf_node_declared shellcheck)"
+    wrap="$(cpf_node_declared shellcheck)" || wrap=""
     if [[ -n "$wrap" ]]; then
         add_finding unpinned shellcheck \
             "${NODE_PREFIX}package.json depends on the npm shellcheck package ($wrap), which downloads the latest shellcheck release at install time; it pins nothing" \
@@ -184,12 +252,13 @@ check_shellcheck() {
             ".tool-versions pins $tv but uv.lock has shellcheck-py $py" \
             "keep one pin, or make both name the same shellcheck version"
     fi
-    local m_decl="" m_pin="" m_src=""
+    local m_decl="" m_pin="" m_src="" m_in=""
     if cpf_mise_pin shellcheck; then
         m_decl="$CPF_MISE_DECLARED"
         m_pin="$CPF_MISE_PIN"
         m_src="$CPF_MISE_PIN_SOURCE"
-        check_mise_lock shellcheck "$m_decl" "$CPF_MISE_LOCKED"
+        m_in="$CPF_MISE_DECLARED_IN"
+        check_mise_lock shellcheck
         check_mise_agrees shellcheck "$tv" .tool-versions "$m_pin" "$m_src"
         check_mise_agrees shellcheck "$pyv" "uv.lock (shellcheck-py $py)" "$m_pin" "$m_src"
     fi
@@ -200,8 +269,8 @@ check_shellcheck() {
     if [[ "$CPF_TOOL_SOURCE" == mise && "$CPF_TOOL_PINNED" -ne 1 ]]; then
         running="$(run_version "${CPF_TOOL_CMD[@]}")"
         add_tool shellcheck unpinned mise "" "${running:-unknown}"
-        add_finding unpinned shellcheck "$MISE_CONFIG_NAME asks for \"$m_decl\", not one version" \
-            "set shellcheck = \"<X.Y.Z>\" in $MISE_CONFIG_NAME [tools] and run mise install"
+        add_finding unpinned shellcheck "$m_in asks for \"$m_decl\", not one version" \
+            "set shellcheck = \"<X.Y.Z>\" in $m_in [tools] and run mise install"
         return 0
     fi
     if [[ "$CPF_TOOL_PINNED" -eq 1 ]]; then
@@ -227,9 +296,11 @@ check_shellcheck() {
     running=""
     [[ "$CPF_TOOL_SOURCE" == PATH ]] && running="$(run_version shellcheck)"
     if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
-        if [[ "$CPF_TOOL_PIN_ERROR" == *"mise has no install"* ]]; then
-            add_tool shellcheck broken "mise ($m_src)" "$m_pin" "${running:-none}"
-            add_finding broken shellcheck "$CPF_TOOL_PIN_ERROR" "mise install"
+        # A shellcheck mise declares has no other source (CPF_TOOL_SOURCE is
+        # then the PATH copy the gate refuses to run).
+        if [[ -n "$m_in" ]] && { cpf_mise_active || cpf_mise_broken; } && [[ "$CPF_TOOL_PIN_ERROR" == *mise* ]]; then
+            add_tool shellcheck broken "mise (${m_src:-$m_in})" "$m_pin" "${running:-none}"
+            add_finding broken shellcheck "$CPF_TOOL_PIN_ERROR" "$(mise_fix)"
             return 0
         fi
         add_tool shellcheck broken "$CPF_TOOL_SOURCE" "${tv:-$pyv}" "${running:-none}"
@@ -242,39 +313,82 @@ check_shellcheck() {
         fi
         return 0
     fi
+    local fix="add \"shellcheck 0.11.0\" to .tool-versions (installed from the upstream release, checksum-verified), or add shellcheck-py==0.11.0.1 to the project's uv dependencies"
+    if [[ "$CPF_TOOL_SOURCE" == none ]]; then
+        # Without a policy section shellcheck still checks **/*.sh.
+        in_scope shellcheck '**/*.sh' || return 0
+        add_tool shellcheck broken none "" none
+        if [[ -n "$m_decl" && -n "$MISE_WHY" ]]; then
+            fix="$MISE_FIX; or $fix"
+        else
+            fix="$fix, or pin it with mise (optional)"
+        fi
+        add_finding broken shellcheck "no copy found, and it has files to check: the gate fails" \
+            "$fix; or exclude the files in .cpf/policy.json (hooks.shellcheck.exclude)"
+        return 0
+    fi
     add_tool shellcheck unpinned "$CPF_TOOL_SOURCE" "" "${running:-none}"
-    mise_unused_reason
     if [[ -n "$m_decl" && -n "$MISE_WHY" ]]; then
-        add_finding unpinned shellcheck "$MISE_CONFIG_NAME declares shellcheck $m_decl but $MISE_WHY; runs from $CPF_TOOL_SOURCE" \
+        add_finding unpinned shellcheck "$m_in declares shellcheck $m_decl but $MISE_WHY; runs from $CPF_TOOL_SOURCE" \
             "$MISE_FIX"
         return 0
     fi
-    add_finding unpinned shellcheck "not pinned; runs from $CPF_TOOL_SOURCE" \
-        "add \"shellcheck 0.11.0\" to .tool-versions (installed from the upstream release, checksum-verified), or add shellcheck-py==0.11.0.1 to the project's uv dependencies"
+    add_finding unpinned shellcheck "not pinned; runs from $CPF_TOOL_SOURCE" "$fix"
 }
 
 # --- node linters -------------------------------------------------------------
 
-check_node() {
-    local pkg="$1" declared locked="" installed="" running
-    local pj="${NODE_PREFIX}package.json" pl="${NODE_PREFIX}package-lock.json"
-    declared="$(cpf_node_declared "$pkg")"
-    if [[ -f "$NODE_DIR/package-lock.json" ]]; then
-        locked="$(jq -r --arg p "node_modules/$pkg" '.packages[$p].version // empty' \
-            "$NODE_DIR/package-lock.json" 2>/dev/null || true)"
-    fi
-    if [[ -f "$NODE_DIR/node_modules/$pkg/package.json" ]]; then
-        installed="$(jq -r '.version // empty' "$NODE_DIR/node_modules/$pkg/package.json" 2>/dev/null || true)"
-    fi
-    local fix_add="add \"$pkg\": \"<X.Y.Z>\" (exact) to devDependencies in $pj, run npm install, commit $pl; for a monorepo whose tooling lives in a subdirectory, set \"node\": {\"root\": \"<dir>\"} in .cpf/policy.json"
+# The version the lockfile (cpf_node_lock) has for <package>: the locked
+# version for npm; for pnpm, yarn and bun <declared> when the lockfile has
+# that version. Empty when it does not lock it.
+node_locked() {
+    local pkg="$1" declared="$2" lock="$PROJECT_ROOT/$CPF_NODE_LOCK" re="${2//./\\.}"
+    case "${CPF_NODE_LOCK##*/}" in
+        package-lock.json | npm-shrinkwrap.json)
+            # A workspace package's own copy, else the hoisted one.
+            jq -r --arg p "$pkg" --arg w "$NODE_ROOT" '
+                .packages["\($w)/node_modules/\($p)"].version // .packages["node_modules/\($p)"].version
+                // .dependencies[$p].version // empty' "$lock" 2>/dev/null || true
+            ;;
+        pnpm-lock.yaml)
+            if grep -qE "(^|[[:space:]/'\"])${pkg}[@/]$re([^0-9A-Za-z.-]|\$)" "$lock"; then echo "$declared"; fi
+            ;;
+        yarn.lock | bun.lock)
+            if grep -qE "(^|[[:space:]\"])$pkg@(npm:)?$re([^0-9A-Za-z.-]|\$)" "$lock"; then echo "$declared"; fi
+            ;;
+        # Binary: its presence is all that can be read.
+        bun.lockb) echo "$declared" ;;
+    esac
+    return 0
+}
 
-    local m_decl="" m_pin="" m_src=""
+check_node() { # <package> <policy hook>
+    local pkg="$1" hook="$2" declared="" locked="" installed running pl pm="npm" ci
+    local pj="${NODE_PREFIX}package.json"
+    if ! declared="$(cpf_node_declared "$pkg")"; then
+        add_tool "$pkg" broken "$pj" "" unknown
+        add_finding broken "$pkg" "$pj is not readable JSON" "fix $pj (a merge conflict?)"
+        return 0
+    fi
+    cpf_node_lock
+    pl="$CPF_NODE_LOCK"
+    case "${pl##*/}" in
+        pnpm-lock.yaml) pm=pnpm ;;
+        yarn.lock) pm=yarn ;;
+        bun.lock*) pm=bun ;;
+    esac
+    ci="$(cpf_node_install_cmd)"
+    installed="$(cpf_node_installed "$pkg")"
+    local fix_add="add \"$pkg\": \"<X.Y.Z>\" (exact) to devDependencies in $pj, run $pm install, commit ${pl:-the lockfile}; for a monorepo whose tooling lives in a subdirectory, set \"node\": {\"root\": \"<dir>\"} in .cpf/policy.json"
+
+    local m_decl="" m_pin="" m_src="" m_in=""
     if cpf_mise_pin "$pkg"; then
         m_decl="$CPF_MISE_DECLARED"
         m_pin="$CPF_MISE_PIN"
         m_src="$CPF_MISE_PIN_SOURCE"
-        check_mise_lock "$pkg" "$m_decl" "$CPF_MISE_LOCKED"
-        if [[ "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        m_in="$CPF_MISE_DECLARED_IN"
+        check_mise_lock "$pkg"
+        if cpf_mise_exact "$declared"; then
             check_mise_agrees "$pkg" "$declared" "$pj" "$m_pin" "$m_src"
         fi
     fi
@@ -285,8 +399,8 @@ check_node() {
         if [[ "$CPF_TOOL_SOURCE" == mise ]]; then
             if [[ "$CPF_TOOL_PINNED" -ne 1 ]]; then
                 add_tool "$pkg" unpinned mise "" "${running:-unknown}"
-                add_finding unpinned "$pkg" "$MISE_CONFIG_NAME asks for \"${m_decl:-?}\", not one version" \
-                    "set an exact version for $pkg in $MISE_CONFIG_NAME [tools] and run mise install, or $fix_add"
+                add_finding unpinned "$pkg" "$m_in asks for \"${m_decl:-?}\", not one version" \
+                    "set an exact version for $pkg in $m_in [tools] and run mise install, or $fix_add"
             elif [[ "$running" == "$m_pin" ]]; then
                 add_tool "$pkg" pinned "mise ($m_src)" "$m_pin" "$running"
             else
@@ -295,45 +409,68 @@ check_node() {
             fi
             return 0
         fi
-        if [[ "$CPF_TOOL_PIN_ERROR" == *"mise has no install"* ]]; then
-            add_tool "$pkg" broken "mise ($m_src)" "$m_pin" "${installed:-${running:-none}}"
-            add_finding broken "$pkg" "$CPF_TOOL_PIN_ERROR" "mise install"
+        if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
+            add_tool "$pkg" broken "mise (${m_src:-$m_in})" "$m_pin" "${installed:-${running:-none}}"
+            add_finding broken "$pkg" "$CPF_TOOL_PIN_ERROR" "$(mise_fix)"
             return 0
         fi
-        add_tool "$pkg" unpinned "${CPF_TOOL_SOURCE:-none}" "" "${installed:-${running:-none}}"
-        mise_unused_reason
+        if [[ -z "$CPF_TOOL_SOURCE" ]]; then
+            in_scope "$hook" || return 0
+            add_tool "$pkg" broken none "" none
+            local fix="$fix_add"
+            if [[ -n "$m_decl" && -n "$MISE_WHY" ]]; then
+                fix="$MISE_FIX; or $fix"
+            else
+                fix="$fix; or pin it with mise (optional)"
+            fi
+            add_finding broken "$pkg" "no copy found, and the policy turns it on (hooks.$hook) with files to check: the gate fails" \
+                "$fix; or remove hooks.$hook from .cpf/policy.json"
+            return 0
+        fi
+        add_tool "$pkg" unpinned "$CPF_TOOL_SOURCE" "" "${installed:-${running:-none}}"
         if [[ -n "$m_decl" && -n "$MISE_WHY" ]]; then
-            add_finding unpinned "$pkg" "$MISE_CONFIG_NAME declares $pkg $m_decl but $MISE_WHY; runs from ${CPF_TOOL_SOURCE:-nowhere}" \
+            add_finding unpinned "$pkg" "$m_in declares $pkg $m_decl but $MISE_WHY; runs from $CPF_TOOL_SOURCE" \
                 "$MISE_FIX"
         else
             add_finding unpinned "$pkg" "not declared in $pj" "$fix_add"
         fi
         return 0
     fi
-    if [[ ! "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        add_tool "$pkg" unpinned "$pj" "$declared" "${installed:-none}"
+    if ! cpf_mise_exact "$declared"; then
+        if [[ -z "$installed" ]]; then
+            add_tool "$pkg" broken "$pj" "$declared" none
+            add_finding broken "$pkg" "$pj declares $declared but it is not installed" "$ci; and to pin it, $fix_add"
+            return 0
+        fi
+        add_tool "$pkg" unpinned "$pj" "$declared" "$installed"
         add_finding unpinned "$pkg" "$pj allows a range (\"$declared\"), not one version" "$fix_add"
         return 0
     fi
+    [[ -n "$pl" ]] && locked="$(node_locked "$pkg" "$declared")"
     if [[ -z "$locked" ]]; then
         add_tool "$pkg" broken "$pj" "$declared" "${installed:-none}"
-        add_finding broken "$pkg" "$pj pins $declared but $pl does not lock it" \
-            "run npm install and commit $pl"
+        if [[ -z "$pl" ]]; then
+            add_finding broken "$pkg" "$pj pins $declared but there is no lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock)" \
+                "run npm install (or pnpm, yarn, bun install) and commit the lockfile"
+        else
+            add_finding broken "$pkg" "$pj pins $declared but $pl does not lock it" \
+                "run $pm install and commit $pl"
+        fi
         return 0
     fi
     if [[ "$locked" != "$declared" ]]; then
         add_tool "$pkg" broken "$pl" "$declared" "${installed:-none}"
-        add_finding broken "$pkg" "$pj pins $declared, $pl has $locked" "run npm install"
+        add_finding broken "$pkg" "$pj pins $declared, $pl has $locked" "run $pm install"
         return 0
     fi
     if [[ "$installed" == "$declared" ]]; then
         add_tool "$pkg" pinned "$pl" "$declared" "$installed"
     elif [[ -z "$installed" ]]; then
         add_tool "$pkg" broken "$pl" "$declared" none
-        add_finding broken "$pkg" "pinned $declared but not installed" "npm ci --prefix $NODE_ROOT"
+        add_finding broken "$pkg" "pinned $declared but not installed" "$ci"
     else
         add_tool "$pkg" broken "$pl" "$declared" "$installed"
-        add_finding broken "$pkg" "pinned $declared but $installed is installed" "npm ci --prefix $NODE_ROOT"
+        add_finding broken "$pkg" "pinned $declared but $installed is installed" "$ci"
     fi
 }
 
@@ -343,14 +480,27 @@ scan_ci() {
     local files=() f
     for f in "$PROJECT_ROOT"/.gitlab-ci.yml "$PROJECT_ROOT"/.gitlab-ci/*.yml \
         "$PROJECT_ROOT"/.github/workflows/*.yml "$PROJECT_ROOT"/.github/workflows/*.yaml \
+        "$PROJECT_ROOT"/.github/actions/*/action.yml "$PROJECT_ROOT"/.github/actions/*/action.yaml \
         "$PROJECT_ROOT"/ci/gitlab/*.yml "$PROJECT_ROOT"/Jenkinsfile; do
         [[ -f "$f" ]] && files+=("$f")
     done
     [[ "${#files[@]}" -gt 0 ]] || return 0
-    local rel line_no text why
+    local rel line_no text why fix t
     while IFS=$'\t' read -r f line_no text; do
         rel="${f#"$PROJECT_ROOT"/}"
         why=""
+        fix="remove it: the cpf runtime runs the pinned tools"
+        if [[ "$text" == *"cpf: unpinned fallback"* ]]; then
+            # cpf's own templates: the line runs only for a linter without
+            # a pin.
+            for t in shellcheck prettier markdownlint-cli2; do
+                [[ "$text" == *"$t"* ]] && has_no_pin "$t" && why+="${why:+, }$t"
+            done
+            [[ -n "$why" ]] || continue
+            add_finding unpinned "$rel:$line_no" "the template's fallback installs an unpinned $why" \
+                "pin it (see its own finding); the step then installs the pinned version"
+            continue
+        fi
         if grep -qE '(apt-get|apt|apk|yum|dnf|brew|choco|snap|zypper)[[:space:]].*(install|add)' <<<"$text"; then
             why="installs a linter with a system package manager"
         elif grep -qE '(-g|--global)([[:space:]]|$)' <<<"$text"; then
@@ -359,6 +509,12 @@ scan_ci() {
             && grep -vqE '@[0-9]+\.[0-9]+\.[0-9]+$' \
                 <<<"$(grep -oE '(prettier|markdownlint-cli2|shellcheck)@[^[:space:]]*' <<<"$text")"; then
             why="installs a linter by version range"
+        elif grep -qE '(npm|pnpm|yarn|bun)[[:space:]]+(install|i|add)[[:space:]]' <<<"$text" \
+            && grep -qE '[[:space:]](prettier|markdownlint-cli2|shellcheck)([[:space:]]|$)' <<<"$text"; then
+            why="installs a linter without a version"
+        elif grep -qE 'uses:[[:space:]]*[^[:space:]]*(markdownlint|prettier|shellcheck)[^[:space:]]*@' <<<"$text"; then
+            why="runs the action's own copy of the linter, not the pinned version"
+            fix="remove it and run bash .cpf/runtime/verify.sh --boundary ci after the install step, as the cpf templates do"
         elif grep -qE 'shellcheck-py([[:space:]]|$|[<>~!])' <<<"$text"; then
             why="installs shellcheck-py without an exact version"
         elif grep -qE 'koalaman/shellcheck[^[:space:]]*(:latest|:stable)|koalaman/shellcheck(-alpine)?([[:space:]]|$)' <<<"$text"; then
@@ -366,146 +522,207 @@ scan_ci() {
         fi
         if [[ -n "$why" ]]; then
             add_finding unpinned "$rel:$line_no" "$why: $(sed -E 's/^[[:space:]]+//' <<<"$text" | cut -c1-120)" \
-                "remove it: the cpf runtime runs the pinned tools"
+                "$fix"
         fi
     done < <(awk '
-        /cpf: unpinned fallback/ { next }
-        /^[[:space:]]*(#|\/\/)/ { next }
+        /^[ \t]*(#|\/\/)/ { next }
         /shellcheck|prettier|markdownlint/ { printf "%s\t%d\t%s\n", FILENAME, FNR, $0 }
     ' "${files[@]}")
+    scan_setup_actions "${files[@]}"
+}
+
+# Has a linter no pin at all (a pin that is only not installed here is
+# still one)? Reads its row.
+has_no_pin() {
+    local tool status source pinned running
+    while IFS="$SEP" read -r tool status source pinned running; do
+        [[ "$tool" == "$1" ]] || continue
+        [[ "$status" == unpinned || ( "$status" == broken && -z "$pinned" ) ]]
+        return
+    done <<<"$TOOLS"
+    return 1
+}
+
+# Setup actions that install the newest release when the step names no
+# version (or "latest"). Not cpf's tools, but CI then runs another version
+# than anywhere else. A step is a list item and the lines indented below it.
+scan_setup_actions() {
+    local f line_no action want
+    while IFS=$'\t' read -r f line_no action want; do
+        # setup-uv also takes the version from required-version.
+        if [[ "$action" == astral-sh/setup-uv ]] \
+            && grep -qsE '^[[:space:]]*required-version[[:space:]]*=' "$PROJECT_ROOT/uv.toml" "$PROJECT_ROOT/pyproject.toml"; then
+            continue
+        fi
+        add_finding unpinned "${f#"$PROJECT_ROOT"/}:$line_no" "$action without a version installs the newest release" \
+            "set ${want//|/ or } in the step's with:"
+    done < <(awk '
+        function indent(s) { match(s, /^ */); return RLENGTH }
+        function finish(   re) {
+            if (action != "") {
+                re = "(^|[ {,\"])(" want ")\"?:[ \t]*[^ \t]"
+                if (step !~ re || step ~ ("(^|[ {,\"])(" want ")\"?:[ \t]*[\"\047]?latest"))
+                    printf "%s\t%d\t%s\t%s\n", file, at, action, want
+            }
+            action = ""; step = ""; open = 0
+        }
+        BEGIN {
+            need["actions/setup-node"] = "node-version|node-version-file"
+            need["astral-sh/setup-uv"] = "version|version-file"
+            need["opentofu/setup-opentofu"] = "tofu_version|tofu_version_file"
+            need["hashicorp/setup-terraform"] = "terraform_version"
+            need["google-github-actions/setup-gcloud"] = "version"
+        }
+        FNR == 1 { finish(); file = FILENAME }
+        { sub(/\r$/, "") }
+        /^[ \t]*(#|$)/ { next }
+        {
+            line = $0
+            sub(/[ \t]#.*$/, "", line)
+            if (open && indent(line) <= base) finish()
+            if (line ~ /^ *- /) {
+                if (!open) { open = 1; base = indent(line) }
+            }
+            if (!open) next
+            step = step "\n " line
+            if (match(line, /uses:[ \t]*/)) {
+                u = substr(line, RSTART + RLENGTH)
+                gsub(/["\047]/, "", u)
+                sub(/@.*$/, "", u)
+                if (u in need) { action = u; want = need[u]; at = FNR }
+            }
+        }
+        END { finish() }
+    ' "$@")
 }
 
 # --- report -------------------------------------------------------------------
 
 # --- mise toolchain --------------------------------------------------------------
 
-# Every tool the mise config declares beyond the linters above (go, node,
+# Every tool the mise configs declare beyond the linters above (go, node,
 # rust, task, python, uv, shfmt, ...): verify.sh puts the mise copies first
 # on PATH at every boundary, so each is reported with its pin and the
-# version mise resolves (`mise ls --local --json`; no install). A declared
+# version mise resolves (cpf_mise_missing_installs; no install). A declared
 # tool that is not installed, or that resolves to another version than its
-# pin, is broken. A listing that fails is reported, never read as "nothing
-# missing". Without mise (or untrusted) the tools are unpinned.
+# pin, is broken. When mise refused, that is the finding, never "nothing
+# missing". Without mise the tools are unpinned.
+is_linter() {
+    case "$1" in
+        shellcheck) return 0 ;;
+        prettier) policy_has prettier ;;
+        markdownlint-cli2) policy_has markdownlint ;;
+        *) return 1 ;;
+    esac
+}
+
 check_mise_toolchain() {
     [[ -n "$MISE_CONFIG_PATH" ]] || return 0
-    local keys out="" rc=0 errf line listed=0 rows="" cfg_p
-    keys="$(cpf_mise_toml_tools)"
-    if cpf_mise_active; then
-        errf="$(mktemp)"
-        out="$(_cpf_mise_run ls --local --json 2>"$errf")" || rc=$?
-        if [[ "$rc" -ne 0 ]]; then
-            if ! _cpf_mise_check_trust "$errf"; then
-                line="$(grep -v '^[[:space:]]*$' "$errf" | head -n 1 | cut -c1-200 || true)"
-                add_finding broken mise "mise ls --local failed (rc=$rc): ${line:-no output}; installs unknown" \
-                    "run mise ls --local in the project root to see why"
-            fi
-        else
-            [[ -n "$out" ]] || out='{}'
-            # Only the project's mise config: mise also reads the root
-            # .tool-versions, whose shellcheck pin cpf installs itself.
-            cfg_p="$(_cpf_mise_config_physical)"
-            if rows="$(jq -r --arg sep "$SEP" --arg cfg "$cfg_p" '
-                if type == "object" then
-                  to_entries[] | .key as $t | (.value // [])[]
-                  | select((.source.path // $cfg) == $cfg)
-                  | "\($t)\($sep)\(.version // .requested_version // "?")\($sep)\(.installed == true)"
-                else error("not an object") end' <<<"$out" 2>/dev/null)"; then
-                listed=1
-            else
-                rows=""
-                add_finding broken mise "mise ls --local --json gave output cpf cannot read; installs unknown" \
-                    "run mise ls --local in the project root to see why"
-            fi
-        fi
-        rm -f "$errf"
+    local key short decl pin src in_file tool version inst from msg v i
+    if cpf_mise_broken; then
+        add_finding broken mise "$CPF_MISE_ERROR" "$MISE_FIX"
     fi
-    local tool version inst short
-    MISE_PENDING=""
-    while IFS="$SEP" read -r tool version inst; do
-        [[ -n "$tool" && "$inst" != true ]] || continue
-        MISE_PENDING+="$tool$SEP$version"$'\n'
-    done <<<"$rows"
-
-    mise_unused_reason
-    local key decl pin src found
     while IFS= read -r key; do
         [[ -n "$key" ]] || continue
-        short="${key##*:}"
-        short="${short##*/}"
+        _cpf_mise_short "$key"
+        short="$_CPF_MISE_SHORT"
         # The linters have their own rows above.
-        case "$short" in
-            shellcheck) continue ;;
-            prettier) policy_has prettier && continue ;;
-            markdownlint-cli2) policy_has markdownlint && continue ;;
-        esac
-        decl="" pin="" src=""
-        if cpf_mise_pin "$short"; then
-            decl="$CPF_MISE_DECLARED"
-            pin="$CPF_MISE_PIN"
-            src="$CPF_MISE_PIN_SOURCE"
-            check_mise_lock "$key" "$decl" "$CPF_MISE_LOCKED"
-        fi
+        is_linter "$short" && continue
+        cpf_mise_pin "$short" || continue
+        decl="$CPF_MISE_DECLARED"
+        pin="$CPF_MISE_PIN"
+        in_file="$CPF_MISE_DECLARED_IN"
+        src="${CPF_MISE_PIN_SOURCE:-$in_file}"
+        check_mise_lock "$key"
         if [[ -n "$MISE_WHY" ]]; then
             add_tool "$key" unpinned PATH "$pin" unknown
-            add_finding unpinned "$key" "$MISE_CONFIG_NAME declares $key $decl but $MISE_WHY; runs from PATH" "$MISE_FIX"
+            add_finding unpinned "$key" "$in_file declares $key $decl but $MISE_WHY; runs from PATH" "$MISE_FIX"
+            continue
+        elif cpf_mise_broken; then
+            add_tool "$key" broken "mise ($src)" "$pin" unknown
             continue
         fi
-        [[ "$listed" -eq 1 ]] || {
-            add_tool "$key" broken "mise (${src:-$MISE_CONFIG_NAME})" "$pin" unknown
-            continue
-        }
-        found=0
-        while IFS="$SEP" read -r tool version inst; do
+        # The entry that is the pin, else the last one listed.
+        version="" inst=""
+        while IFS="$SEP" read -r tool v i from; do
             [[ -n "$tool" ]] || continue
-            tool="${tool##*:}"
-            [[ "${tool##*/}" == "$short" ]] || continue
-            found=1
-            break
-        done <<<"$rows"
-        if [[ "$found" -eq 0 ]]; then
-            add_tool "$key" broken "mise (${src:-$MISE_CONFIG_NAME})" "$pin" none
-            add_finding broken "mise:$key" "$MISE_CONFIG_NAME declares $key but mise ls --local does not list it" \
-                "run mise ls --local in the project root to see why"
+            version="$v" inst="$i"
+            [[ -z "$pin" || "$version" == "$pin" ]] && break
+        done <<<"$(mise_rows_of "$short")"
+        msg="$(mise_drift_of "$key")"
+        if [[ -n "$msg" ]]; then
+            add_tool "$key" broken "mise ($src)" "${pin:-$decl}" "${version:-none}"
+            add_finding broken "$key" "$msg" "remove the override, or run mise install"
+        elif [[ -z "$version" ]]; then
+            # Its own `os` list excludes this machine.
+            add_tool "$key" excluded "mise ($src)" "$pin" none
         elif [[ "$inst" != true ]]; then
-            add_tool "$key" broken "mise (${src:-$MISE_CONFIG_NAME})" "${pin:-$decl}" none
-            add_finding broken "mise:$key" "$MISE_CONFIG_NAME pins $key $version but it is not installed" "mise install"
+            add_tool "$key" broken "mise ($src)" "${pin:-$decl}" none
+            add_finding broken "mise:$key" "$in_file pins $key $version but it is not installed" "mise install"
         elif [[ -z "$pin" ]]; then
             add_tool "$key" unpinned mise "" "$version"
-            add_finding unpinned "$key" "$MISE_CONFIG_NAME asks for \"$decl\", not one version" \
-                "set an exact version for $key in $MISE_CONFIG_NAME [tools] (or commit mise.lock) and run mise install"
-        elif [[ "$version" != "$pin" ]]; then
-            add_tool "$key" broken "mise ($src)" "$pin" "$version"
-            add_finding broken "$key" "pinned $pin ($src) but mise resolves $version" "mise install"
+            add_finding unpinned "$key" "$in_file asks for \"$decl\", not one version" \
+                "set an exact version for $key in $in_file [tools] (or commit mise.lock) and run mise install"
         else
             add_tool "$key" pinned "mise ($src)" "$pin" "$version"
         fi
-    done <<<"$keys"
+    done <<<"$(cpf_mise_toml_tools)"
 
-    # Linters the mise config pins that are not installed, unless their
+    # Linters the mise config pins that mise does not honor, unless their
     # own check above already said so.
-    while IFS="$SEP" read -r tool version; do
+    while read -r tool version from; do
         [[ -n "$tool" ]] || continue
-        short="${tool##*:}"
-        short="${short##*/}"
-        case "$short" in
-            shellcheck) ;;
-            prettier) policy_has prettier || continue ;;
-            markdownlint-cli2) policy_has markdownlint || continue ;;
-            *) continue ;;
-        esac
-        if grep -qF "${SEP}${short}${SEP}" <<<"$(grep -F 'mise has no install' <<<"$FINDINGS" || true)"; then
-            continue
-        fi
-        add_finding broken "mise:$tool" "$MISE_CONFIG_NAME pins $tool $version but it is not installed" "mise install"
-    done <<<"$MISE_PENDING"
+        _cpf_mise_short "$tool"
+        is_linter "$_CPF_MISE_SHORT" || continue
+        has_broken "$_CPF_MISE_SHORT" && continue
+        add_finding broken "mise:$tool" "$from pins $tool $version but it is not installed" "mise install"
+    done <<<"$CPF_MISE_MISSING"
+    while IFS="$SEP" read -r tool msg; do
+        [[ -n "$tool" ]] || continue
+        _cpf_mise_short "$tool"
+        is_linter "$_CPF_MISE_SHORT" || continue
+        has_broken "$_CPF_MISE_SHORT" && continue
+        add_finding broken "mise:$tool" "$msg" "remove the override, or run mise install"
+    done <<<"$CPF_MISE_DRIFT"
+    return 0
 }
 
+# Does <subject> have a broken finding already?
+has_broken() {
+    [[ $'\n'"$FINDINGS" == *$'\n'"broken$SEP$1$SEP"* ]]
+}
+
+# CPF_MISE_ROWS lines of one tool, by short name.
+mise_rows_of() {
+    local tool rest
+    while IFS="$SEP" read -r tool rest; do
+        _cpf_mise_short "$tool"
+        [[ "$_CPF_MISE_SHORT" == "$1" ]] && printf '%s\n' "$tool$SEP$rest"
+    done <<<"$CPF_MISE_ROWS"
+    return 0
+}
+
+# CPF_MISE_DRIFT message of one key.
+mise_drift_of() {
+    local tool msg
+    while IFS="$SEP" read -r tool msg; do
+        [[ "$tool" == "$1" ]] && printf '%s\n' "$msg"
+    done <<<"$CPF_MISE_DRIFT"
+    return 0
+}
+
+if [[ -n "$POLICY_ERROR" ]]; then
+    add_finding broken "${POLICY_FILE#"$PROJECT_ROOT"/}" "$POLICY_ERROR" \
+        "fix the file; bash .cpf/runtime/lib/cpf-policy.sh validate names the errors"
+fi
 check_shellcheck
-policy_has prettier && check_node prettier
-policy_has markdownlint && check_node markdownlint-cli2
+policy_has prettier && check_node prettier prettier
+policy_has markdownlint && check_node markdownlint-cli2 markdownlint
 check_mise_toolchain
 scan_ci
 MISE_STATUS="$_CPF_MISE_STATE"
+# tool SEP version, for mise pins that are not installed.
+MISE_PENDING="$(awk -v sep="$SEP" 'NF { print $1 sep $2 }' <<<"$CPF_MISE_MISSING")"
 
 COUNT=0
 BROKEN=0
@@ -535,7 +752,7 @@ else
     case "$MISE_STATUS" in
         on) echo "  mise: $MISE_CONFIG_NAME" ;;
         missing) echo "  mise: $MISE_CONFIG_NAME present, mise not installed" ;;
-        untrusted) echo "  mise: $MISE_CONFIG_NAME not trusted (mise trust $MISE_CONFIG_PATH)" ;;
+        untrusted | failed) echo "  mise: $MISE_CONFIG_NAME, $CPF_MISE_ERROR" ;;
     esac
     while IFS="$SEP" read -r tool status source pinned running; do
         [[ -n "$tool" ]] || continue
@@ -556,7 +773,7 @@ fi
 if [[ "$MODE" == check && "$COUNT" -gt 0 ]]; then
     if [[ "$BROKEN" -gt 0 ]]; then
         echo "" >&2
-        echo "pins: $BROKEN broken pin(s): a declared pin is not honored" >&2
+        echo "pins: $BROKEN broken pin(s): a declared pin is not honored, or a linter has no copy" >&2
         exit 1
     fi
     if [[ "$SEVERITY" == error ]]; then

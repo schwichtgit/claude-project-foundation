@@ -106,7 +106,7 @@ else
     fail "bogus severity not rejected: $ERR_OUT"
 fi
 
-# INFRA-025: on_missing_runner enum tightened to ["warn","skip"]
+# on_missing_runner is ["fail","warn","skip"], default fail
 BOGUS_RUN="$(write_policy bogus-runner '{
   "hooks": {
     "verify-quality": {
@@ -123,7 +123,7 @@ else
     fail "INFRA-025: bogus on_missing_runner not rejected: $ERR_OUT"
 fi
 
-# "fail" is no longer accepted (INFRA-025 narrowed the enum)
+# "fail" is the default: a configured tool that cannot be found blocks.
 FAIL_RUN="$(write_policy fail-runner '{
   "hooks": {
     "verify-quality": {
@@ -133,11 +133,11 @@ FAIL_RUN="$(write_policy fail-runner '{
     }
   }
 }')"
-ERR_OUT="$(cpf_validate_policy "$FAIL_RUN" 2>&1 || true)"
-if grep -q 'verify-quality: invalid on_missing_runner "fail"' <<<"$ERR_OUT"; then
-    pass "INFRA-025: \"fail\" rejected (enum narrowed to warn|skip)"
+if cpf_validate_policy "$FAIL_RUN" >/dev/null 2>&1; then
+    pass "on_missing_runner=\"fail\" accepted"
 else
-    fail "INFRA-025: \"fail\" should be rejected: $ERR_OUT"
+    fail "on_missing_runner=\"fail\" rejected"
+    cpf_validate_policy "$FAIL_RUN" || true
 fi
 
 WARN_RUN="$(write_policy warn-runner '{
@@ -395,6 +395,106 @@ if grep -q 'must be an object' <<<"$ERR_OUT"; then
     pass "non-object root rejected"
 else
     fail "non-object root not rejected: $ERR_OUT"
+fi
+
+# --- 7: the validator, the schema and the runtime agree. The cases are
+# generated from the schema, so a key or value added to one of them only
+# fails here.
+echo ""
+echo "=== validator, schema and runtime agree ==="
+
+SCHEMA="$REPO_ROOT/.claude-plugin/lib/cpf-policy.schema.json"
+RUNTIME="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime"
+CASES="$WORKDIR/cases.ndjson"
+jq -c '
+    # Good and bad values of one schema property.
+    def good($p):
+        if $p.enum then $p.enum[] elif $p.type == "boolean" then (true, false)
+        elif $p.type == "array" then ([], ["**/*.md"]) else "text" end;
+    def bad($p):
+        (if $p.enum then "zzz" else empty end),
+        (if $p.type == "boolean" then "true" elif $p.type == "array" then ("text", [1]) else (1, null) end),
+        (if ($p.minLength // 0) > 0 then "" else empty end);
+    def base: {hooks: {h: {severity: "error"}}};
+    def case($ok; $name; $doc): {ok: $ok, name: $name, doc: $doc};
+    . as $s | $s["$defs"].hook as $hook |
+    ( $hook.properties | to_entries[] | .key as $k | .value as $p
+      | case(true; "hooks.*.\($k) accepts"; good($p) as $v | base | .hooks.h[$k] = $v
+             | if $v == "custom" then .hooks.h.custom_command = "true" else . end),
+        case(false; "hooks.*.\($k) rejects"; bad($p) as $v | base | .hooks.h[$k] = $v) ),
+    ( $hook.required[] as $k | case(false; "hooks.*.\($k) is required"; base | del(.hooks.h[$k])) ),
+    ( $s.properties | to_entries[] | select(.value.properties) | .key as $sec
+      | case(true; "\($sec) may be empty"; base + {($sec): {}}),
+        case(false; "\($sec) must be an object"; base + {($sec): "text"}),
+        case(false; "\($sec) rejects an unknown key"; base + {($sec): {zzz: 1}}),
+        ( .value.properties | to_entries[] | .key as $k | .value as $p
+          | case(true; "\($sec).\($k) accepts"; good($p) as $v | base + {($sec): {($k): $v}}),
+            case(false; "\($sec).\($k) rejects"; bad($p) as $v | base + {($sec): {($k): $v}}) ) ),
+    ( $s.properties | to_entries[] | select(.value.type == "string") | .key as $k
+      | case(true; "\($k) accepts"; base + {($k): "text"}),
+        case(false; "\($k) rejects"; base + {($k): 1}) ),
+    ( "/abs", "../up", "a/../b", "a..b" | case(false; "node.root rejects"; . as $v | base + {node: {root: $v}}) ),
+    case(true; "node.root accepts"; base + {node: {root: "apps/web.v2"}}),
+    case(false; "unknown top-level key"; base + {zzz: {}}),
+    case(false; "unknown hook key"; base | .hooks.h.zzz = 1),
+    case(false; "hook that is not an object"; {hooks: {h: "text"}}),
+    case(true; "note among the hooks"; base | .hooks._comment = "text"),
+    case(false; "custom without a command"; base | .hooks.h.orchestrator = "custom")
+' "$SCHEMA" >"$CASES"
+
+BAD_CASES=0
+N_CASES=0
+while IFS= read -r line; do
+    N_CASES=$((N_CASES + 1))
+    jq -c .doc <<<"$line" >"$WORKDIR/case.json"
+    WANT="$(jq -r .ok <<<"$line")"
+    GOT=true
+    cpf_validate_policy "$WORKDIR/case.json" >/dev/null 2>&1 || GOT=false
+    if [[ "$GOT" != "$WANT" ]]; then
+        BAD_CASES=$((BAD_CASES + 1))
+        echo "  schema says $WANT, validator says $GOT: $(jq -c '[.name, .doc]' <<<"$line")"
+    fi
+done <"$CASES"
+if [[ "$BAD_CASES" -eq 0 && "$N_CASES" -gt 60 ]]; then
+    pass "validator and schema agree on $N_CASES generated policies"
+else
+    fail "validator and schema differ on $BAD_CASES of $N_CASES policies"
+fi
+
+# test_failures is the owner's opt-out; the policy that uses it is valid.
+OPT_OUT="$(write_policy opt-out '{"hooks": {"verify-quality": {"severity": "error", "test_failures": "warn"}}}')"
+if cpf_validate_policy "$OPT_OUT" >/dev/null 2>&1; then
+    pass "test_failures \"warn\" validates"
+else
+    fail "test_failures \"warn\" rejected"
+fi
+if [[ "$(jq -r '."$defs".hook.properties.on_missing_runner.default' "$SCHEMA")" == fail ]]; then
+    pass "on_missing_runner defaults to fail"
+else
+    fail "on_missing_runner default in the schema"
+fi
+
+# Keys the shell code reads: `.pins.x`, `.node.x`, `.toolchain.x` in jq
+# programs, and the field argument of cpf_policy_get / cpf_policy_list.
+READ_KEYS="$({
+    find "$RUNTIME" -name '*.sh' -exec grep -hoE '\.(pins|node|toolchain)\.[a-z_]+' {} + | sed 's/^\.//'
+    grep -rhoE 'cpf_policy_(get|list) ("\$[a-z]+"|[a-z-]+) [a-z_]+' "$RUNTIME" "$REPO_ROOT/.claude-plugin/hooks" \
+        "$REPO_ROOT/.claude-plugin/lib" | awk '{ print "hooks." $3 }'
+} | grep -v 'node\.\(js\|exe\)$' | sort -u)"
+SCHEMA_KEYS="$(jq -r '
+    (.properties | to_entries[] | select(.value.properties) | .key as $s | .value.properties | keys[] | "\($s).\(.)"),
+    (."$defs".hook.properties | keys[] | "hooks.\(.)")' "$SCHEMA" | sort -u)"
+if [[ -n "$READ_KEYS" && "$READ_KEYS" == "$SCHEMA_KEYS" ]]; then
+    pass "the runtime reads exactly the keys the schema has"
+else
+    fail "keys differ (< read, > schema): $(diff <(echo "$READ_KEYS") <(echo "$SCHEMA_KEYS") || true)"
+fi
+
+# A policy the validator cannot process is an error, not valid.
+if cpf_validate_policy "$(write_policy arr '{"hooks": {"prettier": ["**/*.md"]}}')" >/dev/null 2>&1; then
+    fail "a hook that is an array validates"
+else
+    pass "a hook that is an array is rejected"
 fi
 
 echo ""

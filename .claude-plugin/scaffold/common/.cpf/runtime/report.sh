@@ -8,8 +8,9 @@
 #   report.sh text   [<report.json>]   one line per gate
 #
 # The report defaults to the git dir's cpf-verify-report.json, where
-# verify.sh writes it unless given --report. A missing report renders a
-# one-line notice and exits 0: rendering never decides a verdict.
+# verify.sh writes it unless given --report. A missing, truncated, or
+# otherwise unusable report renders a one-line notice and exits 0:
+# rendering never decides a verdict.
 
 set -euo pipefail
 
@@ -20,43 +21,76 @@ if [[ -z "$REPORT" ]]; then
     REPORT="${gd:+$gd/}cpf-verify-report.json"
 fi
 
+case "$FORMAT" in
+    github | junit | text) ;;
+    *)
+        echo "usage: report.sh github|junit|text [<report.json>]" >&2
+        exit 2
+        ;;
+esac
+
 if ! command -v jq >/dev/null 2>&1; then
     echo "cpf report: jq not found" >&2
     exit 0
 fi
 
-if [[ ! -s "$REPORT" ]]; then
+# notice <Markdown line> <stderr line>: what to render without a report.
+notice() {
     case "$FORMAT" in
-        github) printf '### cpf checks\n\nNo report found (%s).\n' "$REPORT" ;;
+        github) printf '### cpf checks\n\n%s\n' "$1" ;;
         junit) printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites/>\n' ;;
-        *) echo "cpf report: no report at $REPORT" >&2 ;;
+        text) echo "cpf report: $2" >&2 ;;
     esac
     exit 0
+}
+
+if [[ ! -s "$REPORT" ]]; then
+    notice "No report found ($REPORT)." "no report at $REPORT"
 fi
 
-case "$FORMAT" in
-    github)
-        jq -r '
+# One JSON object with a list of gate objects; verify.sh killed while
+# writing (a timeout, a full disk) can leave less.
+if ! jq -e -s 'length == 1 and (.[0] | type == "object"
+        and (.boundary | type) == "string" and (.verdict | type) == "string"
+        and (.gates | type) == "array" and ([.gates[] | type] | all(. == "object")))' \
+    "$REPORT" >/dev/null 2>&1; then
+    notice "No usable report ($REPORT is not a complete cpf report)." \
+        "no usable report at $REPORT (not a complete cpf report)"
+fi
+
+# Titles, tool names, and tool output are data. In Markdown they are
+# escaped, and a detail gets a code fence longer than any run of backticks
+# in it; in XML the characters XML 1.0 forbids are dropped.
+render() {
+    case "$FORMAT" in
+        github)
+            jq -r '
+          def line: tostring | gsub("[\r\n]+"; " ");
+          def html: line | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+          def md: html | gsub("(?<c>[\\\\`*_|\\[\\]~])"; "\\\(.c)");
+          def fence: ([scan("`+") | length] | max // 0) as $n
+            | "`" * ([3, $n + 1] | max);
           def mark: {"pass": "pass", "fail": "**FAIL**", "warn": "warn",
-                     "skipped": "skipped"}[.] // .;
+                     "skipped": "skipped"}[.] // md;
           def secs: (. / 1000 * 10 | round / 10 | tostring) + " s";
-          "### cpf checks (\(.boundary)): \(.verdict | mark)",
+          "### cpf checks (\(.boundary | md)): \(.verdict | mark)",
           "",
-          "Runtime \(.runtime_version), \(.duration_ms | secs), \(.failed) failed, \(.warnings) warnings.",
+          "Runtime \(.runtime_version | md), \(.duration_ms | secs), \(.failed) failed, \(.warnings) warnings.",
           "",
           "| Gate | Result | Time | Files | Tool source |",
           "| --- | --- | --- | --- | --- |",
-          (.gates[] | "| \(.title) | \(.verdict | mark) | \(.duration_ms | secs) | \(.files // "-") | \(.tool_source // "-") |"),
-          (.gates[] | select(.detail != null) |
-            "", "<details><summary>\(.title): \(.verdict)</summary>", "",
-            "```text", .detail, "```", "", "</details>")
+          (.gates[] | "| \(.title | md) | \(.verdict | mark) | \(.duration_ms | secs) | \(.files // "-" | md) | \(.tool_source // "-" | md) |"),
+          (.gates[] | select(.detail != null) | (.detail | tostring) as $d |
+            "", "<details><summary>\(.title | html): \(.verdict | html)</summary>", "",
+            "\($d | fence)text", $d, ($d | fence), "", "</details>")
         ' "$REPORT"
-        ;;
-    junit)
-        jq -r '
-          # XML 1.0 forbids most control characters; tool output can
-          # carry them (colour codes), so drop them before escaping.
-          def x: tostring | gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f]"; "") | @html;
+            ;;
+        junit)
+            jq -r '
+          # XML 1.0 forbids most control characters, U+FFFE, and U+FFFF;
+          # tool output can carry them (colour codes), so drop them
+          # before escaping.
+          def x: tostring | gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]"; "") | @html;
           def secs: (. / 1000 | tostring);
           "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
           "<testsuites>",
@@ -76,13 +110,18 @@ case "$FORMAT" in
           "  </testsuite>",
           "</testsuites>"
         ' "$REPORT"
-        ;;
-    text)
-        jq -r '"cpf checks (\(.boundary)): \(.verdict)",
+            ;;
+        text)
+            jq -r '"cpf checks (\(.boundary)): \(.verdict)",
           (.gates[] | "  \(.verdict)\t\(.duration_ms) ms\t\(.title)")' "$REPORT"
-        ;;
-    *)
-        echo "usage: report.sh github|junit|text [<report.json>]" >&2
-        exit 2
-        ;;
-esac
+            ;;
+    esac
+}
+
+# Rendered whole before it is printed: a field of the wrong type gives the
+# notice, not half a table.
+if ! out="$(render 2>/dev/null)"; then
+    notice "No usable report ($REPORT has fields cpf cannot render)." \
+        "no usable report at $REPORT (fields cpf cannot render)"
+fi
+printf '%s\n' "$out"

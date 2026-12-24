@@ -138,34 +138,32 @@ for v in "TOKEN=\"\$GITHUB_TOKEN\"" "$kw: \"\${DB_PASSWORD}\""; do
 done
 
 echo ""
-echo "=== YAML check skips when PyYAML is unavailable ==="
+echo "=== YAML that cannot be checked (no PyYAML) fails ==="
 R="$(new_repo yaml)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"
 printf 'key: value\n' >"$R/config.yml"
 (cd "$R" && git add pyproject.toml config.yml)
 run_hook "$R"
-if [[ "$LAST_RC" -eq 0 ]] && ! grep -q 'LINT FAIL' <<<"$LAST_OUT"; then
-    pass "python3 without PyYAML: YAML files are not failed"
+if [[ "$LAST_RC" -ne 0 ]] \
+    && grep -q 'FAIL: YAML syntax: no python with PyYAML; 1 YAML file(s) not checked' <<<"$LAST_OUT" \
+    && grep -q 'install it: pyyaml' <<<"$LAST_OUT"; then
+    pass "python3 without PyYAML: the unchecked YAML fails, with the ways out"
 else
-    fail "YAML failed without PyYAML (rc=$LAST_RC): $LAST_OUT"
-fi
-if grep -q 'WARN: 1 YAML file(s) not checked: no python with PyYAML' <<<"$LAST_OUT"; then
-    pass "the unchecked YAML is reported once, not skipped silently"
-else
-    fail "no warning for unchecked YAML: $LAST_OUT"
+    fail "unchecked YAML (rc=$LAST_RC): $LAST_OUT"
 fi
 mkdir -p "$R/.venv/bin"
 cat >"$R/.venv/bin/python" <<'MOCK'
 #!/bin/bash
 if [[ "${1:-}" == "-c" && "$2" == "import yaml" ]]; then exit 0; fi
-grep -q 'BAD' && { echo "  YAML error: bad" >&2; exit 1; }
-exit 0
+shift 2
+! grep -H 'BAD' "$@"
 MOCK
 chmod +x "$R/.venv/bin/python"
 printf 'key: BAD\n' >"$R/config.yml"
 (cd "$R" && git add config.yml)
 run_hook "$R"
-if [[ "$LAST_RC" -ne 0 ]] && grep -q 'LINT FAIL: config.yml' <<<"$LAST_OUT"; then
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'FAIL: YAML syntax' <<<"$LAST_OUT" \
+    && grep -q 'config.yml' <<<"$LAST_OUT"; then
     pass "venv python with PyYAML is preferred and catches invalid YAML"
 else
     fail "invalid YAML not caught via venv python (rc=$LAST_RC): $LAST_OUT"
@@ -186,8 +184,8 @@ printf 'x = 1\n' >"$R/app.py"
 (cd "$R" && git add pyproject.toml app.py)
 : >"$WORKDIR/ruff.log"
 run_hook "$R" CPF_TEST_LOG="$WORKDIR/ruff.log"
-if grep -q '^venv-ruff check app.py' "$WORKDIR/ruff.log" \
-    && grep -q '^venv-ruff format --check app.py' "$WORKDIR/ruff.log" \
+if grep -q '^venv-ruff check --force-exclude app.py' "$WORKDIR/ruff.log" \
+    && grep -q '^venv-ruff format --check --force-exclude app.py' "$WORKDIR/ruff.log" \
     && ! grep -q 'PATH-ruff' "$WORKDIR/ruff.log"; then
     pass ".venv/bin/ruff runs check and format --check; PATH ruff unused"
 else
@@ -198,10 +196,14 @@ R="$(new_repo ruff-uv)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"
 printf 'version = 1\n' >"$R/uv.lock"
 printf 'x = 1\n' >"$R/app.py"
+# No .venv: a project whose toolchain sync is its own command (here one
+# that creates no .venv) and has synced, so the toolchain is current.
+printf '{"hooks": {}, "toolchain": {"sync_command": "true"}}\n' >"$R/.cpf/policy.json"
+(cd "$R" && PATH="$BIN:$PATH" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
 (cd "$R" && git add pyproject.toml uv.lock app.py)
 : >"$WORKDIR/ruff.log"
 run_hook "$R" CPF_TEST_LOG="$WORKDIR/ruff.log"
-if grep -qE '^uv run --frozen --project .*/ruff-uv ruff check app.py' "$WORKDIR/ruff.log" \
+if grep -qE '^uv run --frozen --project .*/ruff-uv ruff check --force-exclude app.py' "$WORKDIR/ruff.log" \
     && ! grep -q 'PATH-ruff' "$WORKDIR/ruff.log"; then
     pass "no .venv: ruff runs via uv run --frozen (lock untouched)"
 else
@@ -248,6 +250,65 @@ if [[ "$rc" -eq 0 && -x "$HOOKS_DIR/pre-commit" && -x "$HOOKS_DIR/commit-msg" ]]
     pass "hooks installed into the repository's hooks dir from a worktree"
 else
     fail "install-hooks.sh in a worktree (rc=$rc, hooks dir $HOOKS_DIR)"
+fi
+
+echo ""
+echo "=== the hook applies the shared name and content rules ==="
+# The rules themselves are tested in test-hooks.sh.
+R="$(new_repo shared)"
+staged() {
+    git -C "$R" rm -rq --cached . >/dev/null 2>&1
+    mkdir -p "$R/$(dirname "$1")"
+    printf '%s\n' "$2" >"$R/$1"
+    git -C "$R" add -f -- "$1"
+    run_hook "$R"
+}
+for f in .aws/config sub/.aws/config gcloud-prod.json server.pem .env.production; do
+    staged "$f" "x"
+    if [[ "$LAST_RC" -ne 0 ]] && grep -qF "Forbidden file: $f" <<<"$LAST_OUT"; then
+        pass "forbidden name: $f"
+    else
+        fail "name not blocked: $f: $LAST_OUT"
+    fi
+done
+staged .env.production.example "KEY="
+if ! grep -q 'Forbidden' <<<"$LAST_OUT"; then
+    pass ".env.production.example is a template"
+else
+    fail ".env.production.example blocked"
+fi
+staged key.txt "-----BEGIN RSA PRIV""ATE KEY-----"
+if grep -q 'SECRET: private key in key.txt' <<<"$LAST_OUT"; then
+    pass "private key header blocked"
+else
+    fail "private key header: $LAST_OUT"
+fi
+staged conf.json "{\"$kw\": \"hunter2hunter2\"}"
+if grep -q 'SECRET: Possible credential assignment in conf.json' <<<"$LAST_OUT"; then
+    pass "quoted JSON key blocked"
+else
+    fail "quoted JSON key: $LAST_OUT"
+fi
+staged ui.ts "const $kw = \"Password is required\";"
+if ! grep -q 'SECRET' <<<"$LAST_OUT"; then
+    pass "text for people is no credential"
+else
+    fail "UI text blocked: $LAST_OUT"
+fi
+printf 'gr\374n k=AKI%s\n' "AABCDEFGHIJKLMNOP" >"$R/latin1.txt"
+git -C "$R" add latin1.txt
+run_hook "$R"
+if grep -q 'SECRET: AWS key pattern in latin1.txt' <<<"$LAST_OUT"; then
+    pass "a key after an invalid UTF-8 byte is found"
+else
+    fail "key after an invalid UTF-8 byte: $LAST_OUT"
+fi
+rm "$R/.cpf/runtime/lib/cpf-secrets.sh"
+run_hook "$R"
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'cpf-secrets.sh is missing' <<<"$LAST_OUT"; then
+    pass "a runtime without the rules fails the commit"
+else
+    fail "a runtime without the rules (rc=$LAST_RC): $LAST_OUT"
 fi
 
 echo ""

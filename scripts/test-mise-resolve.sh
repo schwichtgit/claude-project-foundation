@@ -11,7 +11,9 @@ source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 # config but no mise there is one warning and today's resolution. A POSIX
 # sh fake mise stands in for the real one (CI has none): it logs
 # "<cwd>|<args>|<MISE_IGNORED_CONFIG_PATHS>|<MISE_CEILING_PATHS>" and
-# answers from a fixture directory.
+# answers from a fixture directory. Its messages, exit codes and JSON are
+# copied from mise 2026.12.15; when a real mise is installed, the last
+# section runs the main cases against it in throwaway directories.
 
 REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
@@ -39,6 +41,9 @@ if PATH="/usr/bin:/bin:$PATH" "$SHELLCHECK" -x "$RUNTIME_SRC/lib/cpf-mise.sh" \
 else
     fail "shellcheck findings in the mise code"
 fi
+
+# For the last section, before PATH is replaced.
+REAL_MISE="$(_cpf_test_real_bin mise || true)"
 
 # A PATH with only what the runtime needs: no real mise, shellcheck,
 # node, curl, or task.
@@ -85,9 +90,20 @@ cat >"$MISEBIN/mise" <<'SH'
 #!/bin/sh
 printf '%s|%s|%s|%s\n' "$(pwd -P)" "$*" "${MISE_IGNORED_CONFIG_PATHS:-}" "${MISE_CEILING_PATHS:-}" >>"$FAKE_MISE_LOG"
 fix="$FAKE_MISE_DIR"
+version() { echo "mise ERROR Version: 2026.12.15 linux-x64 (2026-12-21)" >&2; }
+# untrusted: the config mise names (default ./mise.toml).
 if [ -f "$fix/untrusted" ]; then
-    echo "mise ERROR Config files in $(pwd -P)/mise.toml are not trusted." >&2
-    echo "Trust them with \`mise trust\`." >&2
+    cfg="$(cat "$fix/untrusted")"
+    [ -n "$cfg" ] || cfg="$(pwd -P)/mise.toml"
+    echo "mise ERROR error parsing config file: $cfg" >&2
+    echo "mise ERROR Config files in $cfg are not trusted." >&2
+    echo "Trust them with \`mise trust\`. See https://mise.jdx.dev/cli/trust.html for more information." >&2
+    version
+    exit 1
+fi
+# <command>-fail: that command fails with the file's text on stderr.
+if [ -f "$fix/$1-fail" ]; then
+    cat "$fix/$1-fail" >&2
     exit 1
 fi
 case "$1" in
@@ -96,20 +112,40 @@ case "$1" in
             cat "$fix/which/$2"
             exit 0
         fi
-        echo "mise ERROR $2 is not a mise bin" >&2
+        echo "mise ERROR $2 is not a mise bin. Perhaps you need to install it first." >&2
+        version
         exit 1
         ;;
     bin-paths)
-        echo "mise WARN  missing: something@1.0.0" >&2
+        [ -f "$fix/unresolved" ] && echo "mise WARN  Failed to resolve tool version list for $(cat "$fix/unresolved")" >&2
         [ -f "$fix/bin-paths" ] && cat "$fix/bin-paths"
         exit 0
         ;;
     ls)
-        if [ -f "$fix/ls-fail" ]; then
-            echo "mise ERROR cannot list" >&2
-            exit 1
+        if [ "$*" != "ls --current --json" ]; then
+            echo "fake mise: unexpected ls flags: $*" >&2
+            exit 3
         fi
-        if [ -f "$fix/ls.json" ]; then cat "$fix/ls.json"; else echo '{}'; fi
+        if [ -f "$fix/ls.json" ]; then
+            cat "$fix/ls.json"
+            exit 0
+        fi
+        # Every plain `tool = "version"` of the root configs, installed.
+        set --
+        for f in .mise.toml mise.toml; do [ -f "$f" ] && set -- "$@" "$f"; done
+        [ $# -gt 0 ] || { echo '{}'; exit 0; }
+        awk -v root="$(pwd -P)" '
+            FNR == 1 { t = 0 }
+            /^\[/ { t = ($0 ~ /^\[tools\]/); next }
+            t && /=/ {
+                i = index($0, "=")
+                k = substr($0, 1, i - 1); gsub(/[ "]/, "", k)
+                v = substr($0, i + 1); gsub(/[ "]/, "", v)
+                if (k in seen) next
+                seen[k] = 1
+                printf "%s\"%s\": [{\"version\": \"%s\", \"requested_version\": \"%s\", \"installed\": true, \"active\": true, \"source\": {\"type\": \"mise.toml\", \"path\": \"%s/%s\"}}]", (n++ ? "," : "{"), k, v, v, root, FILENAME
+            }
+            END { print (n ? "}" : "{}") }' "$@"
         exit 0
         ;;
 esac
@@ -155,10 +191,15 @@ node_pkg() {
     [[ -f "$H/package-lock.json" ]] || echo '{"lockfileVersion": 3, "packages": {}}' >"$H/package-lock.json"
     tmp="$(mktemp)"
     jq --arg p "$pkg" --arg v "$v" '.devDependencies[$p] = $v' "$H/package.json" >"$tmp" && mv "$tmp" "$H/package.json"
-    jq --arg p "node_modules/$pkg" --arg v "$v" '.packages[$p] = {version: $v}' "$H/package-lock.json" >"$tmp" && mv "$tmp" "$H/package-lock.json"
+    jq --arg p "node_modules/$pkg" --arg v "$v" --arg n "$pkg" \
+        '.packages[$p] = {version: $v} | .packages[""].devDependencies[$n] = $v' \
+        "$H/package-lock.json" >"$tmp" && mv "$tmp" "$H/package-lock.json"
     mkdir -p "$H/node_modules/$pkg"
     echo "{\"version\": \"$v\"}" >"$H/node_modules/$pkg/package.json"
     logging_tool "$H/node_modules/.bin/$pkg" "$WORK/p$N/$pkg.log" "$v"
+    # As npm ci leaves it: its hidden lockfile, so the toolchain-stamp gate
+    # finds a current install.
+    cp "$H/package-lock.json" "$H/node_modules/.package-lock.json"
 }
 
 # drop_policy <hook>...: remove linters the case does not install.
@@ -309,6 +350,7 @@ rm -f "$BIN/prettier"
 # --- 3. mise answers shellcheck: used, the cpf download is not attempted;
 #        calls run from the project root with the isolation env.
 new_host
+drop_policy prettier markdownlint
 rm -rf "$CPF_TOOLS_CACHE"
 : >"$WORK/curl.log"
 : >"$WORK/path-shellcheck.log"
@@ -491,41 +533,368 @@ else
     fail "mise which first line: rc=$RC; $OUT"
 fi
 
-# --- 7. Untrusted config: one message naming mise trust; no answers.
+# --- 7. mise refuses: the pins are unknown, so every boundary fails with one
+#        line, the record has it, and no PATH tool runs. Before, an
+#        untrusted config or a failed bin-paths passed with the PATH go.
+gate_line() { # <report>: the toolchain gate's verdict and detail
+    jq -r '.verdict + "|" + (.gates[] | select(.id == "toolchain") | .verdict + "|" + .detail)' "$1" 2>/dev/null
+}
+# refused <label> <text the one FAIL line must have>
+refused() {
+    local label="$1" want="$2" b args rec="$WORK/p$N/refused.json"
+    for b in agent git ci; do
+        args=(--boundary "$b" --report "$rec")
+        [[ "$b" == git ]] && args+=(--staged)
+        : >"$WORK/path-shellcheck.log"
+        : >"$rec"
+        RC=0
+        OUT="$(cd "$H" && CLAUDE_PROJECT_DIR="$H" with_mise bash .cpf/runtime/verify.sh "${args[@]}" 2>&1)" || RC=$?
+        if [[ "$RC" -eq 2 && "$(count_lines "$OUT" "FAIL: ")" -eq 1 && "$(count_lines "$OUT" "$want")" -eq 1 ]] \
+            && [[ ! -s "$WORK/path-shellcheck.log" && ! -s "$WORK/p$N/go.log" ]] \
+            && [[ "$(gate_line "$rec")" == "fail|fail|"*"$want"* ]]; then
+            pass "$label: $b boundary fails with one line, in the record, no PATH tool run"
+        else
+            fail "$label at $b: rc=$RC; record $(gate_line "$rec"); $OUT"
+        fi
+    done
+}
 new_host
-node_pkg prettier 3.3.3
-node_pkg markdownlint-cli2 0.14.0
-printf '[tools]\nshellcheck = "0.11.0"\nnode = "22.11.0"\n' >"$H/mise.toml"
+drop_policy prettier markdownlint
+tmp="$(mktemp)"
+jq '.hooks["verify-quality"].orchestrator = "none"' "$H/.cpf/policy.json" >"$tmp" && mv "$tmp" "$H/.cpf/policy.json"
+printf '[tools]\ngo = "1.23.4"\n' >"$H/mise.toml"
+printf 'module example.com/m\n\ngo 1.23\n' >"$H/go.mod"
+printf 'package main\n\nfunc main() {}\n' >"$H/main.go"
 git -C "$H" add -A
+# The other go, on PATH. go_stub <path> <log>
+go_stub() {
+    mkdir -p "$(dirname "$1")"
+    cat >"$1" <<SH
+#!/bin/sh
+echo "go \$*" >>"$2"
+[ "\$1" = list ] && echo example.com/m
+exit 0
+SH
+    chmod +x "$1"
+}
+go_stub "$BIN/go" "$WORK/p$N/go.log"
+go_stub "$BIN/gofmt" "$WORK/p$N/go.log"
+
 : >"$MDIR/untrusted"
-: >"$WORK/path-shellcheck.log"
-with_mise verify_err agent
-TRUST="run: mise trust $H/mise.toml"
-if [[ "$(count_lines "$ERR" "$TRUST")" -eq 1 ]]; then
-    pass "untrusted: exactly one line naming mise trust <path>"
-else
-    fail "untrusted: $(count_lines "$ERR" "$TRUST") lines; $ERR"
-fi
-if [[ "$RC" -eq 0 && -s "$WORK/path-shellcheck.log" ]]; then
-    pass "untrusted: treated as no answer (PATH shellcheck, gate not failed by mise)"
-else
-    fail "untrusted: rc=$RC; $ERR"
-fi
+refused "untrusted config" "run: mise trust $H/mise.toml"
+: >"$MLOG"
+with_mise verify agent
 if [[ "$(wc -l <"$MLOG" | tr -d ' ')" -eq 1 ]]; then
     pass "untrusted: mise is not asked again after it refused"
 else
     fail "untrusted: $(wc -l <"$MLOG") mise calls"
 fi
 J="$(with_mise pins_json)"
-if [[ "$(tool_row "$J" shellcheck)" == unpinned\|* ]] \
-    && has_finding "$J" unpinned 'mise does not trust' \
+if [[ "$(tool_row "$J" go)" == "broken|mise (mise.toml)|1.23.4|unknown" ]] \
+    && has_finding "$J" broken '^mise: mise does not trust' \
     && [[ "$(jq -r '.mise.status' <<<"$J")" == untrusted ]] \
-    && jq -e '[.findings[].fix] | any(test("mise trust "))' <<<"$J" >/dev/null; then
-    pass "pins.sh: untrusted config reports unpinned with the mise trust fix"
+    && jq -e --arg f "mise trust $H/mise.toml" '[.findings[] | select(.subject == "mise") | .fix] == [$f]' <<<"$J" >/dev/null; then
+    pass "pins.sh: an untrusted config is broken, fix mise trust <path>"
 else
-    fail "pins.sh untrusted: $(jq -c '.findings' <<<"$J")"
+    fail "pins.sh untrusted: $(jq -c '.tools, .findings' <<<"$J")"
 fi
-rm -f "$MDIR/untrusted"
+with_mise pins_check
+if [[ "$RC" -eq 1 ]]; then
+    pass "pins.sh check fails on an untrusted config"
+else
+    fail "pins check untrusted: rc=$RC"
+fi
+# mise names the file: with two configs it need not be the first one.
+printf '%s\n' "$H/.config/mise.toml" >"$MDIR/untrusted"
+refused "untrusted second config" "run: mise trust $H/.config/mise.toml"
+rm -f "${MDIR:?}/untrusted"
+
+printf 'mise WARN  something else\nmise ERROR mise version 2099.1.1 is required\n' >"$MDIR/bin-paths-fail"
+refused "mise bin-paths fails" "mise bin-paths failed (rc=1): mise ERROR mise version 2099.1.1 is required"
+J="$(with_mise pins_json)"
+if has_finding "$J" broken '^mise: mise bin-paths failed' && [[ "$(jq -r '.mise.status' <<<"$J")" == failed ]]; then
+    pass "pins.sh: a failed bin-paths is broken"
+else
+    fail "pins.sh bin-paths: $(jq -c '.mise, .findings' <<<"$J")"
+fi
+echo "mise ERROR cannot list" >"$MDIR/ls-fail"
+refused "bin-paths and ls both fail" "mise bin-paths failed"
+rm -f "${MDIR:?}/bin-paths-fail"
+refused "mise ls fails" "mise ls --current --json failed (rc=1): mise ERROR cannot list"
+rm -f "${MDIR:?}/ls-fail"
+printf 'not json\n' >"$MDIR/ls.json"
+refused "mise ls output unreadable" "gave output cpf cannot read"
+: >"$MDIR/ls.json"
+refused "mise ls prints nothing" "gave output cpf cannot read"
+rm -f "${MDIR:?}/ls.json"
+# Control: the same project passes when mise answers, with mise's go.
+go_stub "$WORK/p$N/installs/go/bin/go" "$WORK/p$N/mise-go.log"
+logging_tool "$WORK/p$N/installs/go/bin/gofmt" "$WORK/p$N/mise-gofmt.log" "x"
+printf '%s\n' "$WORK/p$N/installs/go/bin" >"$MDIR/bin-paths"
+with_mise verify agent
+if [[ "$RC" -eq 0 && ! -s "$WORK/p$N/go.log" ]] && grep -q '^go test' "$WORK/p$N/mise-go.log"; then
+    pass "control: with mise answering, the walk runs mise's go and passes"
+else
+    fail "control: rc=$RC; $OUT"
+fi
+
+# --- 7b. Overrides that are not committed: mise applies them, so the pin is
+#         not what runs. One line naming the override.
+drift_case() { # <label> <ls.json entry for go> <regex>
+    printf '{"go": [%s]}\n' "$2" >"$MDIR/ls.json"
+    with_mise verify ci
+    if [[ "$RC" -eq 2 && "$(count_lines "$OUT" "FAIL: go")" -eq 1 ]] && grep -qE "$3" <<<"$OUT"; then
+        pass "$1: fails, naming the override"
+    else
+        fail "$1: rc=$RC; $OUT"
+    fi
+    J="$(with_mise pins_json)"
+    if jq -e --arg r "$3" '[.findings[] | select(.kind == "broken") | "FAIL: \(.subject): \(.message)"] | any(test($r))' <<<"$J" >/dev/null; then
+        pass "$1: broken in pins.sh"
+    else
+        fail "$1 in pins.sh: $(jq -c '.findings' <<<"$J")"
+    fi
+}
+ROOT_P="$(cd -P "$H" && pwd -P)"
+drift_case "mise.local.toml" \
+    "{\"version\": \"1.22.0\", \"installed\": true, \"source\": {\"type\": \"mise.toml\", \"path\": \"$ROOT_P/mise.local.toml\"}}" \
+    'FAIL: go: mise.toml pins 1.23.4 but mise resolves 1.22.0 \(from mise.local.toml\)'
+drift_case "mise.ci.toml (MISE_ENV)" \
+    "{\"version\": \"1.22.0\", \"installed\": true, \"source\": {\"type\": \"mise.toml\", \"path\": \"$ROOT_P/mise.ci.toml\"}}" \
+    'FAIL: go: mise.toml pins 1.23.4 but mise resolves 1.22.0 \(from mise.ci.toml\)'
+drift_case "MISE_GO_VERSION" \
+    '{"version": "1.22.0", "installed": false, "source": {"type": "environment", "key": "MISE_GO_VERSION", "value": "1.22.0"}}' \
+    "FAIL: go: mise.toml pins 1.23.4 but mise resolves 1.22.0 \\(from [$]MISE_GO_VERSION\\)"
+# A partial version accepts any match of the project itself, not an override
+# to another line.
+printf '[tools]\ngo = "1.23"\n' >"$H/mise.toml"
+drift_case "partial version, overridden" \
+    "{\"version\": \"1.22.0\", \"installed\": true, \"source\": {\"type\": \"mise.toml\", \"path\": \"$ROOT_P/mise.local.toml\"}}" \
+    'FAIL: go: mise.toml pins 1.23 but mise resolves 1.22.0 \(from mise.local.toml\)'
+printf '{"go": [{"version": "1.23.9", "installed": true, "source": {"path": "%s"}}], "ripgrep": [{"version": "14.0.0", "installed": false, "source": {"path": "%s"}}]}\n' \
+    "$ROOT_P/mise.local.toml" "$ROOT_P/mise.local.toml" >"$MDIR/ls.json"
+with_mise verify ci
+if [[ "$RC" -eq 0 ]]; then
+    pass "override within the partial version, and a missing tool only mise.local.toml declares: not a failure"
+else
+    fail "harmless mise.local.toml: rc=$RC; $OUT"
+fi
+printf '[tools]\ngo = "1.23.4"\n' >"$H/mise.toml"
+# mise lists nothing for the tool: disabled, or not in its registry.
+echo '{}' >"$MDIR/ls.json"
+with_mise verify ci
+if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: go: mise.toml declares it but mise does not resolve it here (check disable_tools' <<<"$OUT"; then
+    pass "a declared tool mise does not list fails"
+else
+    fail "unlisted tool: rc=$RC; $OUT"
+fi
+echo "go: [$ROOT_P/mise.toml] go@1.23.4: go not found in mise tool registry" >"$MDIR/unresolved"
+with_mise verify ci
+if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: go: mise.toml declares it but mise cannot resolve it: .*not found in mise tool registry' <<<"$OUT"; then
+    pass "a tool mise cannot resolve fails with mise's reason"
+else
+    fail "unresolved tool: rc=$RC; $OUT"
+fi
+rm -f "${MDIR:?}/unresolved"
+printf '[tools]\ngo = { version = "1.23.4", os = ["plan9"] }\n' >"$H/mise.toml"
+with_mise verify ci
+J="$(with_mise pins_json)"
+if [[ "$RC" -eq 0 && "$(tool_row "$J" go)" == "excluded|mise (mise.toml)|1.23.4|none" ]] \
+    && ! has_finding "$J" broken '^go'; then
+    pass "a tool its own os list excludes here is not a failure"
+else
+    fail "os-restricted tool: rc=$RC; $(tool_row "$J" go); $OUT"
+fi
+rm -f "${MDIR:?}/ls.json" "${BIN:?}/go" "${BIN:?}/gofmt"
+
+# --- 7c. Every project config mise reads, in mise's order. Each case is its
+#         own directory, so nothing has to be removed in between.
+cfg_host() { # <config>...: a project with only these configs
+    N=$((N + 1))
+    H="$WORK/p$N/project"
+    MDIR="$WORK/p$N/mise-fixture"
+    MLOG="$WORK/p$N/mise.log"
+    mkdir -p "$H/.cpf" "$MDIR/which"
+    : >"$MLOG"
+    cp -R "$RUNTIME_SRC" "$H/.cpf/runtime"
+    echo '{"hooks": {}}' >"$H/.cpf/policy.json"
+    git -C "$H" init -q
+    ROOT_P="$(cd -P "$H" && pwd -P)"
+    local f
+    for f in "$@"; do
+        mkdir -p "$(dirname "$H/$f")"
+        printf '[tools]\nzig = "0.13.0"\n' >"$H/$f"
+    done
+}
+ALL=".mise.toml mise.toml mise/config.toml mise/conf.d/z/mise.toml mise/conf.d/b.toml mise/conf.d/a.toml .mise/config.toml .mise/conf.d/x.toml .config/mise.toml .config/mise/mise.toml .config/mise/config.toml .config/mise/conf.d/x.toml"
+for f in $ALL; do
+    cfg_host "$f"
+    printf '{"zig": [{"version": "0.13.0", "installed": false, "source": {"type": "mise.toml", "path": "%s"}}]}\n' "$ROOT_P/$f" >"$MDIR/ls.json"
+    without_mise verify_err ci
+    W_RC="$RC"
+    with_mise verify ci
+    if [[ "$W_RC" -eq 0 && "$(count_lines "$ERR" "$f present but mise not found; tools from PATH")" -eq 1 ]] \
+        && [[ "$RC" -eq 2 ]] && grep -qF "FAIL: zig 0.13.0 is pinned in $f but not installed; run: mise install" <<<"$OUT"; then
+        pass "$f: detected; a missing tool in it fails"
+    else
+        fail "$f: rc=$W_RC/$RC; $ERR; $OUT"
+    fi
+done
+cfg_host mise.local.toml .mise.local.toml mise.ci.toml .config/mise.local.toml mise/mise.toml \
+    .mise/mise.toml mise/conf.d/.hidden.toml mise/conf.d/x.local.toml
+with_mise verify ci
+if [[ "$RC" -eq 0 && ! -s "$MLOG" ]]; then
+    pass "only local, per-environment, hidden or unread files: no mise config, mise not called"
+else
+    fail "local-only configs: rc=$RC; $(cat "$MLOG")"
+fi
+# shellcheck disable=SC2086  # one word per config
+cfg_host $ALL
+GOT="$(CPF_PROJECT_ROOT="$H" bash -c 'source "$1/lib/cpf-mise.sh"; cpf_mise_configs | tr "\n" " "' _ "$RUNTIME_SRC")"
+if [[ "$GOT" == "$ALL " ]]; then
+    pass "cpf_mise_configs: mise's precedence, highest first"
+else
+    fail "precedence: $GOT"
+fi
+# Both root files: a missing tool declared only in the second one.
+cfg_host
+printf '[tools]\ngo = "1.23.4"\n' >"$H/.mise.toml"
+printf '[tools]\ngo = "1.22.0"\nzig = "0.13.0"\n' >"$H/mise.toml"
+printf '{"go": [{"version": "1.23.4", "installed": true, "source": {"path": "%s/.mise.toml"}}], "zig": [{"version": "0.13.0", "installed": false, "source": {"path": "%s/mise.toml"}}]}\n' "$ROOT_P" "$ROOT_P" >"$MDIR/ls.json"
+with_mise verify ci
+J="$(with_mise pins_json)"
+if [[ "$RC" -eq 2 && "$(count_lines "$OUT" "FAIL:")" -eq 1 ]] \
+    && grep -q 'FAIL: zig 0.13.0 is pinned in mise.toml but not installed' <<<"$OUT" \
+    && [[ "$(tool_row "$J" go)" == "pinned|mise (.mise.toml)|1.23.4|1.23.4" && "$(tool_row "$J" zig)" == broken\|* ]]; then
+    pass "mise.toml and .mise.toml: both count, .mise.toml wins, the missing tool of the other fails"
+else
+    fail "two configs: rc=$RC; $(jq -c .tools <<<"$J"); $OUT"
+fi
+# The lockfile belongs to the config that declares the tool.
+GOT=""
+for pair in ".mise.toml mise.lock" "mise/config.toml mise/mise.lock" ".mise/config.toml .mise/mise.lock" \
+    ".config/mise.toml .config/mise.lock" ".config/mise/mise.toml .config/mise/mise.lock" \
+    ".config/mise/config.toml .config/mise/mise.lock" ".config/mise/conf.d/a.toml .config/mise/mise.lock"; do
+    f="${pair% *}" l="${pair#* }"
+    cfg_host "$f"
+    printf '[tools]\ngo = "1.23"\n' >"$H/$f"
+    printf '[[tools.go]]\nversion = "1.23.4"\n' >"$H/$l"
+    # Never read by mise 2026.12.
+    printf '[[tools.go]]\nversion = "9.9.9"\n' >"$H/.mise.lock"
+    GOT+="$(CPF_PROJECT_ROOT="$H" bash -c 'source "$1/lib/cpf-mise.sh"; cpf_mise_pin go; printf "%s=%s " "$CPF_MISE_PIN_SOURCE" "$CPF_MISE_PIN"; [[ "$(cpf_mise_lock_file)" == "$CPF_PROJECT_ROOT/$2" ]] || echo "lock_file differs "' _ "$RUNTIME_SRC" "$l")"
+done
+if [[ "$GOT" == "mise.lock=1.23.4 mise/mise.lock=1.23.4 .mise/mise.lock=1.23.4 .config/mise.lock=1.23.4 .config/mise/mise.lock=1.23.4 .config/mise/mise.lock=1.23.4 .config/mise/mise.lock=1.23.4 " ]]; then
+    pass "each config's lockfile: beside it, above conf.d; .mise.lock is not read"
+else
+    fail "lockfiles: $GOT"
+fi
+
+# --- 7d. Python tools the mise config pins: mise's copy, at every boundary.
+new_host
+drop_policy prettier markdownlint
+printf '[tools]\n"pipx:ruff" = "0.6.0"\n' >"$H/mise.toml"
+printf '[project]\nname = "x"\n' >"$H/pyproject.toml"
+printf 'x=1\n' >"$H/app.py"
+git -C "$H" add -A
+cat >"$WORK/p$N/ruff" <<SH
+#!/bin/sh
+echo "\$*" >>"$WORK/p$N/ruff.log"
+echo "app.py: bad"
+exit 1
+SH
+chmod +x "$WORK/p$N/ruff"
+mise_answers ruff "$WORK/p$N/ruff"
+verify_staged() {
+    RC=0
+    OUT="$(cd "$H" && CLAUDE_PROJECT_DIR="$H" bash .cpf/runtime/verify.sh --boundary git --staged 2>&1)" || RC=$?
+}
+: >"$MLOG"
+with_mise verify_staged
+if [[ "$RC" -eq 2 ]] && grep -q 'app.py: bad' <<<"$OUT" && grep -q '^check .*app.py' "$WORK/p$N/ruff.log" \
+    && [[ "$(grep -c '|which ruff|' "$MLOG")" -eq 1 ]]; then
+    pass "git boundary: a staged .py file is linted with mise's ruff (mise asked once)"
+else
+    fail "mise ruff at git: rc=$RC; $OUT"
+fi
+# mise wins over a .venv copy; without mise .venv is used.
+logging_tool "$H/.venv/bin/ruff" "$WORK/p$N/venv-ruff.log" "0.1.0"
+with_mise verify_staged
+if [[ "$RC" -eq 2 && ! -s "$WORK/p$N/venv-ruff.log" ]]; then
+    pass "mise's ruff wins over .venv/bin/ruff when the project pins it with mise"
+else
+    fail "ruff precedence: rc=$RC; $OUT"
+fi
+rm -f "${MDIR:?}/which/ruff"
+GOT="$(CPF_PROJECT_ROOT="$H" FAKE_MISE_LOG="$MLOG" FAKE_MISE_DIR="$MDIR" PATH="$MISEBIN:$BIN" bash -c '
+    source "$1/lib/cpf-tools.sh"
+    cpf_python_tool "$CPF_PROJECT_ROOT" ruff && echo "found ${CPF_TOOL_CMD[*]}"
+    echo "$CPF_TOOL_PIN_ERROR"' _ "$RUNTIME_SRC")"
+if [[ "$GOT" == "mise.toml pins ruff 0.6.0 but mise has no install of it (mise install)" ]]; then
+    pass "mise's ruff not installed: a broken pin, .venv is not a stand-in"
+else
+    fail "ruff not installed: $GOT"
+fi
+without_mise verify_staged
+if [[ "$RC" -eq 0 && -s "$WORK/p$N/venv-ruff.log" ]]; then
+    pass "no mise on this machine: ruff comes from .venv"
+else
+    fail "ruff without mise: rc=$RC; $OUT"
+fi
+
+cfg_host
+printf '[tools]\nruff = "0.6.0"\n"pipx:black[jupyter]" = "24.1.0"\n"pipx:mypy" = "1.11.0"\npytest = "8.3.0"\n' >"$H/mise.toml"
+for t in ruff black mypy pytest; do
+    logging_tool "$WORK/p$N/installs/$t" "$WORK/p$N/$t.log" "x"
+    mise_answers "$t" "$WORK/p$N/installs/$t"
+done
+GOT="$(CPF_PROJECT_ROOT="$H" FAKE_MISE_LOG="$MLOG" FAKE_MISE_DIR="$MDIR" PATH="$MISEBIN:$BIN" bash -c '
+    source "$1/lib/cpf-tools.sh"
+    for t in ruff black mypy pytest; do cpf_python_tool "$CPF_PROJECT_ROOT" "$t" && printf "%s " "${CPF_TOOL_CMD[*]##*/}"; done' _ "$RUNTIME_SRC")"
+if [[ "$GOT" == "ruff black mypy pytest " ]]; then
+    pass "ruff, black, mypy and pytest resolve through mise when declared there"
+else
+    fail "python tools through mise: '$GOT'"
+fi
+
+# --- 7e. The formatter hook never formats with a PATH copy of a tool the
+#         project pins with mise.
+new_host
+for t in gofmt shfmt; do logging_tool "$WORK/p$N/pathbin/$t" "$WORK/p$N/$t.log" "x"; done
+printf '[tools]\ngo = "1.23.4"\n' >"$H/mise.toml"
+printf 'package main\n' >"$H/main.go"
+fmt_file() { # <mise dir> <file>
+    ERR="$(cd "$H" && CLAUDE_PROJECT_DIR="$H" FAKE_MISE_LOG="$MLOG" FAKE_MISE_DIR="$MDIR" PATH="$1:$WORK/p$N/pathbin:$BIN" \
+        bash -c 'source "$1/_formatter-dispatch.sh"; format_file "$2"' _ "$REPO_ROOT/.claude-plugin/hooks" "$H/$2" 2>&1)" || true
+}
+fmt_file "$MISEBIN" main.go
+if [[ ! -s "$WORK/p$N/gofmt.log" ]] && grep -q 'go is pinned with mise but its copy is not available' <<<"$ERR"; then
+    pass "formatter: gofmt from PATH is not used for a mise-pinned go that is not installed"
+else
+    fail "formatter not installed: $ERR"
+fi
+: >"$MDIR/untrusted"
+fmt_file "$MISEBIN" main.go
+if [[ ! -s "$WORK/p$N/gofmt.log" ]] && grep -q "run: mise trust " <<<"$ERR"; then
+    pass "formatter: a pinned tool is not taken from PATH while the config is not trusted"
+else
+    fail "formatter untrusted: $ERR"
+fi
+rm -f "${MDIR:?}/untrusted"
+fmt_file "$MISEBIN" scripts/run.sh
+fmt_file "$WORK/none" main.go
+if [[ -s "$WORK/p$N/shfmt.log" && -s "$WORK/p$N/gofmt.log" ]]; then
+    pass "formatter: a tool mise does not pin, and a machine without mise, still format from PATH"
+else
+    fail "formatter PATH: $ERR"
+fi
+logging_tool "$WORK/p$N/installs/go/bin/gofmt" "$WORK/p$N/mise-gofmt.log" "x"
+printf '%s\n' "$WORK/p$N/installs/go/bin" >"$MDIR/bin-paths"
+fmt_file "$MISEBIN" main.go
+if [[ -s "$WORK/p$N/mise-gofmt.log" ]]; then
+    pass "formatter: mise's gofmt formats"
+else
+    fail "formatter mise gofmt: $ERR"
+fi
 
 # --- 8. pins.sh pin sources.
 # 8a. mise.toml pins prettier (npm: backend), no package.json.
@@ -546,6 +915,26 @@ if [[ "$RC" -eq 0 && -s "$WORK/p$N/mise-prettier.log" ]] && ! grep -q 'prettier 
 else
     fail "verify mise prettier: rc=$RC; $OUT"
 fi
+# mise's npm backend installs into <data dir>/installs/npm-prettier/<v>/
+# node_modules/.bin: mise's copy, unlike the project's own node_modules.
+logging_tool "$WORK/p$N/data/installs/npm-prettier/3.3.3/node_modules/.bin/prettier" "$WORK/p$N/npm-prettier.log" "3.3.3"
+mise_answers prettier "$WORK/p$N/data/installs/npm-prettier/3.3.3/node_modules/.bin/prettier"
+with_mise verify ci
+J="$(with_mise pins_json)"
+if [[ "$RC" -eq 0 && -s "$WORK/p$N/npm-prettier.log" && "$(tool_row "$J" prettier)" == "pinned|mise (mise.toml)|3.3.3|3.3.3" ]]; then
+    pass "a real npm backend path (.../node_modules/.bin/prettier) is mise's copy"
+else
+    fail "npm backend path: rc=$RC; $(tool_row "$J" prettier); $OUT"
+fi
+logging_tool "$H/node_modules/.bin/prettier" "$WORK/p$N/stray-prettier.log" "3.0.0"
+with_mise verify ci
+if [[ "$RC" -eq 0 && ! -s "$WORK/p$N/stray-prettier.log" ]]; then
+    pass "a stray node_modules copy package.json does not declare loses to the mise pin"
+else
+    fail "stray node_modules: rc=$RC; $OUT"
+fi
+rm -f "${H:?}/node_modules/.bin/prettier"
+mise_answers prettier "$WORK/p$N/installs/prettier/bin/prettier"
 # 8b. mise.lock's version wins over a fuzzy mise.toml value.
 printf '[tools]\n"npm:prettier" = "3"\n' >"$H/mise.toml"
 printf '[[tools."npm:prettier"]]\nversion = "3.3.3"\nbackend = "npm:prettier"\n' >"$H/mise.lock"
@@ -619,16 +1008,16 @@ J="$(with_mise pins_json)"
 if has_finding "$J" broken '^mise:go: mise.toml pins go 1.23.4 but it is not installed' \
     && [[ "$(jq -c '.mise.pending' <<<"$J")" == '[{"tool":"go","version":"1.23.4"}]' ]] \
     && jq -e '[.findings[] | select(.subject == "mise:go") | .fix] == ["mise install"]' <<<"$J" >/dev/null \
-    && grep -q '|ls --local --json|' "$MLOG"; then
+    && grep -q '|ls --current --json|' "$MLOG"; then
     pass "pins.sh: pending mise installs are reported with the fix mise install"
 else
     fail "pending: $(jq -c '.mise, .findings' <<<"$J")"
 fi
 # 8i. A failed listing is reported, never "nothing pending".
 rm -f "$MDIR/ls.json"
-: >"$MDIR/ls-fail"
+echo "mise ERROR cannot list" >"$MDIR/ls-fail"
 J="$(with_mise pins_json)"
-if has_finding "$J" broken '^mise: mise ls --local failed.*cannot list'; then
+if has_finding "$J" broken '^mise: mise ls --current --json failed.*cannot list'; then
     pass "pins.sh: a failed mise listing is reported as such"
 else
     fail "failed listing: $(jq -c '.findings' <<<"$J")"
@@ -652,6 +1041,7 @@ fi
 
 # --- 9. Project checks get mise bin-paths first on PATH (task orchestrator).
 new_host
+drop_policy prettier markdownlint
 tmp="$(mktemp)"
 jq '.hooks["verify-quality"] = {orchestrator: "task", severity: "error"}' "$H/.cpf/policy.json" >"$tmp" \
     && mv "$tmp" "$H/.cpf/policy.json"
@@ -727,8 +1117,8 @@ printf '{"go": [{"version": "1.23.4", "installed": true}]}\n' >"$MDIR/ls.json"
 git -C "$H" add -A
 RC=0
 OUT="$(cd "$H" && CLAUDE_PROJECT_DIR="$H" with_mise bash .cpf/runtime/verify.sh --boundary git --staged 2>&1)" || RC=$?
-if [[ "$RC" -eq 2 ]] && grep -q 'gofmt: main.go is not formatted' <<<"$OUT" \
-    && grep -q '^gofmt -l main.go' "$WORK/p$N/go.log"; then
+if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: gofmt' <<<"$OUT" \
+    && grep -q '^gofmt .*main.go' "$WORK/p$N/go.log"; then
     pass "git boundary: staged Go file checked with mise's gofmt (from bin-paths)"
 else
     fail "git gofmt via mise: rc=$RC; $OUT"
@@ -738,8 +1128,11 @@ if [[ "$(head -n 1 "$WORK/p$N/go-path.log")" == "$GODIR:"* ]]; then
 else
     fail "staged PATH: $(head -n 1 "$WORK/p$N/go-path.log")"
 fi
-# Without a mise config the same project never reaches mise's gofmt.
-rm -f "$H/mise.toml"
+# Without a mise config the same project never reaches mise's gofmt (this
+# machine has no go; that is not what the case is about).
+rm -f "${H:?}/mise.toml"
+tmp="$(mktemp)"
+jq '.hooks["verify-quality"].on_missing_runner = "skip"' "$H/.cpf/policy.json" >"$tmp" && mv "$tmp" "$H/.cpf/policy.json"
 : >"$WORK/p$N/go.log"
 : >"$MLOG"
 git -C "$H" add -A
@@ -819,7 +1212,7 @@ printf '[tools]\nshfmt = "3.10.0"\ntask = "latest"\n' >"$H/mise.toml"
 printf '{"shfmt": [{"version": "3.9.0", "installed": true}], "task": [{"version": "3.40.1", "installed": true}]}\n' >"$MDIR/ls.json"
 J="$(with_mise pins_json)"
 if [[ "$(tool_row "$J" shfmt)" == "broken|mise (mise.toml)|3.10.0|3.9.0" ]] \
-    && has_finding "$J" broken '^shfmt: pinned 3.10.0 \(mise.toml\) but mise resolves 3.9.0' \
+    && has_finding "$J" broken '^shfmt: mise.toml pins 3.10.0 but mise resolves 3.9.0' \
     && [[ "$(tool_row "$J" task)" == "unpinned|mise||3.40.1" ]]; then
     pass "pins.sh: toolchain drift is broken; \"latest\" is unpinned with the resolved version"
 else
@@ -901,6 +1294,52 @@ if [[ "$GOT" == "$WANT" ]]; then
 else
     fail "TOML subset: got '$GOT'"
 fi
+# More TOML: dotted keys, sub-tables of a tool, extras, multi-line values
+# that look like sections, CRLF.
+cat >"$H/mise.toml" <<'TOML'
+tools.zig = "0.13.0"
+[tasks.x]
+run = """
+[tools]
+fake1 = "1.0.0"
+"""
+deps = [
+  "a=b",
+]
+[tools] # comment
+node.version = "22.11.0"
+"pipx:black[jupyter]" = "24.1.0"
+deno = [ { version = "2.0.0", os = ["linux"] } ]
+"ubi:x/shfmt" = { os = ["linux"], version = "3.10.0" }
+# commented = "1.0.0"
+[tools.rust]
+version = "1.83.0"
+components = "clippy"
+[tools.rust.install_env]
+fake2 = "1.0.0"
+[tools.bun]
+os = [
+  "linux",
+]
+version = "1.1.0"
+TOML
+GOT="$(CPF_PROJECT_ROOT="$H" bash -c '
+    source "$1/lib/cpf-mise.sh"; _cpf_mise_decls
+    while IFS="$_CPF_MISE_SEP" read -r f k v o; do printf "%s=%s/%s " "$k" "$v" "$o"; done <<<"$_CPF_MISE_DECLS"
+    cpf_mise_toml_version black' _ "$RUNTIME_SRC")"
+WANT="zig=0.13.0/0 node=22.11.0/0 pipx:black[jupyter]=24.1.0/0 deno=2.0.0/1 ubi:x/shfmt=3.10.0/1 rust=1.83.0/0 bun=1.1.0/1 24.1.0"
+if [[ "$GOT" == "$WANT" ]]; then
+    pass "TOML subset: dotted keys, extras, os lists, multi-line strings and arrays"
+else
+    fail "TOML subset 2: '$GOT'"
+fi
+printf '[tools]\r\ngo = "1.23.4"\r\n' >"$H/mise.toml"
+if [[ "$(CPF_PROJECT_ROOT="$H" bash -c 'source "$1/lib/cpf-mise.sh"; cpf_mise_toml_version go' _ "$RUNTIME_SRC")" == 1.23.4 ]]; then
+    pass "TOML subset: CRLF file"
+else
+    fail "TOML subset: CRLF"
+fi
+
 if [[ ! -s "$MLOG" ]]; then
     pass "reading the mise config never calls mise"
 else
@@ -949,6 +1388,121 @@ if grep -q "^mise-gofmt .*main.go" "$WORK/p$N/gofmt.log" 2>/dev/null; then
     pass "post-edit formats with mise's gofmt"
 else
     fail "post-edit gofmt: $(cat "$WORK/p$N/gofmt.log" 2>/dev/null)"
+fi
+
+# --- 13. The real mise, when this machine has one: the messages, exit codes
+#         and JSON the fake above imitates. Offline (tools are linked, not
+#         installed); its data, state, config and cache are throwaway
+#         directories, so no user trust or config changes.
+if [[ -n "$REAL_MISE" ]]; then
+    REAL="$WORK/real"
+    mkdir -p "$REAL/bin" "$REAL/tool/bin" "$REAL/none"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_MISE" >"$REAL/bin/mise"
+    chmod +x "$REAL/bin/mise"
+    logging_tool "$REAL/tool/bin/shfmt" "$REAL/shfmt.log" "v3.10.0"
+    # shellcheck disable=SC2120  # used through with_real
+    with_real() {
+        env -u MISE_ENV -u MISE_TRUSTED_CONFIG_PATHS -u MISE_YES -u CI \
+            MISE_DATA_DIR="$REAL/data" MISE_STATE_DIR="$REAL/state" \
+            MISE_CONFIG_DIR="$REAL/config" MISE_CACHE_DIR="$REAL/cache" MISE_OFFLINE=1 \
+            PATH="$REAL/bin:$BIN" "$@"
+    }
+    # real_verify <dir> [env assignment...] -> $OUT, $RC
+    real_verify() {
+        local d="$1"
+        shift
+        RC=0
+        OUT="$(cd "$d" && with_real env CLAUDE_PROJECT_DIR="$d" "$@" bash .cpf/runtime/verify.sh --boundary ci 2>&1)" || RC=$?
+    }
+    real_expect() { # <label> <rc> <fixed text, or "-">
+        if [[ "$RC" -eq "$2" ]] && { [[ "$3" == - ]] || grep -qF -- "$3" <<<"$OUT"; }; then
+            pass "real mise: $1"
+        else
+            fail "real mise: $1: rc=$RC; $OUT"
+        fi
+    }
+    with_real mise link shfmt@3.10.0 "$REAL/tool" >/dev/null 2>&1 || true
+
+    cfg_host
+    printf '[tools]\nshfmt = "3.10.0"\n' >"$H/mise.toml"
+    real_verify "$H"
+    real_expect "plain config, tool installed: passes (no trust needed)" 0 -
+    GOT="$(CPF_PROJECT_ROOT="$H" with_real bash -c 'source "$1/lib/cpf-tools.sh"; cpf_mise_path_prefix; cpf_mise_which shfmt; [[ "$(command -v shfmt)" == "$CPF_MISE_PATH" ]] && echo "${CPF_MISE_PATH#"$MISE_DATA_DIR"/}"' _ "$RUNTIME_SRC")"
+    if [[ "$GOT" == installs/shfmt/3.10.0/bin/shfmt ]]; then
+        pass "real mise: bin-paths and which agree on the installed copy"
+    else
+        fail "real mise: resolution: $GOT"
+    fi
+    printf '[tools]\nshfmt = "3.9.0"\n' >"$H/mise.toml"
+    real_verify "$H"
+    real_expect "missing tool fails" 2 "FAIL: shfmt 3.9.0 is pinned in mise.toml but not installed; run: mise install"
+    printf '[tools]\nnonesuch-tool = "1.0.0"\n' >"$H/mise.toml"
+    real_verify "$H"
+    real_expect "a tool that is not in the registry fails" 2 "FAIL: nonesuch-tool: mise.toml declares it but mise cannot resolve it"
+
+    printf '[tools]\nshfmt = "3.10.0"\n' >"$H/mise.toml"
+    real_verify "$H" MISE_SHFMT_VERSION=3.8.0
+    # shellcheck disable=SC2016  # a literal $NAME in the message
+    real_expect "MISE_SHFMT_VERSION override fails" 2 'FAIL: shfmt: mise.toml pins 3.10.0 but mise resolves 3.8.0 (from $MISE_SHFMT_VERSION)'
+    real_verify "$H" MISE_DISABLE_TOOLS=shfmt
+    real_expect "a disabled tool fails" 2 "FAIL: shfmt: mise.toml declares it but mise does not resolve it here"
+    printf '[tools]\nshfmt = "3.8.0"\n' >"$H/mise.local.toml"
+    real_verify "$H"
+    real_expect "mise.local.toml override fails" 2 "but mise resolves 3.8.0 (from mise.local.toml)"
+
+    # Both root files; the missing tool is in the second one.
+    cfg_host
+    printf '[tools]\nshfmt = "3.10.0"\n' >"$H/.mise.toml"
+    printf '[tools]\nshfmt = "3.8.0"\njq = "1.7.1"\n' >"$H/mise.toml"
+    real_verify "$H"
+    real_expect "both root files: only the second one's missing tool fails" 2 "FAIL: jq 1.7.1 is pinned in mise.toml but not installed"
+    if [[ "$(count_lines "$OUT" "FAIL: ")" -eq 1 ]]; then
+        pass "real mise: .mise.toml wins over mise.toml"
+    else
+        fail "real mise: two configs: $OUT"
+    fi
+
+    # A config with [env] needs trust.
+    cfg_host
+    printf '[env]\nA = "{{ cwd }}"\n\n[tools]\nshfmt = "3.10.0"\n' >"$H/mise.toml"
+    real_verify "$H"
+    real_expect "untrusted config fails, naming mise trust <path>" 2 "FAIL: mise does not trust $ROOT_P/mise.toml; run: mise trust $ROOT_P/mise.toml"
+    with_real mise trust "$H/mise.toml" >/dev/null 2>&1 || true
+    real_verify "$H"
+    real_expect "the named command fixes it" 0 -
+    # A worktree nested in that checkout, with another config of its own.
+    git -C "$H" add -A
+    git -C "$H" -c commit.gpgsign=false commit -qm "chore: fixture"
+    git -C "$H" worktree add -q "$H/.claude/worktrees/wt" -b wt >/dev/null 2>&1
+    WT="$H/.claude/worktrees/wt"
+    real_verify "$WT"
+    real_expect "nested worktree of a trusted checkout: trusted" 0 -
+    printf '[tools]\nshfmt = "3.9.0"\n' >"$WT/mise.toml"
+    real_verify "$WT"
+    real_expect "nested worktree: its own config counts, not the checkout's" 2 "FAIL: shfmt 3.9.0 is pinned in mise.toml but not installed"
+    if [[ "$(count_lines "$OUT" "FAIL: ")" -eq 1 ]]; then
+        pass "real mise: nested worktree: nothing from the outer checkout"
+    else
+        fail "real mise: nested worktree: $OUT"
+    fi
+
+    cfg_host
+    printf 'min_version = "2099.1.1"\n[tools]\nshfmt = "3.10.0"\n' >"$H/mise.toml"
+    real_verify "$H"
+    real_expect "a config mise refuses fails with mise's message" 2 "FAIL: mise bin-paths failed (rc=1): mise ERROR mise version 2099.1.1 is required"
+
+    # The config names and their order.
+    # shellcheck disable=SC2086  # one word per config
+    cfg_host $ALL
+    GOT="$(cd "$H" && MISE_CEILING_PATHS="$(dirname "$ROOT_P")" with_real mise config ls --json </dev/null 2>/dev/null \
+        | jq -r --arg r "$ROOT_P/" '.[].path | ltrimstr($r)' | tr '\n' ' ')"
+    if [[ "$GOT" == "$ALL " ]]; then
+        pass "real mise: reads exactly cpf's config list, in the same order"
+    else
+        fail "real mise: config list: $GOT"
+    fi
+else
+    echo "SKIP: no real mise on this machine; the fake covers the same cases"
 fi
 
 echo ""

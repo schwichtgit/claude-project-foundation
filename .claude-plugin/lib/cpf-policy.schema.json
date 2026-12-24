@@ -18,6 +18,11 @@
     "hooks": {
       "type": "object",
       "description": "Map of hook name to hook stanza. Hook names are free-form strings matching the name used by cpf_policy_get / cpf_policy_list callers.",
+      "patternProperties": {
+        "^_": {
+          "description": "Free-form notes. Ignored."
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/hook"
       }
@@ -43,7 +48,25 @@
         "root": {
           "type": "string",
           "default": ".",
-          "description": "Project-relative directory holding package.json, package-lock.json, and node_modules, for monorepos whose tooling lives in a subdirectory such as frontend/. Never absolute, never outside the project."
+          "minLength": 1,
+          "not": { "pattern": "^/|\\.\\." },
+          "description": "Project-relative directory holding package.json, the lockfile (npm, pnpm, yarn or bun), and node_modules, for monorepos whose tooling lives in a subdirectory such as frontend/. Never absolute, never with \"..\"."
+        }
+      }
+    },
+    "toolchain": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pinned toolchain sync (.cpf/runtime/pins.sh status|ensure|wait). The agent and git boundaries stop with one line when the installed toolchain no longer matches the pins; ensure syncs it. Optional.",
+      "properties": {
+        "sync_command": {
+          "type": "string",
+          "description": "Shell command (run with sh -c at the checkout root) that installs the pinned toolchain. Replaces the default steps that apply: mise install --locked (a mise config and mise on PATH; --locked with a mise.lock), npm ci --prefix <node root> (package-lock.json), uv sync --frozen (uv.lock). Part of the known-content fingerprint: a changed command is new content and never runs automatically."
+        },
+        "sync_on_switch": {
+          "type": "boolean",
+          "default": false,
+          "description": "false: a branch switch, pull, or finished rebase that changes the pins reports the command. true: it also syncs, when the new pin content already synced in some worktree of the repository (known content); new content is always only reported."
         }
       }
     }
@@ -101,9 +124,9 @@
         },
         "on_missing_runner": {
           "type": "string",
-          "enum": ["warn", "skip"],
-          "default": "warn",
-          "description": "Behavior when no per-service runner can be resolved for a tool (neither $dir/.venv/bin/<tool> nor `uv run --project $dir <tool>` is available). Default is warn. INFRA-025: applies to the verify-quality legacy walker's Python branch; per-service opt-out via [tool.cpf.hooks] skip in pyproject.toml is logged as SKIP regardless of this field."
+          "enum": ["fail", "warn", "skip"],
+          "default": "fail",
+          "description": "Behavior when no per-service runner can be resolved for a tool (no copy pinned by the project's mise config, no $dir/.venv/bin/<tool>, and no `uv run --project $dir <tool>`). fail (default) blocks the gate, warn reports it, skip ignores it. INFRA-025: applies to the verify-quality legacy walker's Python branch; per-service opt-out via [tool.cpf.hooks] skip in pyproject.toml is logged as SKIP regardless of this field."
         },
         "on_missing_tests": {
           "type": "string",

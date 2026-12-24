@@ -1,16 +1,20 @@
 #!/bin/bash
+# cpf-managed-hook
 set -euo pipefail
 
 # Git pre-commit hook.
 # Checks staged files for forbidden files, secrets, and lint issues.
 
-STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM)
-
-if [[ -z "$STAGED_FILES" ]]; then
-    exit 0
+# A pre-commit hook another tool installed first was kept by
+# install-hooks.sh as pre-commit.cpf-chained: it runs first, and its
+# failure fails the commit as it did before.
+if [[ -x "$0.cpf-chained" ]]; then
+    "$0.cpf-chained" "$@" || exit $?
 fi
 
 # --- Block commits to protected branches ---
+# First, before the staged files: a commit that only deletes or renames
+# files is a commit too.
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 if [[ "$CURRENT_BRANCH" == "main" || "$CURRENT_BRANCH" == "master" ]]; then
     if [[ "${CPF_ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
@@ -26,99 +30,94 @@ fi
 
 ERRORS=0
 
+# --- List the staged files ---
+# Added, copied, modified, or of a changed type. --no-renames: a renamed
+# file counts as added, so its new name and content are scanned. -z: names
+# come as they are (spaces, glob characters, newlines, non-ASCII), without
+# git's quoting. Each record is ":<modes and object ids> <status>", then
+# the name.
+STAGED_LIST="$(mktemp "${TMPDIR:-/tmp}/cpf-staged.XXXXXX")"
+trap 'rm -f "${STAGED_LIST:?}"' EXIT
+if ! git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff \
+    --diff-filter=ACMT >"$STAGED_LIST"; then
+    echo "ERROR: git cannot list the staged files; nothing was checked." >&2
+    exit 1
+fi
+if [[ ! -s "$STAGED_LIST" ]]; then
+    exit 0
+fi
+
+# The name and content rules are in the cpf checks runtime, shared with the
+# Claude Code protect-files hook. Without the runtime the commit fails
+# below, with the reason.
+SECRET_RULES="$(git rev-parse --show-toplevel)/.cpf/runtime/lib/cpf-secrets.sh"
+if [[ -f "$SECRET_RULES" ]]; then
+    # shellcheck source=../../runtime/lib/cpf-secrets.sh
+    # shellcheck disable=SC1091
+    source "$SECRET_RULES"
+elif [[ -d "$(git rev-parse --show-toplevel)/.cpf/runtime" ]]; then
+    # The hook is shared by every worktree; this branch has an older runtime.
+    BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
+    echo "Pre-commit: .cpf/runtime/lib/cpf-secrets.sh is missing; staged files cannot be scanned for secrets." >&2
+    echo "  This branch has an older cpf checks runtime. Rebase onto the default branch: git rebase $BASE" >&2
+    echo "  or upgrade it: /cpf:specforge upgrade" >&2
+    echo "  To commit without checks: git commit --no-verify" >&2
+    exit 1
+else
+    cpf_secret_forbidden_name() { return 1; }
+    cpf_secret_scan() { return 1; }
+fi
+
 # --- Check for forbidden files ---
 check_forbidden_files() {
-    local file="$1"
-    local basename
-    basename=$(basename "$file")
-
-    case "$basename" in
-        # Committed templates, not secrets. Must precede the .env.* block.
-        .env.sample|.env.example|.env.template|.env.dist) ;;
-        .env|.env.*) return 1 ;;
-        id_rsa*|id_ed25519*|id_ecdsa*|authorized_keys|known_hosts) return 1 ;;
-        *.pem|*.key|*.crt|*.p12|*.pfx|*.keystore) return 1 ;;
-        credentials.json|service-account*.json|aws-credentials) return 1 ;;
-    esac
-
-    if grep -qE '/(\.ssh|\.gnupg|\.aws|\.gcloud)/' <<<"$file"; then
-        return 1
-    fi
-
-    return 0
+    ! cpf_secret_forbidden_name "$1" >/dev/null
 }
 
 # --- Check for secrets in staged content ---
 check_for_secrets() {
-    local file="$1"
-    local content
-    content=$(git show ":$file" 2>/dev/null || echo "")
-
-    if [[ -z "$content" ]]; then
-        return 0
-    fi
-
-    # AWS keys
-    if grep -qE 'AKIA[0-9A-Z]{16}' <<<"$content"; then
-        echo "  SECRET: AWS key pattern in $file" >&2
-        return 1
-    fi
-
-    # OpenAI keys
-    if grep -qE 'sk-[a-zA-Z0-9]{48}' <<<"$content"; then
-        echo "  SECRET: OpenAI key pattern in $file" >&2
-        return 1
-    fi
-
-    # GitHub tokens
-    if grep -qE '(ghp_|gho_)[a-zA-Z0-9]{36}' <<<"$content"; then
-        echo "  SECRET: GitHub token pattern in $file" >&2
-        return 1
-    fi
-
-    # GitLab tokens
-    if grep -qE 'glpat-[a-zA-Z0-9_-]{20}' <<<"$content"; then
-        echo "  SECRET: GitLab token pattern in $file" >&2
-        return 1
-    fi
-
-    # Slack tokens
-    if grep -qE 'xoxb-[0-9]{10,}' <<<"$content"; then
-        echo "  SECRET: Slack token pattern in $file" >&2
-        return 1
-    fi
-
-    # Generic password/secret/token assignments
-    # POSIX classes only: BSD grep (macOS) reads \s and \x27 inside a
-    # bracket as literal characters, which missed single-quoted values and
-    # any value containing an "s". A value starting with $, < or { is a
-    # variable reference or placeholder, not a literal secret. Same rule
-    # as the protect-files hook.
-    if grep -qiE '(password|secret|api_key|token)[[:space:]]*[=:][[:space:]]*["'\''][^[:space:]"'\''$<{][^[:space:]"'\'']{7,}' <<<"$content"; then
-        echo "  SECRET: Possible credential assignment in $file" >&2
-        return 1
-    fi
-
-    return 0
+    local file="$1" content="$2" kind rc=0
+    kind="$(printf '%s\n' "$content" | cpf_secret_scan)" || rc=$?
+    case "$rc" in
+        0) echo "  SECRET: $kind in $file" >&2 ;;
+        1) return 0 ;;
+        *) echo "  SECRET: $file could not be scanned (exit $rc)" >&2 ;;
+    esac
+    return 1
 }
 
 # --- Main ---
 echo "Pre-commit: checking staged files..."
 
-for file in $STAGED_FILES; do
+while IFS= read -r -d '' record && IFS= read -r -d '' file; do
+    # A file name may hold control characters: one line per message.
+    shown="${file//[[:cntrl:]]/?}"
+
     # Check forbidden files
     if ! check_forbidden_files "$file"; then
-        echo "BLOCKED: Forbidden file: $file" >&2
+        echo "BLOCKED: Forbidden file: $shown" >&2
         ERRORS=$((ERRORS + 1))
         continue
     fi
 
-    # Check for secrets
-    if ! check_for_secrets "$file"; then
+    # Read the staged content by object id. A submodule (mode 160000) has
+    # none. A failed read is a failed check, not an empty file.
+    read -r _ mode _ object _ <<<"$record"
+    if [[ "$mode" == 160000 ]]; then
+        continue
+    fi
+    if ! content="$(git cat-file blob "$object" | tr -d '\000')"; then
+        echo "BLOCKED: cannot read the staged content of $shown" >&2
         ERRORS=$((ERRORS + 1))
         continue
     fi
-done
+
+    # Check for secrets. LC_ALL=C: content may not be valid UTF-8, on which
+    # BSD grep stops without an answer.
+    if ! LC_ALL=C check_for_secrets "$shown" "$content"; then
+        ERRORS=$((ERRORS + 1))
+        continue
+    fi
+done <"$STAGED_LIST"
 
 # Lint: the cpf checks runtime (the same checks the Stop hook and CI run),
 # on staged content.

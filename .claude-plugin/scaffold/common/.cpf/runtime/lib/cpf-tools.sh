@@ -19,18 +19,23 @@
 #                 uv.lock exists; otherwise unavailable (never $PATH).
 #   node tools    <node root>/node_modules/.bin/<bin>, where the node root
 #                 is policy "node": {"root": "<dir>"} (default: the project
-#                 root, for monorepos whose tooling lives in e.g. frontend/);
-#                 else $PATH, reported as unpinned; otherwise unavailable.
+#                 root, for monorepos whose tooling lives in e.g. frontend/).
+#                 A workspace package without its own lockfile also uses the
+#                 project root's node_modules. An installed version other
+#                 than the exact one package.json declares is a broken pin.
+#                 Else $PATH, reported as unpinned; otherwise unavailable.
 #   ShellCheck    the version in <root>/.tool-versions, installed from the
 #                 upstream release and checksum-verified; else shellcheck-py
 #                 when <root>/uv.lock lists it (.venv, else uv run); else
 #                 $PATH, reported as unpinned; otherwise unavailable.
-# With a mise config (mise.toml/.mise.toml) and mise on PATH (lib/cpf-mise.sh;
-# without either, nothing below calls mise):
-#   node tools    node_modules first, run with `mise which node`'s directory
-#                 first on PATH; else `mise which <bin>`; else $PATH.
-#   ShellCheck    `mise which shellcheck` when the mise config declares it
-#                 (no cpf download); else the order above.
+# With a project mise config and mise on PATH (lib/cpf-mise.sh; without
+# either, nothing below calls mise), a tool the config declares comes from
+# mise or is a broken pin; $PATH is never tried for it:
+#   python tools  `mise which <tool>` before .venv and uv.
+#   node tools    node_modules when package.json declares the tool too, run
+#                 with `mise which node`'s directory first on PATH; else
+#                 `mise which <bin>`.
+#   ShellCheck    `mise which shellcheck` (no cpf download).
 # CPF_TOOL_SOURCE names where the tool came from. CPF_TOOL_PIN_ERROR is set
 # when the project declares a pin that cannot be honored (pinned version
 # not installable, locked package not installed); verify.sh fails on it at
@@ -87,27 +92,91 @@ cpf_path_matches_any() {
 
 # --- File sets ----------------------------------------------------------------
 
-# Print (NUL-separated) project-relative candidate files.
-#   --staged   files staged for commit (added/copied/modified)
+# Print (NUL-separated) project-relative candidate files: regular files
+# only, never symlinks (the target is checked under its own name; prettier
+# refuses a symlink) or submodules.
+#   --staged   files the commit adds or changes, from the index (they may be
+#              gone from disk). A rename counts as its new file.
 #   --tracked  committed files only (ci: build artifacts and installed
 #              dependencies such as node_modules/ are never in scope)
+#   --changed  files that differ from HEAD (staged or not) and
+#              untracked-not-ignored ones; without a commit, the default
 #   default    tracked plus untracked-not-ignored files in a git work tree,
 #              else every regular file outside .git/
+# Returns nonzero with git's message on stderr when git cannot read the
+# checkout (corrupt index, dubious ownership): "no files" would pass with
+# nothing checked. `find` is only for a project that is not in a git
+# checkout. Paths are relative to CPF_PROJECT_ROOT also when that is a
+# subdirectory of the repository.
+# A caller that asks several times stores one listing in a file and names it
+# with cpf_use_candidates <file> <mode>.
+CPF_CANDIDATES_FILE=""
+CPF_CANDIDATES_MODE=""
+cpf_use_candidates() {
+    CPF_CANDIDATES_FILE="$1"
+    CPF_CANDIDATES_MODE="$2"
+}
 cpf_candidate_files() {
     local mode="${1:-all}"
+    if [[ -n "$CPF_CANDIDATES_FILE" && "$mode" == "$CPF_CANDIDATES_MODE" ]]; then
+        cat "$CPF_CANDIDATES_FILE"
+        return
+    fi
     (
-        cd "$CPF_PROJECT_ROOT" || exit 0
-        if [[ "$mode" == "--staged" ]]; then
-            git diff --cached --name-only -z --diff-filter=ACM 2>/dev/null
-        elif [[ "$mode" == "--tracked" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-            git ls-files -z --cached 2>/dev/null
-        elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-            git ls-files -z --cached --others --exclude-standard 2>/dev/null
-        else
+        set -o pipefail
+        cd "$CPF_PROJECT_ROOT" || exit 1
+        if ! err="$(git rev-parse --is-inside-work-tree 2>&1)"; then
+            if [[ "$mode" == "--staged" ]] || _cpf_in_git_checkout; then
+                printf '%s\n' "$err" >&2
+                exit 1
+            fi
             find . -type f -not -path './.git/*' -print0 2>/dev/null \
                 | while IFS= read -r -d '' f; do printf '%s\0' "${f#./}"; done
+            exit 0
         fi
+        if [[ "$mode" == "--staged" ]]; then
+            # ":<old mode> <new mode> <old sha> <new sha> <status>" NUL path NUL
+            git diff --cached --raw -z --no-abbrev --no-renames --no-ext-diff \
+                --relative --diff-filter=ACMT \
+                | while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
+                    meta="${meta#* }"
+                    [[ "$meta" == 100* ]] || continue
+                    printf '%s\0' "$f"
+                done
+            exit
+        fi
+        if [[ "$mode" == "--changed" ]] && ! git rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1; then
+            mode="all"
+        fi
+        prev=""
+        case "$mode" in
+            --tracked) git ls-files -z --cached ;;
+            --changed)
+                git diff HEAD --name-only -z --no-renames --no-ext-diff --ignore-submodules=all \
+                    --relative --diff-filter=ACMT \
+                    && git ls-files -z --others --exclude-standard
+                ;;
+            *) git ls-files -z --cached --others --exclude-standard ;;
+        esac \
+            | while IFS= read -r -d '' f; do
+                # An unmerged path is listed once per stage.
+                [[ "$f" == "$prev" || -L "$f" || ! -f "$f" ]] && continue
+                prev="$f"
+                printf '%s\0' "$f"
+            done
     )
+}
+
+# Return 0 when the project is in a git checkout, readable or not.
+_cpf_in_git_checkout() {
+    [[ -n "${GIT_DIR:-}" ]] && return 0
+    local dir
+    dir="$(cd -P "$CPF_PROJECT_ROOT" 2>/dev/null && pwd -P)" || return 1
+    while :; do
+        [[ -e "$dir/.git" ]] && return 0
+        [[ "$dir" == "/" || -z "$dir" ]] && return 1
+        dir="${dir%/*}"
+    done
 }
 
 # Print (NUL-separated) the files a tool checks: candidates filtered by the
@@ -116,6 +185,8 @@ cpf_candidate_files() {
 # the tool is not managed and nothing is printed). For shellcheck without
 # a policy, .cpf/shellcheck-excludes.txt supplies the excludes.
 #   cpf_tool_files <tool> <mode> [default-include...]
+# Returns 1 when the files cannot be listed (git's message is on stderr).
+# Lockfiles are left out, see cpf_tool_skips_lockfile.
 cpf_tool_files() {
     local tool="$1" mode="$2"
     shift 2
@@ -138,18 +209,64 @@ cpf_tool_files() {
     fi
     [[ "${#includes[@]}" -eq 0 ]] && return 0
 
-    local f
+    # `**/*.md` matches what `*.md` matches, because `*` crosses `/`. Such
+    # globs are tried first and inline: with thousands of files a function
+    # call per file and glob takes seconds.
+    local suffixes=() others=()
+    for g in "${includes[@]}"; do
+        if [[ "$g" == \*\*/\** ]]; then
+            suffixes+=("${g#\*\*/}")
+        else
+            others+=("$g")
+        fi
+    done
+
+    # An empty record marks a failed listing: the exit status of a process
+    # substitution is lost.
+    local f hit
     while IFS= read -r -d '' f; do
-        [[ -f "$CPF_PROJECT_ROOT/$f" ]] || continue
+        [[ -n "$f" ]] || return 1
         # The projected runtime is cpf's code, managed by upgrade; the
         # project cannot fix findings in it, so it is never in scope.
         [[ "$f" == .cpf/runtime/* ]] && continue
-        cpf_path_matches_any "$f" "${includes[@]}" || continue
+        hit=0
+        if [[ "${#suffixes[@]}" -gt 0 ]]; then
+            for g in "${suffixes[@]}"; do
+                # shellcheck disable=SC2053  # intentional unquoted glob pattern
+                if [[ $f == $g ]]; then
+                    hit=1
+                    break
+                fi
+            done
+        fi
+        if [[ "$hit" -eq 0 ]]; then
+            [[ "${#others[@]}" -gt 0 ]] || continue
+            cpf_path_matches_any "$f" "${others[@]}" || continue
+        fi
         if [[ "${#excludes[@]}" -gt 0 ]] && cpf_path_matches_any "$f" "${excludes[@]}"; then
             continue
         fi
+        cpf_tool_skips_lockfile "$tool" "$f" && continue
         printf '%s\0' "$f"
-    done < <(cpf_candidate_files "$mode")
+    done < <(cpf_candidate_files "$mode" || printf '\0')
+}
+
+# Return 0 for a lockfile a package manager writes, which <tool> must not
+# check or format: its layout is the package manager's (pnpm-lock.yaml does
+# not match prettier's style), and nobody can fix a finding in it. A project
+# that names the file in the tool's include ("**/pnpm-lock.yaml", not only
+# "**/*.yaml") keeps it in scope.
+#   cpf_tool_skips_lockfile <tool> <path>
+cpf_tool_skips_lockfile() {
+    local name="${2##*/}" g
+    case "$name" in
+        package-lock.json | npm-shrinkwrap.json | pnpm-lock.yaml | yarn.lock | bun.lock) ;;
+        *) return 1 ;;
+    esac
+    while IFS= read -r g; do
+        [[ "${g##*/}" == "$name" ]] && return 1
+    done < <(cpf_policy_list "$1" include)
+    return 0
 }
 
 # Return 0 if .cpf/policy.json declares hooks.<tool>.
@@ -162,9 +279,18 @@ cpf_policy_has_section() {
 # --- Tool resolution ------------------------------------------------------------
 
 # Resolve a pinned Python tool for a service directory. Sets CPF_TOOL_CMD.
+# A tool the mise config declares comes from mise; when mise has no install
+# of it, CPF_TOOL_PIN_ERROR is set and there is no other source.
 cpf_python_tool() {
     local svc_dir="$1" tool="$2"
     CPF_TOOL_CMD=()
+    CPF_TOOL_PIN_ERROR=""
+    if _cpf_mise_tool "$tool"; then
+        CPF_TOOL_CMD=("$CPF_MISE_PATH")
+        return 0
+    elif [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
+        return 1
+    fi
     if [[ -x "$svc_dir/.venv/bin/$tool" ]]; then
         CPF_TOOL_CMD=("$svc_dir/.venv/bin/$tool")
         return 0
@@ -192,12 +318,85 @@ cpf_node_root() {
     printf '%s\n' "$root"
 }
 
-# Version of <package> declared in the node root's package.json.
+# Version of <package> declared in the node root's package.json; empty when
+# there is none. Returns 1 when package.json cannot be read (a merge
+# conflict): that is not "not declared".
 cpf_node_declared() {
     local pkg="$1" json
     json="$CPF_PROJECT_ROOT/$(cpf_node_root)/package.json"
     [[ -f "$json" ]] || return 0
-    jq -r --arg p "$pkg" '.devDependencies[$p] // .dependencies[$p] // empty' "$json" 2>/dev/null || true
+    jq -rn --arg p "$pkg" 'input | .devDependencies[$p] // .dependencies[$p] // empty' "$json" 2>/dev/null
+}
+
+# The lockfile of the node root: npm, pnpm, yarn or bun, in the node root,
+# else at the project root (the node root is then a workspace package).
+# Sets CPF_NODE_LOCK (project-relative, empty when there is none) and
+# CPF_NODE_LOCK_DIR (its directory; the node root without one).
+cpf_node_lock() {
+    local root dir f
+    root="$(cpf_node_root)"
+    CPF_NODE_LOCK=""
+    CPF_NODE_LOCK_DIR="$root"
+    for dir in "$root" .; do
+        for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+            if [[ -f "$CPF_PROJECT_ROOT/$dir/$f" ]]; then
+                CPF_NODE_LOCK="${dir#.}"
+                CPF_NODE_LOCK="${CPF_NODE_LOCK:+${CPF_NODE_LOCK#/}/}$f"
+                CPF_NODE_LOCK_DIR="$dir"
+                return 0
+            fi
+        done
+    done
+    return 0
+}
+
+# The command that installs what the lockfile says, for messages.
+cpf_node_install_cmd() {
+    cpf_node_lock
+    local dir="$CPF_NODE_LOCK_DIR" at=""
+    [[ "$dir" == . ]] || at=" $dir"
+    case "${CPF_NODE_LOCK##*/}" in
+        package-lock.json | npm-shrinkwrap.json) printf 'npm ci --prefix %s\n' "$dir" ;;
+        pnpm-lock.yaml) printf 'pnpm install --frozen-lockfile%s\n' "${at:+ --dir$at}" ;;
+        yarn.lock)
+            # Yarn 2+ writes __metadata into its lockfile and has another
+            # flag; with Plug'n'Play it installs no node_modules.
+            if ! grep -q '^__metadata:' "$CPF_PROJECT_ROOT/$CPF_NODE_LOCK"; then
+                printf 'yarn%s install --frozen-lockfile\n' "${at:+ --cwd$at}"
+            elif [[ -f "$CPF_PROJECT_ROOT/$dir/.pnp.cjs" ]]; then
+                printf 'set nodeLinker: node-modules in .yarnrc.yml, then yarn%s install\n' "${at:+ --cwd$at}"
+            else
+                printf 'yarn%s install --immutable\n' "${at:+ --cwd$at}"
+            fi
+            ;;
+        bun.lock | bun.lockb) printf 'bun install --frozen-lockfile%s\n' "${at:+ --cwd$at}" ;;
+        *) printf 'npm install --prefix %s\n' "$dir" ;;
+    esac
+}
+
+# Project-relative directory whose node_modules holds <path>: the node
+# root, else the project root for a workspace package (hoisted installs).
+# Empty when neither does.
+cpf_node_modules_dir() {
+    local path="$1" root
+    root="$(cpf_node_root)"
+    cpf_node_lock
+    if [[ -e "$CPF_PROJECT_ROOT/$root/node_modules/$path" ]]; then
+        printf '%s\n' "$root"
+    elif [[ -n "$CPF_NODE_LOCK" && "$CPF_NODE_LOCK_DIR" == . \
+        && -e "$CPF_PROJECT_ROOT/node_modules/$path" ]]; then
+        printf '.\n'
+    fi
+    return 0
+}
+
+# Version of <package> installed in node_modules (a file read; the tool is
+# not run). Empty when it is not installed or its package.json is unreadable.
+cpf_node_installed() {
+    local pkg="$1" dir
+    dir="$(cpf_node_modules_dir "$pkg/package.json")"
+    [[ -n "$dir" ]] || return 0
+    jq -r '.version // empty' "$CPF_PROJECT_ROOT/$dir/node_modules/$pkg/package.json" 2>/dev/null || true
 }
 
 # Run a node CLI under mise's node when mise is active and has one: its
@@ -222,42 +421,56 @@ _cpf_node_cmd() {
 # Resolve a node CLI. Sets CPF_TOOL_CMD, CPF_TOOL_PINNED (1/0),
 # CPF_TOOL_SOURCE, and CPF_TOOL_PIN_ERROR.
 cpf_node_tool() {
-    local bin="$1" root
+    local bin="$1" root pj declared="" in_mise=0 dir installed
     CPF_TOOL_CMD=()
     CPF_TOOL_PINNED=0
     CPF_TOOL_SOURCE=""
     CPF_TOOL_PIN_ERROR=""
     root="$(cpf_node_root)"
-    local declared
-    declared="$(cpf_node_declared "$bin")"
+    pj="$root/package.json"
+    if ! declared="$(cpf_node_declared "$bin")"; then
+        CPF_TOOL_PIN_ERROR="cannot be resolved: $pj is not readable JSON"
+        return 1
+    fi
     # Sets the run's mise state (and prints its one warning) here, in
     # this shell.
-    cpf_mise_active || true
-    if [[ -x "$CPF_PROJECT_ROOT/$root/node_modules/.bin/$bin" ]]; then
-        _cpf_node_cmd "$CPF_PROJECT_ROOT/$root/node_modules/.bin/$bin"
-        CPF_TOOL_SOURCE="${root#.}/node_modules"
+    if cpf_mise_active || cpf_mise_broken; then
+        cpf_mise_pin "$bin" && in_mise=1
+    fi
+    dir="$(cpf_node_modules_dir ".bin/$bin")"
+    # Installed but declared only in the mise config: the mise copy.
+    if [[ -n "$dir" && -x "$CPF_PROJECT_ROOT/$dir/node_modules/.bin/$bin" ]] \
+        && [[ -n "$declared" || "$in_mise" -eq 0 ]]; then
+        _cpf_node_cmd "$CPF_PROJECT_ROOT/$dir/node_modules/.bin/$bin"
+        CPF_TOOL_SOURCE="${dir#.}/node_modules"
         CPF_TOOL_SOURCE="${CPF_TOOL_SOURCE#/}"
         # Installed but not declared (e.g. an unversioned CI fallback
         # install) is not a pin.
-        if [[ -n "$declared" ]]; then
-            CPF_TOOL_PINNED=1
-        else
+        if [[ -z "$declared" ]]; then
             CPF_TOOL_SOURCE="$CPF_TOOL_SOURCE, not in package.json"
+            return 0
+        fi
+        CPF_TOOL_PINNED=1
+        [[ "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+        installed="$(cpf_node_installed "$bin")"
+        if [[ "$installed" != "$declared" ]]; then
+            CPF_TOOL_PINNED=0
+            CPF_TOOL_PIN_ERROR="$pj pins $bin $declared but ${installed:-an unknown version} is installed ($(cpf_node_install_cmd))"
+        elif [[ "$in_mise" -eq 1 && -n "$CPF_MISE_PIN" && "$CPF_MISE_PIN" != "$declared" ]]; then
+            CPF_TOOL_PINNED=0
+            CPF_TOOL_PIN_ERROR="$pj pins $bin $declared but $CPF_MISE_PIN_SOURCE pins $CPF_MISE_PIN (keep one, or make both name the same version)"
         fi
         return 0
     fi
     if [[ -n "$declared" ]]; then
-        CPF_TOOL_PIN_ERROR="$root/package.json pins $bin $declared but it is not installed (npm ci --prefix $root)"
-    fi
-    if cpf_mise_active; then
-        cpf_mise_pin "$bin" || true
-        if cpf_mise_which "$bin" && [[ "$CPF_MISE_PATH" != */node_modules/.bin/* ]]; then
+        CPF_TOOL_PIN_ERROR="$pj pins $bin $declared but it is not installed ($(cpf_node_install_cmd))"
+    elif [[ "$in_mise" -eq 1 ]]; then
+        if _cpf_mise_tool "$bin"; then
             _cpf_node_cmd "$CPF_MISE_PATH"
             CPF_TOOL_SOURCE="mise"
-            [[ -n "$CPF_MISE_PIN" && -z "$declared" ]] && CPF_TOOL_PINNED=1
+            [[ -n "$CPF_MISE_PIN" ]] && CPF_TOOL_PINNED=1
             return 0
         fi
-        _cpf_mise_pin_missing "$bin"
     fi
     if command -v "$bin" >/dev/null 2>&1; then
         CPF_TOOL_CMD=("$bin")
@@ -267,15 +480,27 @@ cpf_node_tool() {
     return 1
 }
 
-# mise is active and pins <tool> exactly, but `mise which` has no install:
-# a declared pin that is not honored (as a missing node_modules is). Not
-# when mise refused the config (untrusted): that warns and falls back.
-_cpf_mise_pin_missing() {
+# The mise copy of a tool the project's mise config declares. Returns 0 with
+# CPF_MISE_PATH (and what cpf_mise_pin sets). Returns 1 otherwise: with
+# CPF_TOOL_PIN_ERROR set when the declaration cannot be honored (not
+# installed, or mise refused), without it when mise has no say: no config,
+# no mise on this machine, not declared, or excluded here by its `os` list.
+_cpf_mise_tool() {
     local tool="$1"
-    [[ -n "$CPF_MISE_PIN" ]] || return 0
-    cpf_mise_active || return 0
-    [[ -n "$CPF_TOOL_PIN_ERROR" ]] && return 0
-    CPF_TOOL_PIN_ERROR="$CPF_MISE_PIN_SOURCE pins $tool $CPF_MISE_PIN but mise has no install of it (mise install)"
+    cpf_mise_active || cpf_mise_broken || return 1
+    cpf_mise_pin "$tool" || return 1
+    if cpf_mise_which "$tool"; then
+        return 0
+    fi
+    if cpf_mise_broken; then
+        CPF_TOOL_PIN_ERROR="is pinned in $CPF_MISE_DECLARED_IN but $CPF_MISE_ERROR"
+    elif [[ "$CPF_MISE_DECLARED_OS" -ne 1 ]]; then
+        CPF_TOOL_PIN_ERROR="${CPF_MISE_PIN_SOURCE:-$CPF_MISE_DECLARED_IN} pins $tool ${CPF_MISE_PIN:-\"$CPF_MISE_DECLARED\"} but mise has no install of it (mise install)"
+        if [[ -n "$CPF_MISE_WHICH_ERROR" ]]; then
+            CPF_TOOL_PIN_ERROR+=": $CPF_MISE_WHICH_ERROR"
+        fi
+    fi
+    return 1
 }
 
 # Version of <package> in <root>/uv.lock, empty when it is not locked.
@@ -296,31 +521,27 @@ cpf_shellcheck_tool() {
     CPF_TOOL_PINNED=0
     CPF_TOOL_SOURCE=""
     CPF_TOOL_PIN_ERROR=""
-    cpf_mise_active || true
     # A shellcheck the mise config declares comes from mise (mise.lock
-    # carries its checksums); the cpf download below is not attempted.
-    # An exact mise pin with no install is a broken pin: no download, no
-    # other pin source. When mise refuses the config (untrusted), the
-    # order below applies.
-    if cpf_mise_active && cpf_mise_pin shellcheck; then
-        if cpf_mise_which shellcheck && [[ "$CPF_MISE_PATH" != */node_modules/.bin/* ]]; then
-            CPF_TOOL_CMD=("$CPF_MISE_PATH")
-            CPF_TOOL_SOURCE="mise"
-            [[ -n "$CPF_MISE_PIN" ]] && CPF_TOOL_PINNED=1
+    # carries its checksums): no cpf download, no other pin source. Not
+    # installed is a broken pin.
+    if _cpf_mise_tool shellcheck; then
+        CPF_TOOL_CMD=("$CPF_MISE_PATH")
+        CPF_TOOL_SOURCE="mise"
+        [[ -n "$CPF_MISE_PIN" ]] && CPF_TOOL_PINNED=1
+        return 0
+    elif [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
+        if command -v shellcheck >/dev/null 2>&1; then
+            CPF_TOOL_CMD=(shellcheck)
+            CPF_TOOL_SOURCE="PATH"
             return 0
         fi
-        _cpf_mise_pin_missing shellcheck
-        if [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
-            if command -v shellcheck >/dev/null 2>&1; then
-                CPF_TOOL_CMD=(shellcheck)
-                CPF_TOOL_SOURCE="PATH"
-                return 0
-            fi
-            return 1
-        fi
+        return 1
     fi
     local bin err
-    err="$(mktemp)"
+    err="$(mktemp)" || {
+        CPF_TOOL_PIN_ERROR="cannot be resolved: no temporary file in ${TMPDIR:-/tmp}"
+        return 1
+    }
     if bin="$(CPF_PROJECT_ROOT="$CPF_PROJECT_ROOT" \
         bash "$CPF_RUNTIME_LIB_DIR/cpf-shellcheck.sh" --print-path 2>"$err")"; then
         rm -f "$err"
@@ -332,7 +553,8 @@ cpf_shellcheck_tool() {
     # A .tool-versions pin that cannot be used (no checksum, failed
     # download) is a broken pin, not a reason to try other sources.
     local declared_tv=0
-    if grep -qs '^shellcheck[[:space:]]' "$CPF_PROJECT_ROOT/.tool-versions"; then
+    if [[ -f "$CPF_PROJECT_ROOT/.tool-versions" ]] \
+        && awk '$1 == "shellcheck" { found = 1 } END { exit !found }' "$CPF_PROJECT_ROOT/.tool-versions"; then
         declared_tv=1
         CPF_TOOL_PIN_ERROR="pinned in .tool-versions but unavailable: $(tail -n 1 "$err")"
     fi

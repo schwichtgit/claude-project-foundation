@@ -162,8 +162,9 @@ detect_duplicate_task_stop_hook() {
       fi
       # Scripts the command runs, resolved against the project.
       while IFS= read -r script; do
-        script="${script//\$\{CLAUDE_PROJECT_DIR\}/$project_dir}"
-        script="${script//\$CLAUDE_PROJECT_DIR/$project_dir}"
+        # Quoted replacement: bash 5.2+ expands an unquoted & in it.
+        script=${script//\$\{CLAUDE_PROJECT_DIR\}/"$project_dir"}
+        script=${script//\$CLAUDE_PROJECT_DIR/"$project_dir"}
         [[ "$script" == /* ]] || script="$project_dir/$script"
         if [[ -f "$script" ]] && grep -qE "$TASK_RUN_RE" "$script"; then
           printf '%s\n' "$cmd"

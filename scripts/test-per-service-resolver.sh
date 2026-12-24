@@ -172,14 +172,14 @@ fi
 
 # ===========================================================================
 # Step 2b: uv on PATH but no uv.lock -> `uv run --frozen` would error, so the
-# resolver treats the tool as unresolved (WARN per on_missing_runner) and
+# resolver treats the tool as unresolved (fails per on_missing_runner) and
 # never invokes uv. A lock-less service is not silently re-locked.
 # ===========================================================================
 echo ""
-echo "=== step 2b: no uv.lock -> uv not invoked, WARN no resolver ==="
+echo "=== step 2b: no uv.lock -> uv not invoked, no resolver ==="
 FIX="$WORKDIR/fix2b"
 mkdir -p "$FIX/svc-nolock"
-printf '[project]\nname="nolock"\n' >"$FIX/svc-nolock/pyproject.toml"
+printf '[project]\nname="nolock"\ndependencies=["pytest"]\n' >"$FIX/svc-nolock/pyproject.toml"
 write_policy "$FIX" '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error" } }
 }'
@@ -192,24 +192,41 @@ if [[ ! -s "$FIX/uv.log" ]]; then
 else
     fail "step 2b: uv invoked without uv.lock: $(cat "$FIX/uv.log")"
 fi
-if grep -q "WARN: no resolver for svc-nolock" <<<"$LAST_OUT"; then
-    pass "step 2b: WARN no resolver emitted"
+if grep -q "FAIL: no resolver for svc-nolock: pytest" <<<"$LAST_OUT"; then
+    pass "step 2b: FAIL no resolver emitted"
 else
-    fail "step 2b: expected WARN no resolver"
+    fail "step 2b: expected FAIL no resolver"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
 
 # ===========================================================================
-# Step 3: no .venv and no uv on PATH; default policy (on_missing_runner=warn)
-# -> stderr contains `WARN: no resolver for <dir>`.
+# Step 3: no .venv and no uv on PATH; default policy (on_missing_runner=fail)
+# -> `FAIL: no resolver for <dir>`, exit 2; on_missing_runner=warn -> WARN,
+# exit 0. A service that configures no tool has nothing to resolve: one line.
 # ===========================================================================
 echo ""
-echo "=== step 3: WARN when neither .venv nor uv resolves ==="
+echo "=== step 3: FAIL or WARN when neither .venv nor uv resolves ==="
 FIX="$WORKDIR/fix3"
-mkdir -p "$FIX/svc-bare"
-printf '[project]\nname="bare"\n' >"$FIX/svc-bare/pyproject.toml"
+mkdir -p "$FIX/svc-bare" "$FIX/svc-plain"
+printf '[project]\nname="bare"\ndependencies=["pytest"]\n' >"$FIX/svc-bare/pyproject.toml"
+printf '[project]\nname="plain"\n' >"$FIX/svc-plain/pyproject.toml"
 write_policy "$FIX" '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error" } }
+}'
+CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
+if [[ "$LAST_RC" -eq 2 ]] && grep -q 'FAIL: no resolver for svc-bare: pytest' <<<"$LAST_OUT"; then
+    pass "step 3: default: FAIL no resolver, exit 2"
+else
+    fail "step 3: default: expected FAIL and exit 2, got $LAST_RC"
+fi
+if grep -q 'nothing is configured to check in svc-plain' <<<"$LAST_OUT" \
+    && ! grep -q 'no resolver for svc-plain' <<<"$LAST_OUT"; then
+    pass "step 3: a service that configures no tool is one line, no failure"
+else
+    fail "step 3: svc-plain line missing"
+fi
+write_policy "$FIX" '{
+  "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error", "on_missing_runner": "warn" } }
 }'
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
 
@@ -219,7 +236,7 @@ else
     fail "step 3: missing WARN line"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
-# Default warn does not turn into FAIL -> hook still exits 0.
+# warn does not turn into FAIL -> hook still exits 0.
 if [[ "$LAST_RC" -eq 0 ]]; then
     pass "step 3: WARN does not block stop (rc=0)"
 else
@@ -234,7 +251,7 @@ echo ""
 echo "=== step 4: SKIP when on_missing_runner=skip ==="
 FIX="$WORKDIR/fix4"
 mkdir -p "$FIX/svc-skip"
-printf '[project]\nname="skip"\n' >"$FIX/svc-skip/pyproject.toml"
+printf '[project]\nname="skip"\ndependencies=["pytest"]\n' >"$FIX/svc-skip/pyproject.toml"
 write_policy "$FIX" '{
   "hooks": {
     "verify-quality": {
@@ -375,13 +392,13 @@ fi
 
 # ===========================================================================
 # Bonus 1: ADR-006 missing-policy fallback path also resolves per-service
-# (defaults on_missing_runner to warn).
+# (defaults on_missing_runner to fail).
 # ===========================================================================
 echo ""
-echo "=== bonus: ADR-006 fallback uses default warn ==="
+echo "=== bonus: ADR-006 fallback uses the default, fail ==="
 FIX="$WORKDIR/fix-fallback"
 mkdir -p "$FIX/svc-bare"
-printf '[project]\nname="bare"\n' >"$FIX/svc-bare/pyproject.toml"
+printf '[project]\nname="bare"\ndependencies=["pytest"]\n' >"$FIX/svc-bare/pyproject.toml"
 # Deliberately NO .cpf/policy.json -> ADR-006 fallback path.
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
 if grep -q 'falling back to legacy walk' <<<"$LAST_OUT"; then
@@ -389,10 +406,10 @@ if grep -q 'falling back to legacy walk' <<<"$LAST_OUT"; then
 else
     fail "bonus: ADR-006 notice missing"
 fi
-if grep -q 'WARN: no resolver for svc-bare' <<<"$LAST_OUT"; then
-    pass "bonus: fallback path defaults on_missing_runner to warn"
+if grep -q 'FAIL: no resolver for svc-bare' <<<"$LAST_OUT"; then
+    pass "bonus: fallback path defaults on_missing_runner to fail"
 else
-    fail "bonus: fallback did not default to warn"
+    fail "bonus: fallback did not default to fail"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
 

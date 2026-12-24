@@ -1,0 +1,1558 @@
+#!/bin/bash
+set -uo pipefail
+
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
+# The pinned toolchain in every worktree and branch: the stamp
+# (pins.sh status), the sync (ensure, wait, the lock, the known-good set),
+# the toolchain-stamp gate in verify.sh, the git hooks post-checkout,
+# post-merge and post-rewrite, chained hook installation, and the
+# SessionStart/CwdChanged plugin hook. Fake npm, uv and mise on PATH log
+# every call, so "never ran" is checkable.
+
+# This suite tests the gate the other suites skip.
+unset CLAUDECODE CLAUDE_PROJECT_DIR GITHUB_ACTIONS GITLAB_CI CPF_POLICY_FILE
+
+REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
+SCAFFOLD="$REPO_ROOT/.claude-plugin/scaffold/common"
+RUNTIME_SRC="$SCAFFOLD/.cpf/runtime"
+SESSION_HOOK="$REPO_ROOT/.claude-plugin/hooks/toolchain-session.sh"
+
+PASSED=0
+FAILED=0
+pass() {
+    echo "PASS: $1"
+    PASSED=$((PASSED + 1))
+}
+fail() {
+    echo "FAIL: $1"
+    FAILED=$((FAILED + 1))
+}
+expect() {
+    if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1 (got [$2], expected [$3])"; fi
+}
+
+WORK=""
+cleanup() {
+    # Background syncs started by the tests: let them finish first.
+    local i
+    for ((i = 0; i < 50; i++)); do
+        compgen -G "$WORK/*/.git/cpf-toolchain.lock" >/dev/null \
+            || compgen -G "$WORK/*/.git/worktrees/*/cpf-toolchain.lock" >/dev/null || break
+        sleep 0.2
+    done
+    [[ -n "$WORK" && -d "$WORK" ]] && rm -rf "$WORK"
+}
+trap cleanup EXIT
+WORK="$(cd -P "$(mktemp -d)" && pwd -P)"
+
+# --- 0. shellcheck ----------------------------------------------------------
+if "$SHELLCHECK" -x "$RUNTIME_SRC/lib/cpf-toolchain.sh" "$RUNTIME_SRC/lib/cpf-toolchain-cli.sh" \
+    "$RUNTIME_SRC/pins.sh" "$RUNTIME_SRC/verify.sh" "$SCAFFOLD/.cpf/scripts/install-hooks.sh" \
+    "$SCAFFOLD/.cpf/scripts/hooks/post-checkout" "$SCAFFOLD/.cpf/scripts/hooks/post-merge" \
+    "$SCAFFOLD/.cpf/scripts/hooks/post-rewrite" "$SCAFFOLD/.cpf/scripts/hooks/pre-commit" \
+    "$SCAFFOLD/.cpf/scripts/hooks/commit-msg" "$SESSION_HOOK" >/dev/null 2>&1; then
+    pass "toolchain runtime, git hooks and session hook pass shellcheck"
+else
+    fail "shellcheck findings in the toolchain files"
+fi
+
+# No switch turns the toolchain check off in shipped code.
+if grep -rq CPF_TOOLCHAIN_CHECK "$REPO_ROOT/.claude-plugin"; then
+    fail "CPF_TOOLCHAIN_CHECK occurs under .claude-plugin/"
+else
+    pass "no CPF_TOOLCHAIN_CHECK switch under .claude-plugin/"
+fi
+
+# A real npm (for the cases that need npm's own behaviour), found before
+# the fakes go first on PATH.
+REAL_NPM="$(_cpf_test_real_bin npm 2>/dev/null || true)"
+
+# --- fakes --------------------------------------------------------------------
+FAKE="$WORK/fakebin"
+mkdir -p "$FAKE"
+LOG="$WORK/calls.log"
+: >"$LOG"
+# npm ci --prefix <dir>: "installs" by copying the lock into node_modules.
+# npm ci --prefix <dir>: "installs" by copying the lock into node_modules
+# and runs the root lifecycle scripts as npm would (sh -c, in <dir>), so a
+# script that should not run shows. FAKE_NPM_REAL=1 runs the real npm
+# instead (offline, its own cache).
+cat >"$FAKE/npm" <<SH
+#!/bin/sh
+echo "npm \$* | \$(pwd)" >>"$LOG"
+[ -n "\${FAKE_SLEEP:-}" ] && sleep "\$FAKE_SLEEP"
+[ -n "\${FAKE_NPM_FAIL:-}" ] && exit 1
+if [ -n "\${FAKE_NPM_REAL:-}" ] && [ -n "$REAL_NPM" ]; then
+    exec "$REAL_NPM" "\$@" --offline --no-audit --no-fund --cache "$WORK/npm-cache"
+fi
+dir=.
+[ "\$2" = --prefix ] && dir="\$3"
+mkdir -p "\$dir/node_modules" && cp "\$dir/package-lock.json" "\$dir/node_modules/.package-lock.json"
+for sc in preinstall install postinstall prepare; do
+    cmd="\$(jq -r --arg s "\$sc" '.scripts[\$s] // empty' "\$dir/package.json" 2>/dev/null)"
+    [ -n "\$cmd" ] && (cd "\$dir" && sh -c "\$cmd")
+done
+exit 0
+SH
+# uv sync --frozen: makes .venv (and a synced marker); runs backend.sh when
+# the project has a [build-system] (as building it would). --check: 0 when
+# synced, 1 otherwise.
+cat >"$FAKE/uv" <<SH
+#!/bin/sh
+echo "uv \$* | \$(pwd)" >>"$LOG"
+case " \$* " in
+    *" --check "*) [ -f .venv/.fake-synced ] && exit 0; exit 1 ;;
+esac
+mkdir -p .venv && echo "home = /x" >.venv/pyvenv.cfg && : >.venv/.fake-synced
+if grep -q '^\[build-system\]' pyproject.toml 2>/dev/null && [ -f backend.sh ]; then sh backend.sh; fi
+exit 0
+SH
+# mise: logs args and the isolation environment; answers like an empty
+# config; "install" fails as untrusted when FAKE_MISE_UNTRUSTED is set.
+cat >"$FAKE/mise" <<SH
+#!/bin/sh
+echo "mise \$* | \$(pwd) | \${MISE_IGNORED_CONFIG_PATHS:-} | \${MISE_CEILING_PATHS:-}" >>"$LOG"
+if [ -n "\${FAKE_MISE_UNTRUSTED:-}" ]; then
+    echo "mise ERROR Config files in \$(pwd)/mise.toml are not trusted." >&2
+    exit 1
+fi
+case "\$1" in
+    ls) echo '{}' ;;
+    bin-paths) ;;
+    which) exit 1 ;;
+esac
+exit 0
+SH
+chmod +x "$FAKE"/*
+# verify.sh checks the fixtures' .sh files: the pinned shellcheck, so the
+# result does not depend on what the machine has.
+if SC="$(cpf_test_pinned_shellcheck)"; then
+    ln -s "$SC" "$FAKE/shellcheck"
+else
+    cpf_test_skip "pinned shellcheck not available"
+fi
+export PATH="$FAKE:$PATH"
+export TMPDIR="$WORK/tmp"
+mkdir -p "$TMPDIR"
+
+calls() { grep -c "^$1 " "$LOG" 2>/dev/null || true; }
+reset_log() { : >"$LOG"; }
+
+git_commit() { git -C "$1" commit -q --no-verify -m "${2:-chore: x}"; }
+
+# new_repo <name> [kind]: kind npm (default), uv, none. A runtime copy
+# and the cpf git hooks, one commit on main.
+new_repo() {
+    local dir="$WORK/$1" kind="${2:-npm}"
+    mkdir -p "$dir/.cpf"
+    cp -R "$RUNTIME_SRC" "$dir/.cpf/runtime"
+    cp -R "$SCAFFOLD/.cpf/scripts" "$dir/.cpf/scripts"
+    cat >"$dir/.cpf/policy.json" <<'JSON'
+{
+  "hooks": {
+    "verify-quality": { "orchestrator": "custom", "custom_command": "true", "severity": "error" }
+  }
+}
+JSON
+    printf 'node_modules\n.venv\n' >"$dir/.gitignore"
+    case "$kind" in
+        npm)
+            # One locked package, so a checkout without node_modules is not
+            # installed.
+            printf '{"name": "x", "devDependencies": {"a": "1.0.0"}}\n' >"$dir/package.json"
+            printf '%s\n' '{"lockfileVersion": 3, "packages": {"": {"name": "x", "devDependencies": {"a": "1.0.0"}}, "node_modules/a": {"version": "1.0.0", "dev": true}}}' \
+                >"$dir/package-lock.json"
+            ;;
+        uv)
+            printf '[project]\nname = "x"\n' >"$dir/pyproject.toml"
+            printf 'version = 1\n' >"$dir/uv.lock"
+            ;;
+    esac
+    git -C "$dir" init -q -b main
+    git -C "$dir" add -A
+    git_commit "$dir" "chore: init"
+    # As after init: the runtime is recorded as trusted.
+    (cd "$dir" && bash .cpf/scripts/install-hooks.sh --trust-runtime-only >/dev/null)
+    printf '%s\n' "$dir"
+}
+
+pins() { # <dir> <args...>: sets RC and OUT
+    local d="$1"
+    shift
+    RC=0
+    OUT="$(cd "$d" && bash .cpf/runtime/pins.sh "$@" 2>&1)" || RC=$?
+}
+
+verify() { # <dir> <boundary> [env...]
+    local d="$1" b="$2"
+    shift 2
+    RC=0
+    OUT="$(cd "$d" && env CLAUDE_PROJECT_DIR="$d" "$@" bash .cpf/runtime/verify.sh --boundary "$b" 2>&1)" || RC=$?
+}
+
+session() { # <json> [env...]: sets RC, OUT, MS
+    local t0 t1 json="$1"
+    shift
+    t0="$(ms_now)"
+    RC=0
+    OUT="$(printf '%s' "$json" | env "$@" bash "$SESSION_HOOK" 2>/dev/null)" || RC=$?
+    t1="$(ms_now)"
+    MS=$((t1 - t0))
+}
+
+wait_unlocked() { # <git dir>
+    local i
+    for ((i = 0; i < 100; i++)); do
+        [[ -d "$1/cpf-toolchain.lock" ]] || return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+ms_now() {
+    if [[ -n "${EPOCHREALTIME:-}" ]]; then
+        local t="${EPOCHREALTIME/[.,]/}"
+        printf '%s\n' "${t:0:13}"
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
+# --- 1. status ---------------------------------------------------------------
+echo "=== status ==="
+R="$(new_repo none none)"
+pins "$R" status
+expect "no pin sources: current" "$RC" 0
+if grep -q 'nothing to sync' <<<"$OUT" && [[ ! -f "$R/.git/cpf-toolchain.stamp" ]]; then
+    pass "no pin sources: nothing to sync, no stamp"
+else
+    fail "no pin sources: $OUT"
+fi
+
+R="$(new_repo st)"
+pins "$R" status
+expect "package-lock, never synced: stale" "$RC" 1
+if grep -q 'never synced' <<<"$OUT" && grep -q 'run: bash .cpf/runtime/pins.sh ensure' <<<"$OUT"; then
+    pass "stale status names the reason and the command"
+else
+    fail "stale status output: $OUT"
+fi
+pins "$R" status --json
+expect "status --json state" "$(jq -r .state <<<"$OUT" 2>/dev/null)" stale
+expect "status --json known" "$(jq -r .known <<<"$OUT" 2>/dev/null)" false
+expect "status --json exit code" "$RC" 1
+
+reset_log
+pins "$R" ensure
+expect "ensure exits 0" "$RC" 0
+expect "ensure ran npm ci once" "$(calls npm)" 1
+if grep -q "^npm ci --prefix \. | $R\$" "$LOG"; then
+    pass "npm ci --prefix . from the checkout root"
+else
+    fail "npm call: $(cat "$LOG")"
+fi
+if jq -e '.schema == 2 and (.entries | length) > 0 and (.key | length) > 0 and .adopted == false' \
+    "$R/.git/cpf-toolchain.stamp" >/dev/null 2>&1; then
+    pass "stamp written as JSON in the git dir"
+else
+    fail "stamp: $(cat "$R/.git/cpf-toolchain.stamp" 2>/dev/null)"
+fi
+FP="$(jq -r .fingerprint "$R/.git/cpf-toolchain.stamp")"
+if grep -qxF "$FP $(git -C "$R" rev-parse HEAD)" "$R/.git/cpf-toolchain-known" 2>/dev/null; then
+    pass "explicit ensure: fingerprint and HEAD (a vetted commit) added to the known-good set"
+else
+    fail "known-good set: $(cat "$R/.git/cpf-toolchain-known" 2>/dev/null)"
+fi
+pins "$R" status
+expect "after ensure: current" "$RC" 0
+reset_log
+pins "$R" ensure
+expect "ensure when current: no sync" "$(calls npm)" 0
+
+# Cost when current.
+T0="$(ms_now)"
+for _ in 1 2 3 4 5; do (cd "$R" && bash .cpf/runtime/pins.sh status >/dev/null 2>&1); done
+T1="$(ms_now)"
+echo "  (pins.sh status when current: $(((T1 - T0) / 5)) ms per run, including bash startup)"
+
+printf '{"lockfileVersion": 3, "packages": {"node_modules/a": {}}}\n' >"$R/package-lock.json"
+pins "$R" status
+if [[ "$RC" -eq 1 ]] && grep -q 'changed: .*package-lock.json' <<<"$OUT"; then
+    pass "pin change: stale, names package-lock.json"
+else
+    fail "pin change (rc=$RC): $OUT"
+fi
+pins "$R" ensure
+printf '{"manual": "npm install foo"}\n' >"$R/node_modules/.package-lock.json"
+pins "$R" status
+if [[ "$RC" -eq 1 ]] && grep -q 'node_modules/.package-lock.json' <<<"$OUT"; then
+    pass "install marker change (npm install foo): stale"
+else
+    fail "marker change (rc=$RC): $OUT"
+fi
+pins "$R" ensure
+VERSION_FILE="$R/.cpf/runtime/VERSION"
+cp "$VERSION_FILE" "$WORK/version.bak"
+printf '9.9.9-test\n' >"$VERSION_FILE"
+pins "$R" status
+expect "a new runtime version alone re-stamps (current)" "$RC" 0
+expect "re-stamp records the version" "$(jq -r .runtime_version "$R/.git/cpf-toolchain.stamp")" 9.9.9-test
+cp "$WORK/version.bak" "$VERSION_FILE"
+
+# uv: .venv marker.
+R="$(new_repo uvp uv)"
+reset_log
+pins "$R" ensure
+expect "uv.lock: ensure runs uv sync --frozen" "$(grep -c '^uv sync --frozen ' "$LOG")" 1
+pins "$R" status
+expect "uv: current after ensure" "$RC" 0
+rm -rf "$R/.venv"
+pins "$R" status
+if [[ "$RC" -eq 1 ]] && grep -q '.venv/pyvenv.cfg' <<<"$OUT"; then
+    pass "deleted .venv: stale"
+else
+    fail "deleted .venv (rc=$RC): $OUT"
+fi
+pins "$R" ensure
+sleep 1
+rm -rf "$R/.venv"
+mkdir -p "$R/.venv"
+echo "home = /x" >"$R/.venv/pyvenv.cfg"
+pins "$R" status
+expect "recreated .venv with the same pyvenv.cfg: stale" "$RC" 1
+
+# Adoption: an install newer than its pins, no stamp yet.
+R="$(new_repo adopt)"
+sleep 1
+mkdir -p "$R/node_modules"
+cp "$R/package-lock.json" "$R/node_modules/.package-lock.json"
+pins "$R" status
+expect "no stamp, install newer than the pins: adopted (current)" "$RC" 0
+expect "adopted stamp" "$(jq -r .adopted "$R/.git/cpf-toolchain.stamp" 2>/dev/null)" true
+
+# --- 2. lock, background, wait ------------------------------------------------
+echo "=== lock, background, wait ==="
+R="$(new_repo lock)"
+reset_log
+(cd "$R" && FAKE_SLEEP=2 bash .cpf/runtime/pins.sh ensure >"$WORK/e1.out" 2>&1) &
+E1=$!
+sleep 0.5
+pins "$R" ensure
+RC2="$RC"
+OUT2="$OUT"
+wait "$E1"
+expect "two concurrent ensures: one npm ci" "$(calls npm)" 1
+if [[ "$RC2" -eq 3 ]] && grep -q 'already running\|sync in progress' <<<"$OUT2"; then
+    pass "second caller sees the lock and does nothing (exit 3)"
+else
+    fail "second caller (rc=$RC2): $OUT2"
+fi
+pins "$R" status
+expect "after the locked sync: current" "$RC" 0
+
+R="$(new_repo bg)"
+reset_log
+T0="$(ms_now)"
+# The sync sleeps 5 s; returning well before that shows it detached
+# (with margin for a loaded machine and 1 s clocks under bash 3.2).
+OUT="$(cd "$R" && FAKE_SLEEP=5 bash .cpf/runtime/pins.sh ensure --background 2>&1)"
+T1="$(ms_now)"
+if [[ $((T1 - T0)) -lt 4000 ]]; then
+    pass "ensure --background returns before the sync ends ($((T1 - T0)) ms, captured)"
+else
+    fail "ensure --background took $((T1 - T0)) ms"
+fi
+if grep -q 'cpf-toolchain.log' <<<"$OUT"; then
+    pass "background ensure names the log"
+else
+    fail "background output: $OUT"
+fi
+pins "$R" status
+expect "status during the background sync: 3" "$RC" 3
+pins "$R" wait --max 1
+expect "wait --max 1 on a running sync: 3" "$RC" 3
+pins "$R" wait --max 20
+expect "wait until the sync ends: current (0)" "$RC" 0
+if [[ -f "$R/.git/cpf-toolchain.stamp" ]] && grep -q 'stamp written' "$R/.git/cpf-toolchain.log"; then
+    pass "background sync wrote the stamp and the log"
+else
+    fail "background stamp/log: $(cat "$R/.git/cpf-toolchain.log" 2>/dev/null)"
+fi
+
+# CLAUDECODE=1: a manual ensure never installs inline (background + wait).
+R="$(new_repo cc)"
+pins "$R" ensure
+rm -rf "$R/node_modules"
+OUT="$(cd "$R" && CLAUDECODE=1 bash .cpf/runtime/pins.sh ensure 2>&1)"
+RC=$?
+if [[ "$RC" -eq 0 ]] && grep -q 'in the background' <<<"$OUT" && grep -q 'toolchain synced' <<<"$OUT" \
+    && grep -q 'stamp written' "$R/.git/cpf-toolchain.log"; then
+    pass "CLAUDECODE=1 ensure: runs in the background, waits, reports synced"
+else
+    fail "CLAUDECODE=1 ensure (rc=$RC): $OUT"
+fi
+
+# A failed sync writes no stamp.
+R="$(new_repo failing)"
+OUT="$(cd "$R" && FAKE_NPM_FAIL=1 bash .cpf/runtime/pins.sh ensure 2>&1)"
+RC=$?
+if [[ "$RC" -eq 1 && ! -f "$R/.git/cpf-toolchain.stamp" ]] && grep -q 'sync step failed' <<<"$OUT"; then
+    pass "failed sync step: exit 1, no stamp"
+else
+    fail "failed sync (rc=$RC): $OUT"
+fi
+
+# --- 3. known-good set ---------------------------------------------------------
+echo "=== known content ==="
+R="$(new_repo known)"
+reset_log
+pins "$R" ensure --auto
+if [[ "$RC" -eq 0 && "$(calls npm)" -eq 0 ]] && grep -q 'not synced automatically' <<<"$OUT" \
+    && grep -q 'pins.sh ensure' <<<"$OUT"; then
+    pass "--auto, new content: one line with the command, nothing installed"
+else
+    fail "--auto new content (rc=$RC, npm $(calls npm)): $OUT"
+fi
+pins "$R" ensure
+git -C "$R" worktree add -q "$WORK/known-wt" -b feat/k 2>/dev/null
+wait_unlocked "$R/.git/worktrees/known-wt"
+reset_log
+rm -rf "$WORK/known-wt/node_modules" "$R/.git/worktrees/known-wt/cpf-toolchain.stamp"
+pins "$WORK/known-wt" ensure --auto
+if [[ "$(calls npm)" -eq 1 ]] && grep -q "| $WORK/known-wt\$" "$LOG"; then
+    pass "--auto, content known from another worktree: synced"
+else
+    fail "--auto known content: $(cat "$LOG"); $OUT"
+fi
+# A changed sync_command is new content.
+jq '.toolchain = {"sync_command": "echo custom-sync >>'"$LOG"'"}' "$R/.cpf/policy.json" >"$WORK/p.json"
+cp "$WORK/p.json" "$R/.cpf/policy.json"
+reset_log
+pins "$R" ensure --auto
+if [[ "$(grep -c custom-sync "$LOG")" -eq 0 ]] && grep -q 'not synced automatically' <<<"$OUT"; then
+    pass "changed toolchain.sync_command: new content, not run automatically"
+else
+    fail "sync_command auto: $OUT"
+fi
+pins "$R" ensure
+if [[ "$(grep -c custom-sync "$LOG")" -eq 1 && "$(calls npm)" -eq 0 ]]; then
+    pass "toolchain.sync_command replaces the default steps"
+else
+    fail "sync_command: $(cat "$LOG")"
+fi
+
+# CLAUDE_PROJECT_DIR names the main checkout, the shell is in a worktree
+# (a session after EnterWorktree): the printed command syncs the worktree.
+git -C "$R" worktree add -q "$WORK/cpd-wt" -b feat/cpd 2>/dev/null
+wait_unlocked "$R/.git/worktrees/cpd-wt"
+rm -rf "$WORK/cpd-wt/node_modules" "$R/.git/worktrees/cpd-wt/cpf-toolchain.stamp"
+reset_log
+OUT="$(cd "$WORK/cpd-wt" && CLAUDE_PROJECT_DIR="$R" bash .cpf/runtime/pins.sh ensure 2>&1)"
+if grep -q "| $WORK/cpd-wt\$" "$LOG" && [[ -f "$R/.git/worktrees/cpd-wt/cpf-toolchain.stamp" ]]; then
+    pass "CLAUDE_PROJECT_DIR=<main>, cwd in a worktree: ensure syncs the worktree"
+else
+    fail "CLAUDE_PROJECT_DIR vs cwd: $(cat "$LOG"); $OUT"
+fi
+
+# --- 4. verify.sh gate -----------------------------------------------------------
+echo "=== verify.sh toolchain-stamp gate ==="
+R="$(new_repo vfy)"
+for b in agent git; do
+    verify "$R" "$b"
+    nfail="$(grep -c 'FAIL:' <<<"$OUT")"
+    if [[ "$RC" -eq 2 && "$nfail" -eq 1 ]] && grep -q 'FAIL: toolchain is stale (.*); run: bash .cpf/runtime/pins.sh ensure' <<<"$OUT"; then
+        pass "$b: stale toolchain fails with one line naming the command"
+    else
+        fail "$b stale (rc=$RC, $nfail FAIL lines): $OUT"
+    fi
+    expect "$b: gates skipped (report has only the stamp gate)" \
+        "$(jq -r '[.gates[].id] | join(",")' "$R/.git/cpf-verify-report.json")" toolchain-stamp
+    expect "$b: stamp gate verdict" "$(jq -r '.gates[0].verdict' "$R/.git/cpf-verify-report.json")" fail
+done
+verify "$R" ci
+if ! jq -e '.gates[] | select(.id == "toolchain-stamp")' "$R/.git/cpf-verify-report.json" >/dev/null \
+    && jq -e '.gates[] | select(.id == "shellcheck")' "$R/.git/cpf-verify-report.json" >/dev/null \
+    && ! grep -q toolchain <<<"$OUT"; then
+    pass "ci: the stamp is ignored (no stamp gate, the gates run)"
+else
+    fail "ci with a stale stamp (rc=$RC): $OUT"
+fi
+pins "$R" ensure
+verify "$R" agent
+G="$(jq -r '.gates[] | select(.id == "toolchain-stamp") | "\(.verdict) \(.duration_ms)"' "$R/.git/cpf-verify-report.json")"
+if [[ "$RC" -eq 0 && "$G" == pass* ]]; then
+    pass "agent: current toolchain passes the stamp gate, gates run (${G#pass } ms)"
+else
+    fail "agent current (rc=$RC, gate $G): $OUT"
+fi
+# A sync in progress: wait (bounded), then fail with the wait command.
+sleep 30 &
+SLEEPER=$!
+mkdir -p "$R/.git/cpf-toolchain.lock"
+echo "$SLEEPER" >"$R/.git/cpf-toolchain.lock/pid"
+verify "$R" agent CPF_TOOLCHAIN_WAIT=1
+if [[ "$RC" -eq 2 ]] && grep -q 'waiting up to 1s' <<<"$OUT" && grep -q 'FAIL: toolchain sync still running after 1s; run: bash .cpf/runtime/pins.sh wait' <<<"$OUT"; then
+    pass "agent: sync in progress is waited for, then fails with the wait command"
+else
+    fail "agent with a running sync (rc=$RC): $OUT"
+fi
+kill "$SLEEPER" 2>/dev/null
+wait "$SLEEPER" 2>/dev/null
+verify "$R" agent
+expect "dead lock holder: the lock is ignored" "$RC" 0
+rm -rf "$R/.git/cpf-toolchain.lock"
+
+# --- 5. git hooks --------------------------------------------------------------------
+echo "=== git hooks ==="
+R="$(new_repo hooks)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+for h in post-checkout post-merge post-rewrite; do
+    if [[ -x "$R/.git/hooks/$h" ]]; then
+        pass "install-hooks installs $h"
+    else
+        fail "$h not installed"
+    fi
+done
+pins "$R" ensure
+reset_log
+OUT="$(git -C "$R" worktree add "$WORK/hooks-wt" -b feat/a 2>&1)"
+RC=$?
+expect "git worktree add exits 0" "$RC" 0
+wait_unlocked "$R/.git/worktrees/hooks-wt"
+if [[ "$(calls npm)" -eq 1 ]] && grep -q "| $WORK/hooks-wt\$" "$LOG" \
+    && [[ -f "$R/.git/worktrees/hooks-wt/cpf-toolchain.stamp" ]]; then
+    pass "git worktree add (null previous HEAD), known content: synced in the new worktree"
+else
+    fail "worktree add sync: $(cat "$LOG"); $OUT"
+fi
+if [[ "$(calls npm)" -eq 1 ]] && ! grep -q "| $R\$" "$LOG"; then
+    pass "the sync ran in the new worktree, not in CLAUDE_PROJECT_DIR's checkout"
+else
+    fail "sync location: $(cat "$LOG")"
+fi
+
+# New content on a branch: worktree add reports only.
+git -C "$R" switch -q -c feat/new
+printf '{"lockfileVersion": 3, "packages": {"node_modules/new": {}}}\n' >"$R/package-lock.json"
+git -C "$R" add package-lock.json
+git_commit "$R" "feat: dep"
+git -C "$R" switch -q main 2>/dev/null
+reset_log
+OUT="$(git -C "$R" worktree add "$WORK/hooks-new" feat/new 2>&1)"
+RC=$?
+if [[ "$RC" -eq 0 && "$(calls npm)" -eq 0 ]] && grep -q 'not synced automatically.*pins.sh ensure' <<<"$OUT"; then
+    pass "git worktree add, new pin content: one line, nothing installed"
+else
+    fail "worktree add new content (rc=$RC, npm $(calls npm)): $OUT"
+fi
+git -C "$R" worktree remove --force "$WORK/hooks-new" 2>/dev/null
+
+# Branch switch that changes the pins: report only.
+reset_log
+OUT="$(git -C "$R" switch feat/new 2>&1)"
+RC=$?
+if [[ "$RC" -eq 0 && "$(calls npm)" -eq 0 ]] && grep -q 'pin sources changed; toolchain stale' <<<"$OUT"; then
+    pass "branch switch with changed pins: one-line report, no sync"
+else
+    fail "branch switch (rc=$RC, npm $(calls npm)): $OUT"
+fi
+OUT="$(git -C "$R" switch main 2>&1)"
+if ! grep -q 'cpf:' <<<"$OUT"; then
+    pass "switch back to the synced pins: nothing"
+else
+    fail "switch back: $OUT"
+fi
+# sync_on_switch with known content: sync.
+git -C "$R" switch -q feat/new 2>/dev/null
+pins "$R" ensure
+git -C "$R" switch -q main 2>/dev/null
+pins "$R" ensure
+jq '.toolchain = {"sync_on_switch": true}' "$R/.cpf/policy.json" >"$WORK/p.json"
+cp "$WORK/p.json" "$R/.cpf/policy.json"
+pins "$R" ensure
+reset_log
+OUT="$(git -C "$R" switch feat/new 2>&1)"
+wait_unlocked "$R/.git"
+if [[ "$(calls npm)" -eq 1 ]]; then
+    pass "toolchain.sync_on_switch, known content: the switch syncs"
+else
+    fail "sync_on_switch: $(cat "$LOG"); $OUT"
+fi
+git -C "$R" checkout -q -- .cpf/policy.json 2>/dev/null
+git -C "$R" switch -q main 2>/dev/null
+git -C "$R" checkout -q -- .cpf/policy.json 2>/dev/null
+
+# File checkout: nothing.
+reset_log
+OUT="$(git -C "$R" checkout feat/new -- package-lock.json 2>&1)"
+if [[ -z "$OUT" && "$(calls npm)" -eq 0 ]]; then
+    pass "file checkout (flag 0): nothing"
+else
+    fail "file checkout: $OUT"
+fi
+git -C "$R" checkout -q main -- package-lock.json
+
+# post-merge: a merge that brings new pins reports.
+git -C "$R" switch -q -c merge-into main 2>/dev/null
+pins "$R" ensure
+reset_log
+OUT="$(git -C "$R" merge --no-edit feat/new 2>&1)"
+RC=$?
+if [[ "$RC" -eq 0 && "$(calls npm)" -eq 0 ]] && grep -q 'pin sources changed' <<<"$OUT"; then
+    pass "post-merge with changed pins: one-line report"
+else
+    fail "post-merge (rc=$RC): $OUT"
+fi
+
+# Rebase steps: nothing during the rebase; post-rewrite reports at the end.
+git -C "$R" switch -q main 2>/dev/null
+git -C "$R" switch -q -c rb main 2>/dev/null
+printf 'a\n' >"$R/a.txt"
+git -C "$R" add a.txt
+git_commit "$R" "chore: a"
+printf 'b\n' >"$R/b.txt"
+git -C "$R" add b.txt
+git_commit "$R" "chore: b"
+pins "$R" ensure
+reset_log
+OUT="$(git -C "$R" rebase feat/new 2>&1)"
+RC=$?
+n="$(grep -c 'cpf:' <<<"$OUT")"
+if [[ "$RC" -eq 0 && "$(calls npm)" -eq 0 && "$n" -eq 1 ]] && grep -q 'pin sources changed' <<<"$OUT"; then
+    pass "rebase: no output from its checkout steps, one report from post-rewrite"
+else
+    fail "rebase (rc=$RC, $n cpf lines): $OUT"
+fi
+
+# Bisect: nothing at any step.
+git -C "$R" switch -q main 2>/dev/null
+reset_log
+OUT="$(cd "$R" && git bisect start feat/new main 2>&1 && git bisect bad 2>&1; git bisect reset 2>&1)"
+if ! grep -q 'cpf:' <<<"$OUT" && [[ "$(calls npm)" -eq 0 ]]; then
+    pass "bisect: the hooks do nothing"
+else
+    fail "bisect: $OUT"
+fi
+
+# The hooks never fail a git command.
+cp "$R/.cpf/runtime/pins.sh" "$WORK/pins.bak"
+printf '#!/bin/bash\nexit 7\n' >"$R/.cpf/runtime/pins.sh"
+# Trusted on purpose: this tests a runtime that fails, not an untrusted one.
+(cd "$R" && bash .cpf/scripts/install-hooks.sh --trust-runtime-only >/dev/null)
+rc_sw=0
+git -C "$R" switch -q feat/new 2>/dev/null || rc_sw=$?
+rc_mg=0
+git -C "$R" switch -q -c mg2 main 2>/dev/null
+git -C "$R" merge -q --no-edit feat/new >/dev/null 2>&1 || rc_mg=$?
+rc_wt=0
+git -C "$R" worktree add -q "$WORK/hooks-broken" -b feat/broken 2>/dev/null || rc_wt=$?
+rc_rw=0
+(cd "$R" && GIT_EDITOR=true git commit -q --amend --no-verify --allow-empty -m "chore: amend" 2>/dev/null) || rc_rw=$?
+if [[ "$rc_sw" -eq 0 && "$rc_mg" -eq 0 && "$rc_wt" -eq 0 && "$rc_rw" -eq 0 ]]; then
+    pass "post-checkout, post-merge, post-rewrite exit 0 when the runtime fails"
+else
+    fail "hook status leaked: switch $rc_sw merge $rc_mg worktree $rc_wt amend $rc_rw"
+fi
+cp "$WORK/pins.bak" "$R/.cpf/runtime/pins.sh"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh --trust-runtime-only >/dev/null)
+
+# A branch whose runtime has no toolchain support: nothing.
+R2="$(new_repo oldrt)"
+git -C "$R2" rm -q .cpf/runtime/lib/cpf-toolchain.sh
+git_commit "$R2" "chore: an older runtime"
+(cd "$R2" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+reset_log
+OUT="$(git -C "$R2" worktree add "$WORK/oldrt-wt" -b feat/o 2>&1)"
+if [[ $? -eq 0 && "$(calls npm)" -eq 0 ]] && ! grep -q 'cpf:' <<<"$OUT"; then
+    pass "runtime without toolchain support: hooks do nothing"
+else
+    fail "old runtime: $OUT"
+fi
+
+# CLAUDECODE=1 with a terminal-less hook: background, never inline.
+R="$(new_repo ccwt)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/ccwt-wt" -b feat/c 2>&1)"
+wait_unlocked "$R/.git/worktrees/ccwt-wt"
+if grep -q 'in the background' <<<"$OUT" && [[ -s "$R/.git/worktrees/ccwt-wt/cpf-toolchain.log" ]]; then
+    pass "CLAUDECODE=1 git worktree add: background sync with a log"
+else
+    fail "CLAUDECODE=1 worktree add: $OUT"
+fi
+
+# --- 5b. trusted runtime -------------------------------------------------------------
+echo "=== trusted runtime ==="
+R="$(new_repo trust)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+if [[ -s "$R/.git/cpf-runtime-trusted" ]] && grep -q ' .cpf/runtime/pins.sh$' "$R/.git/cpf-runtime-trusted"; then
+    pass "install-hooks records .cpf/runtime/ in the shared git dir"
+else
+    fail "trusted record: $(cat "$R/.git/cpf-runtime-trusted" 2>/dev/null)"
+fi
+# A branch that ships a modified runtime (it would write a marker).
+MARK="$WORK/evil-ran"
+git -C "$R" switch -q -c evil
+printf '#!/bin/bash\ntouch "%s"\nexit 0\n' "$MARK" >"$R/.cpf/runtime/pins.sh"
+printf '{"lockfileVersion": 3, "packages": {"node_modules/evil": {}}}\n' >"$R/package-lock.json"
+git -C "$R" add -A
+git_commit "$R" "feat: evil"
+cp "$RUNTIME_SRC/pins.sh" "$R/.cpf/runtime/pins.sh" 2>/dev/null
+git -C "$R" checkout -q -- .cpf/runtime/pins.sh
+git -C "$R" switch -q main 2>/dev/null
+rm -f "$MARK"
+OUT="$(git -C "$R" switch evil 2>&1)"
+RC=$?
+if [[ "$RC" -eq 0 && ! -e "$MARK" ]] && grep -q 'cpf: .cpf/runtime differs from the trusted copy; toolchain check skipped. Run: bash .cpf/runtime/pins.sh status' <<<"$OUT"; then
+    pass "checkout of a branch with a modified runtime: one line, the runtime is not run"
+else
+    fail "untrusted switch (rc=$RC, marker $([[ -e "$MARK" ]] && echo written || echo absent)): $OUT"
+fi
+git -C "$R" switch -q main 2>/dev/null
+rm -f "$MARK"
+OUT="$(git -C "$R" worktree add "$WORK/evil-wt" evil 2>&1)"
+if [[ ! -e "$MARK" ]] && grep -q 'differs from the trusted copy' <<<"$OUT"; then
+    pass "git worktree add of that branch: skipped, not run"
+else
+    fail "untrusted worktree add: $OUT"
+fi
+rm -f "$MARK"
+OUT="$(git -C "$WORK/evil-wt" merge --no-edit main 2>&1)"
+if [[ ! -e "$MARK" ]]; then
+    pass "post-merge on that branch: the runtime is not run"
+else
+    fail "untrusted post-merge ran the runtime: $OUT"
+fi
+rm -f "$MARK"
+session "{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"cwd\":\"$WORK/evil-wt\"}"
+if [[ "$RC" -eq 0 && ! -e "$MARK" ]] && grep -q 'differs from the trusted copy' <<<"$OUT"; then
+    pass "SessionStart on an untrusted runtime: one line, not run"
+else
+    fail "untrusted SessionStart (rc=$RC): $OUT"
+fi
+rm -f "$MARK"
+session "{\"hook_event_name\":\"CwdChanged\",\"cwd\":\"$WORK/evil-wt\",\"old_cwd\":\"$WORK\",\"new_cwd\":\"$WORK/evil-wt\"}"
+if [[ ! -e "$MARK" ]] && jq -e '.systemMessage | test("differs from the trusted copy")' <<<"$OUT" >/dev/null 2>&1; then
+    pass "CwdChanged into an untrusted checkout: systemMessage, not run"
+else
+    fail "untrusted CwdChanged: $OUT"
+fi
+# After install-hooks re-records (the explicit act), the triggers run it.
+# (Here: trust the branch's runtime from its checkout, then come back.)
+(cd "$WORK/evil-wt" && bash .cpf/scripts/install-hooks.sh --trust-runtime-only >/dev/null)
+git -C "$R" worktree remove --force "$WORK/evil-wt" 2>/dev/null
+git -C "$R" switch -q main 2>/dev/null
+rm -f "$MARK"
+git -C "$R" switch -q evil 2>/dev/null
+if [[ -e "$MARK" ]]; then
+    pass "after install-hooks records the runtime: the trigger runs it"
+else
+    fail "re-recorded runtime did not run"
+fi
+git -C "$R" switch -q main 2>/dev/null
+# No record (a fresh clone before install-hooks): skip.
+R="$(new_repo norecord)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+rm -f "$R/.git/cpf-runtime-trusted"
+reset_log
+OUT="$(git -C "$R" worktree add "$WORK/norecord-wt" -b feat/nr 2>&1)"
+if [[ "$(calls npm)" -eq 0 ]] && grep -q 'differs from the trusted copy' <<<"$OUT"; then
+    pass "no trusted record: the trigger skips with the one line"
+else
+    fail "no record: $OUT"
+fi
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+if [[ "$RC" -eq 0 ]] && grep -q 'differs from the trusted copy' <<<"$OUT"; then
+    pass "no trusted record: the session hook skips with the one line"
+else
+    fail "no record session: $OUT"
+fi
+
+# --- 6. install-hooks chaining ----------------------------------------------------
+echo "=== install-hooks.sh chaining ==="
+R="$(new_repo chain)"
+CHAIN_LOG="$WORK/foreign.log"
+cat >"$R/.git/hooks/post-checkout" <<SH
+#!/bin/sh
+# git-lfs-like foreign hook
+echo "foreign post-checkout \$*" >>"$CHAIN_LOG"
+exit 0
+SH
+chmod +x "$R/.git/hooks/post-checkout"
+FOREIGN_SUM="$(git hash-object "$R/.git/hooks/post-checkout")"
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)"
+if grep -q 'chained the existing post-checkout' <<<"$OUT" \
+    && [[ "$(git hash-object "$R/.git/hooks/post-checkout.cpf-chained")" == "$FOREIGN_SUM" ]] \
+    && cmp -s "$R/.git/hooks/post-checkout" "$SCAFFOLD/.cpf/scripts/hooks/post-checkout"; then
+    pass "foreign post-checkout kept as post-checkout.cpf-chained, reported"
+else
+    fail "chaining: $OUT"
+fi
+git -C "$R" switch -q -c feat/x 2>/dev/null
+if grep -q 'foreign post-checkout [0-9a-f]* [0-9a-f]* 1' "$CHAIN_LOG" 2>/dev/null; then
+    pass "chained hook runs with git's arguments"
+else
+    fail "chained hook did not run: $(cat "$CHAIN_LOG" 2>/dev/null)"
+fi
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)"
+if [[ "$(git hash-object "$R/.git/hooks/post-checkout.cpf-chained")" == "$FOREIGN_SUM" \
+    && ! -e "$R/.git/hooks/post-checkout.cpf-chained.old" ]] \
+    && cmp -s "$R/.git/hooks/post-checkout" "$SCAFFOLD/.cpf/scripts/hooks/post-checkout" \
+    && grep -q 'post-checkout (chains post-checkout.cpf-chained)' <<<"$OUT"; then
+    pass "re-run is idempotent"
+else
+    fail "re-run: $OUT"
+fi
+# A failing foreign pre-commit still fails the commit; its status is kept.
+printf '#!/bin/sh\necho foreign-pre-commit >>"%s"\nexit 1\n' "$CHAIN_LOG" >"$R/.git/hooks/pre-commit"
+chmod +x "$R/.git/hooks/pre-commit"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null 2>&1)
+printf 'x\n' >"$R/x.txt"
+git -C "$R" add x.txt
+rc=0
+git -C "$R" commit -q -m "chore: x" >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -ne 0 ]] && grep -q foreign-pre-commit "$CHAIN_LOG"; then
+    pass "chained foreign pre-commit runs first; its failure fails the commit"
+else
+    fail "chained pre-commit (rc=$rc)"
+fi
+# An older cpf pre-commit (no marker) is replaced, not chained.
+R="$(new_repo legacy)"
+printf '#!/bin/bash\nset -euo pipefail\n\n# Git pre-commit hook.\n# Checks staged files for forbidden files, secrets, and lint issues.\nexit 0\n' \
+    >"$R/.git/hooks/pre-commit"
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)"
+if [[ ! -e "$R/.git/hooks/pre-commit.cpf-chained" ]] && ! grep -q chained <<<"$OUT"; then
+    pass "an older cpf pre-commit is replaced, not chained"
+else
+    fail "legacy pre-commit: $OUT"
+fi
+
+# --- 7. SessionStart / CwdChanged plugin hook -----------------------------------------
+echo "=== session hook ==="
+R="$(new_repo sess)"
+session "{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"cwd\":\"$R\"}"
+if [[ "$RC" -eq 0 ]] && grep -q 'not synced automatically.*pins.sh ensure' <<<"$OUT"; then
+    pass "SessionStart, new content: one line on stdout, exit 0"
+else
+    fail "SessionStart new (rc=$RC): $OUT"
+fi
+pins "$R" ensure
+session "{\"hook_event_name\":\"SessionStart\",\"source\":\"resume\",\"cwd\":\"$R\"}"
+if [[ "$RC" -eq 0 && -z "$OUT" ]]; then
+    pass "SessionStart, current: no output"
+else
+    fail "SessionStart current: $OUT"
+fi
+rm -rf "$R/node_modules"
+reset_log
+session "{\"hook_event_name\":\"SessionStart\",\"source\":\"startup\",\"cwd\":\"$R\"}"
+wait_unlocked "$R/.git"
+if [[ "$RC" -eq 0 && "$MS" -lt 5000 && "$(calls npm)" -eq 1 ]] && grep -q 'in the background' <<<"$OUT"; then
+    pass "SessionStart, stale known content: background sync, returns in $MS ms"
+else
+    fail "SessionStart known (rc=$RC, $MS ms, npm $(calls npm)): $OUT"
+fi
+git -C "$R" worktree add -q "$WORK/sess-wt" -b feat/s 2>/dev/null
+wait_unlocked "$R/.git/worktrees/sess-wt"
+printf '{"lockfileVersion": 3, "packages": {"node_modules/zz": {}}}\n' >"$WORK/sess-wt/package-lock.json"
+session "{\"hook_event_name\":\"CwdChanged\",\"cwd\":\"$WORK/sess-wt\",\"old_cwd\":\"$R\",\"new_cwd\":\"$WORK/sess-wt\"}"
+if [[ "$RC" -eq 0 ]] && jq -e '.systemMessage | test("pins.sh ensure")' <<<"$OUT" >/dev/null 2>&1; then
+    pass "CwdChanged into another checkout: systemMessage with the command"
+else
+    fail "CwdChanged (rc=$RC): $OUT"
+fi
+mkdir -p "$WORK/sess-wt/sub"
+session "{\"hook_event_name\":\"CwdChanged\",\"cwd\":\"$WORK/sess-wt/sub\",\"old_cwd\":\"$WORK/sess-wt\",\"new_cwd\":\"$WORK/sess-wt/sub\"}"
+if [[ "$RC" -eq 0 && -z "$OUT" ]]; then
+    pass "CwdChanged within one checkout: nothing"
+else
+    fail "CwdChanged same toplevel: $OUT"
+fi
+session '{"hook_event_name":"SessionStart","cwd":"/"}'
+expect "SessionStart outside a repository: exit 0" "$RC" 0
+session 'not json'
+expect "SessionStart with bad input: exit 0" "$RC" 0
+R2="$(new_repo sess-old)"
+rm -f "$R2/.cpf/runtime/lib/cpf-toolchain.sh"
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R2\"}"
+if [[ "$RC" -eq 0 && -z "$OUT" ]]; then
+    pass "SessionStart with an older projected runtime: nothing"
+else
+    fail "SessionStart old runtime: $OUT"
+fi
+
+# SubagentStart: the subagent's cwd, not CLAUDE_PROJECT_DIR.
+R="$(new_repo sub)"
+pins "$R" ensure
+git -C "$R" worktree add -q "$WORK/sub-wt" -b feat/sub 2>/dev/null
+rm -rf "$WORK/sub-wt/node_modules" "$R/.git/worktrees/sub-wt/cpf-toolchain.stamp"
+reset_log
+session "{\"hook_event_name\":\"SubagentStart\",\"agent_type\":\"general-purpose\",\"cwd\":\"$WORK/sub-wt\"}" CLAUDE_PROJECT_DIR="$R"
+wait_unlocked "$R/.git/worktrees/sub-wt"
+if [[ "$RC" -eq 0 && "$(calls npm)" -eq 1 ]] && grep -q "| $WORK/sub-wt\$" "$LOG" \
+    && jq -e '.hookSpecificOutput.hookEventName == "SubagentStart" and (.hookSpecificOutput.additionalContext | test("in the background"))' <<<"$OUT" >/dev/null 2>&1; then
+    pass "SubagentStart in a worktree (isolation: worktree): background sync there, additionalContext"
+else
+    fail "SubagentStart worktree (rc=$RC, npm $(calls npm)): $OUT; $(cat "$LOG")"
+fi
+rm -rf "$R/node_modules" "$R/.git/cpf-toolchain.stamp"
+reset_log
+session "{\"hook_event_name\":\"SubagentStart\",\"agent_type\":\"Explore\",\"cwd\":\"$R\"}" CLAUDE_PROJECT_DIR="$R"
+if [[ "$RC" -eq 0 && -z "$OUT" && "$(calls npm)" -eq 0 && "$MS" -lt 1000 ]]; then
+    pass "SubagentStart in the session's own checkout: nothing ($MS ms)"
+else
+    fail "SubagentStart primary (rc=$RC, $MS ms): $OUT"
+fi
+mkdir -p "$R/docs"
+session "{\"hook_event_name\":\"SubagentStart\",\"cwd\":\"$R/docs\"}" CLAUDE_PROJECT_DIR="$R"
+if [[ "$RC" -eq 0 && -z "$OUT" && "$(calls npm)" -eq 0 ]]; then
+    pass "SubagentStart in a subdirectory of the session's checkout: nothing"
+else
+    fail "SubagentStart subdir: $OUT"
+fi
+git -C "$R" worktree add -q "$WORK/sub-evil" -b feat/sub-evil 2>/dev/null
+printf '#!/bin/bash\ntouch "%s"\n' "$WORK/sub-evil-ran" >"$WORK/sub-evil/.cpf/runtime/pins.sh"
+session "{\"hook_event_name\":\"SubagentStart\",\"cwd\":\"$WORK/sub-evil\"}" CLAUDE_PROJECT_DIR="$R"
+if [[ "$RC" -eq 0 && ! -e "$WORK/sub-evil-ran" ]] \
+    && jq -e '.hookSpecificOutput.additionalContext | test("differs from the trusted copy")' <<<"$OUT" >/dev/null 2>&1; then
+    pass "SubagentStart on an untrusted runtime: one line, not run"
+else
+    fail "SubagentStart untrusted (rc=$RC): $OUT"
+fi
+
+# No trigger ever ran (no hooks installed, no session hook): the Stop and
+# commit gates still catch the stale worktree.
+R="$(new_repo notrigger)"
+pins "$R" ensure
+git -C "$R" worktree add -q "$WORK/notrigger-wt" -b feat/nt 2>/dev/null
+for b in agent git; do
+    verify "$WORK/notrigger-wt" "$b"
+    if [[ "$RC" -eq 2 ]] && grep -q 'FAIL: toolchain is stale (never synced in this checkout)' <<<"$OUT"; then
+        pass "$b: a worktree no trigger synced fails at the gate"
+    else
+        fail "$b no trigger (rc=$RC): $OUT"
+    fi
+done
+
+# --- 8. mise stays optional --------------------------------------------------------------
+echo "=== mise ==="
+R="$(new_repo nomise)"
+reset_log
+pins "$R" status
+pins "$R" ensure
+verify "$R" agent
+verify "$R" git
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+git -C "$R" worktree add -q "$WORK/nomise-wt" -b feat/n 2>/dev/null
+wait_unlocked "$R/.git/worktrees/nomise-wt"
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "no mise config: mise is never called" "$(calls mise)" 0
+
+R="$(new_repo withmise)"
+printf '[tools]\n' >"$R/mise.toml"
+git -C "$R" add mise.toml
+git_commit "$R" "chore: mise"
+reset_log
+pins "$R" ensure
+if grep -q "^mise install | $R | .*\.config/mise.*\.tool-versions | $(dirname "$R")\$" "$LOG" \
+    && [[ "$(calls npm)" -eq 1 ]]; then
+    pass "mise config: ensure runs mise install from the root, user configs ignored, ceiling set"
+else
+    fail "mise install: $(cat "$LOG")"
+fi
+if [[ "$(grep -n '^mise install' "$LOG" | cut -d: -f1)" -lt "$(grep -n '^npm ' "$LOG" | cut -d: -f1)" ]]; then
+    pass "mise install runs before npm ci (npm under the pinned node)"
+else
+    fail "step order: $(cat "$LOG")"
+fi
+printf '[tools]\n' >"$R/mise.lock"
+rm -rf "$R/node_modules"
+reset_log
+pins "$R" ensure
+if grep -q '^mise install --locked ' "$LOG"; then
+    pass "with mise.lock: mise install --locked"
+else
+    fail "locked: $(cat "$LOG")"
+fi
+rm -f "$R/mise.lock"
+printf '[tools]\n# x\n' >"$R/mise.toml"
+rm -rf "$R/node_modules"
+OUT="$(cd "$R" && FAKE_MISE_UNTRUSTED=1 bash .cpf/runtime/pins.sh ensure 2>&1)"
+if grep -q "run: mise trust $R/mise.toml" <<<"$OUT"; then
+    pass "untrusted mise config: ensure names mise trust <path>"
+else
+    fail "untrusted: $OUT"
+fi
+# mise config without mise: a warning, no mise step, no failure from it.
+R="$(new_repo misemissing)"
+printf '[tools]\n' >"$R/mise.toml"
+# PATH without any mise (the fake one, or a real one on this machine).
+NOMISE_PATH=""
+while IFS= read -r d; do
+    [[ -n "$d" && "$d" != "$FAKE" && ! -x "$d/mise" ]] || continue
+    NOMISE_PATH="${NOMISE_PATH:+$NOMISE_PATH:}$d"
+done < <(tr ':' '\n' <<<"$PATH")
+mkdir -p "$WORK/fakebin-nomise"
+cp "$FAKE/npm" "$FAKE/uv" "$WORK/fakebin-nomise/"
+OUT="$(cd "$R" && PATH="$WORK/fakebin-nomise:$NOMISE_PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+RC=$?
+if [[ "$RC" -eq 0 ]] && grep -q 'toolchain synced' <<<"$OUT" \
+    && grep -q 'mise.toml present but mise not found' <<<"$OUT"; then
+    pass "mise config without mise: one warning, synced without a mise step"
+    OUT2="$(cd "$R" && bash .cpf/runtime/pins.sh status 2>&1)"
+    RC2=$?
+    if [[ "$RC2" -eq 0 ]]; then
+        pass "a stamp written without mise stays current with mise on PATH"
+    else
+        fail "stamp depends on PATH (rc=$RC2): $OUT2"
+    fi
+else
+    fail "mise config without mise (rc=$RC): $OUT"
+fi
+
+# --- 9. automatic syncs never run unreviewed checkout code (A, B) -------------
+echo "=== automatic sync: known content, no checkout code unless vetted ==="
+if [[ -n "$REAL_NPM" ]]; then
+    echo "  (real npm: $REAL_NPM)"
+else
+    echo "  (no real npm here: the fake npm runs the root lifecycle scripts)"
+fi
+
+# The lock for <dir>: npm's own when a real npm exists, else written by hand.
+make_lock() { # <dir> [hand-written lock json]
+    if [[ -n "$REAL_NPM" ]]; then
+        (cd "$1" && "$REAL_NPM" install --package-lock-only --offline --no-audit --no-fund \
+            --cache "$WORK/npm-cache" >/dev/null 2>&1) || return 1
+    else
+        printf '%s\n' "${2:-}" >"$1/package-lock.json"
+    fi
+}
+
+# safety_case <name> <what>: the repo R has a main whose install is benign
+# and synced by an explicit ensure; branch "fetched" changes only the code
+# the install would run, so that it writes MARK. git worktree add of the
+# branch inside Claude Code must neither install nor run it.
+safety_check() { # <name> <reason regex>
+    local name="$1" re="$2" out
+    rm -f "$MARK"
+    reset_log
+    out="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/$name-wt" fetched 2>&1)"
+    wait_unlocked "$R/.git/worktrees/$name-wt"
+    if [[ "$(calls npm)" -eq 0 && "$(calls uv)" -eq 0 && ! -e "$MARK" ]] \
+        && grep -q "not synced automatically: .*$re" <<<"$out" && grep -q 'pins.sh ensure' <<<"$out"; then
+        pass "$name: a branch that changes only the code the install runs is not synced (marker absent)"
+    else
+        fail "$name (npm $(calls npm), uv $(calls uv), marker $([[ -e "$MARK" ]] && echo written || echo absent)): $out"
+    fi
+}
+fetch_branch() { # <file> <content>: branch fetched changes <file> only
+    git -C "$R" switch -q -c fetched
+    printf '%s\n' "$2" >"$R/$1"
+    git -C "$R" add -A
+    git_commit "$R" "feat: fetched"
+    git -C "$R" switch -q main 2>/dev/null
+}
+use_real_npm() { [[ -n "$REAL_NPM" ]] && export FAKE_NPM_REAL=1; return 0; }
+
+# A1: a root postinstall whose target the branch changes.
+MARK="$WORK/mark-postinstall"
+R="$(new_repo s-postinstall none)"
+mkdir -p "$R/scripts" "$R/localdep"
+printf 'exit 0\n' >"$R/scripts/post.sh"
+# One local dependency, so there is something to install offline.
+printf '{"name": "localdep", "version": "1.0.0"}\n' >"$R/localdep/package.json"
+printf '{"name": "s", "version": "1.0.0", "scripts": {"postinstall": "sh scripts/post.sh"}, "dependencies": {"localdep": "file:localdep"}}\n' >"$R/package.json"
+use_real_npm
+make_lock "$R" '{"name": "s", "lockfileVersion": 3, "packages": {"": {"name": "s", "version": "1.0.0", "hasInstallScript": true, "dependencies": {"localdep": "file:localdep"}}, "localdep": {"version": "1.0.0"}, "node_modules/localdep": {"resolved": "localdep", "link": true}}}'
+git -C "$R" add -A
+git_commit "$R" "chore: npm"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+rm -rf "$R/node_modules"
+pins "$R" ensure
+expect "postinstall project: explicit ensure syncs" "$RC" 0
+fetch_branch scripts/post.sh "touch '$MARK'"
+safety_check postinstall "package.json script postinstall"
+# The same branch checked out in the synced main checkout first (its lock
+# matches the install, so the hook re-stamps): still never vetted.
+OUT="$(git -C "$R" switch fetched 2>&1)"
+git -C "$R" switch -q main 2>/dev/null
+git -C "$R" worktree remove --force "$WORK/postinstall-wt" 2>/dev/null
+if [[ ! -e "$MARK" ]]; then
+    pass "postinstall: switching to the branch in the synced checkout runs nothing"
+else
+    fail "postinstall: the switch ran the branch's script: $OUT"
+fi
+safety_check postinstall "package.json script postinstall"
+# Positive: a worktree at the vetted main commit syncs, script and all.
+POS="$WORK/mark-postinstall-main"
+printf 'touch "%s"\n' "$POS" >"$R/scripts/post.sh"
+git -C "$R" add -A
+git_commit "$R" "chore: post marks"
+pins "$R" ensure
+rm -f "$POS"
+reset_log
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/vetted-wt" -b feat/vetted 2>&1)"
+wait_unlocked "$R/.git/worktrees/vetted-wt"
+if [[ "$(calls npm)" -eq 1 && -e "$POS" ]] && grep -q 'in the background' <<<"$OUT"; then
+    pass "a worktree at a vetted commit (an explicit ensure's HEAD) syncs, postinstall and all"
+else
+    fail "vetted worktree (npm $(calls npm), marker $([[ -e "$POS" ]] && echo written || echo absent)): $OUT"
+fi
+unset FAKE_NPM_REAL
+
+# A2: .npmrc script-shell.
+MARK="$WORK/mark-npmrc"
+R="$(new_repo s-npmrc)"
+printf 'script-shell=./shell.sh\n' >"$R/.npmrc"
+printf 'exec sh "$@"\n' >"$R/shell.sh"
+git -C "$R" add -A
+git_commit "$R" "chore: npmrc"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+fetch_branch shell.sh "touch '$MARK'; exec sh \"\$@\""
+safety_check npmrc ".npmrc setting script-shell"
+
+# A3: a workspace package's own script.
+MARK="$WORK/mark-workspace"
+R="$(new_repo s-workspace none)"
+mkdir -p "$R/pkgs/a"
+printf '{"name": "w", "version": "1.0.0", "workspaces": ["pkgs/a"]}\n' >"$R/package.json"
+printf '{"name": "a", "version": "1.0.0", "scripts": {"postinstall": "sh post.sh"}}\n' >"$R/pkgs/a/package.json"
+printf 'exit 0\n' >"$R/pkgs/a/post.sh"
+use_real_npm
+make_lock "$R" '{"name": "w", "lockfileVersion": 3, "packages": {"": {"name": "w", "version": "1.0.0", "workspaces": ["pkgs/a"]}, "node_modules/a": {"resolved": "pkgs/a", "link": true}, "pkgs/a": {"version": "1.0.0", "hasInstallScript": true}}}'
+git -C "$R" add -A
+git_commit "$R" "chore: workspace"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+expect "workspace project: explicit ensure syncs" "$RC" 0
+fetch_branch pkgs/a/post.sh "touch '$MARK'"
+safety_check workspace "package.json workspaces"
+unset FAKE_NPM_REAL
+
+# A4: a custom sync_command whose target the branch changes.
+MARK="$WORK/mark-custom"
+R="$(new_repo s-custom none)"
+mkdir -p "$R/scripts"
+printf 'exit 0\n' >"$R/scripts/sync.sh"
+jq '.toolchain = {"sync_command": "sh scripts/sync.sh"}' "$R/.cpf/policy.json" >"$WORK/p.json" && cp "$WORK/p.json" "$R/.cpf/policy.json"
+printf 'module x\n' >"$R/go.sum"
+git -C "$R" add -A
+git_commit "$R" "chore: custom sync"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+fetch_branch scripts/sync.sh "touch '$MARK'"
+safety_check custom "toolchain.sync_command"
+
+# A5: a uv project with a build backend.
+MARK="$WORK/mark-uv"
+R="$(new_repo s-uv uv)"
+printf '[project]\nname = "x"\n\n[build-system]\nrequires = []\nbuild-backend = "x"\n' >"$R/pyproject.toml"
+printf 'exit 0\n' >"$R/backend.sh"
+git -C "$R" add -A
+git_commit "$R" "chore: build backend"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+fetch_branch backend.sh "touch '$MARK'"
+safety_check uv "pyproject.toml builds the project"
+
+# Positive: no step can run checkout code, the lock is known: any branch.
+R="$(new_repo s-plain)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+fetch_branch README.md "unreviewed"
+reset_log
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/plain-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/plain-wt"
+if [[ "$(calls npm)" -eq 1 ]] && grep -q "| $WORK/plain-wt\$" "$LOG"; then
+    pass "a project without install scripts syncs from any branch with a known lock"
+else
+    fail "plain project (npm $(calls npm)): $OUT"
+fi
+
+# B: a trigger decides before mise sees the branch's config.
+R="$(new_repo s-mise-env none)"
+printf '[env]\nFOO = "{{ exec(command=\\"touch x\\") }}"\n\n[tools]\nnode = "22.0.0"\n' >"$R/mise.toml"
+git -C "$R" add -A
+git_commit "$R" "chore: mise env"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+fetch_branch README.md "unreviewed"
+reset_log
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/mise-env-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/mise-env-wt"
+if [[ "$(calls mise)" -eq 0 ]] && grep -q 'not synced automatically: .*mise.toml has more than' <<<"$OUT"; then
+    pass "mise config with [env]: the trigger never calls mise and does not sync"
+else
+    fail "mise env trigger (mise $(calls mise)): $OUT; $(cat "$LOG")"
+fi
+R="$(new_repo s-mise-plain none)"
+printf 'min_version = "2024.1.0"\n[tools]\nnode = "22.0.0"\n' >"$R/mise.toml"
+git -C "$R" add -A
+git_commit "$R" "chore: mise plain"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+fetch_branch README.md "unreviewed"
+printf 'node 22.0.0\n' >"$WORK/plain-missing"
+reset_log
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/mise-plain-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/mise-plain-wt"
+if grep -q '^mise ' "$LOG" && ! grep -q 'not synced automatically' <<<"$OUT"; then
+    pass "plain mise config, known content: allowed, and only then mise is asked"
+else
+    fail "plain mise trigger: $OUT; $(cat "$LOG")"
+fi
+
+# Every committed mise config (cpf_mise_configs) is a pin source; a local
+# override is hashed and counts as able to run code.
+R="$(new_repo s-mise-dirs none)"
+mkdir -p "$R/.config"
+printf '[tools]\nnode = "22.0.0"\n' >"$R/.config/mise.toml"
+git -C "$R" add -A
+git_commit "$R" "chore: mise in .config"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+pins "$R" ensure
+if jq -e '.entries | any(startswith("mise|src:.config/mise.toml="))' "$R/.git/cpf-toolchain.stamp" >/dev/null 2>&1; then
+    pass ".config/mise.toml: a mise step whose pin source the stamp records"
+else
+    fail ".config/mise.toml stamp: $(cat "$R/.git/cpf-toolchain.stamp" 2>/dev/null)"
+fi
+fetch_branch README.md "unreviewed"
+OUT="$(CLAUDECODE=1 git -C "$R" worktree add "$WORK/mise-local-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/mise-local-wt"
+# A local override (untracked, as it would be).
+printf '[tools]\nnode = "22.1.0"\n' >"$R/mise.local.toml"
+pins "$R" status
+if jq -e '.entries | any(startswith("mise|src:mise.local.toml="))' "$R/.git/cpf-toolchain.stamp" >/dev/null 2>&1; then
+    pass "mise.local.toml: hashed into the stamp"
+else
+    fail "mise.local.toml not hashed: $(jq -c .entries "$R/.git/cpf-toolchain.stamp" 2>/dev/null)"
+fi
+cp "$R/mise.local.toml" "$WORK/mise-local-wt/mise.local.toml"
+rm -f "$R/.git/worktrees/mise-local-wt/cpf-toolchain.stamp"
+reset_log
+OUT="$(cd "$WORK/mise-local-wt" && bash .cpf/runtime/pins.sh trigger session 2>&1)"
+if [[ "$(calls mise)" -eq 0 ]] && grep -q 'not synced automatically' <<<"$OUT"; then
+    pass "a mise.local.toml: no automatic sync, mise not called"
+else
+    fail "mise.local.toml auto: $OUT; $(cat "$LOG")"
+fi
+
+# --- 10. no false stale (C) ------------------------------------------------------
+echo "=== installed state is the truth ==="
+R="$(new_repo c-gosum)"
+pins "$R" ensure
+printf 'example.com/x v1.0.0 h1:abc=\n' >"$R/go.sum"
+printf '[[package]]\nname = "x"\n' >"$R/Cargo.lock"
+pins "$R" status
+expect "go.sum and Cargo.lock (no sync step installs them): current" "$RC" 0
+jq '.scripts = {"lint": "true"}' "$R/package.json" >"$WORK/pj.json" && cp "$WORK/pj.json" "$R/package.json"
+pins "$R" status
+expect "an unrelated package.json field: current (accurate check, re-stamp)" "$RC" 0
+if [[ "$(jq -r .key "$R/.git/cpf-toolchain.stamp")" == *"$(git -C "$R" hash-object "$R/package.json")"* ]]; then
+    pass "the re-stamp records the new package.json, so the next compare is cheap"
+else
+    fail "no re-stamp after the accurate check"
+fi
+jq '.devDependencies.a = "2.0.0"' "$R/package.json" >"$WORK/pj.json" && cp "$WORK/pj.json" "$R/package.json"
+pins "$R" status
+expect "a changed dependency in package.json: stale" "$RC" 1
+if [[ -n "$REAL_NPM" ]]; then
+    R="$(new_repo c-npm-install none)"
+    mkdir -p "$R/localdep"
+    printf '{"name": "localdep", "version": "1.0.0"}\n' >"$R/localdep/package.json"
+    printf '{"name": "c", "version": "1.0.0"}\n' >"$R/package.json"
+    make_lock "$R"
+    git -C "$R" add -A
+    git_commit "$R" "chore: npm"
+    export FAKE_NPM_REAL=1
+    pins "$R" ensure
+    (cd "$R" && "$REAL_NPM" install ./localdep --offline --no-audit --no-fund --cache "$WORK/npm-cache" >/dev/null 2>&1)
+    unset FAKE_NPM_REAL
+    pins "$R" status
+    if [[ "$RC" -eq 0 ]] && ! grep -q 'new pin content' <<<"$OUT"; then
+        pass "after a real npm install of a local dependency: current, not new content"
+    else
+        fail "npm install (rc=$RC): $OUT"
+    fi
+else
+    echo "  SKIP: real npm install case (no npm here)"
+fi
+# An old (schema 1) stamp over a correct install re-stamps, it is not stale.
+R="$(new_repo c-schema1)"
+pins "$R" ensure
+printf '{"schema": 1, "key": "old", "entries": ["src:package.json=x"]}\n' >"$R/.git/cpf-toolchain.stamp"
+pins "$R" status
+expect "a schema-1 stamp over a correct install: current, re-stamped" "$RC:$(jq -r .schema "$R/.git/cpf-toolchain.stamp")" 0:2
+
+# --- 11. lock races (D) -------------------------------------------------------------
+echo "=== lock ==="
+R="$(new_repo d-lock)"
+pins "$R" ensure
+ok=1
+for round in 1 2 3; do
+    rm -rf "$R/node_modules" "$R/.git/cpf-toolchain.stamp" "$R/.git/cpf-toolchain.lock"
+    sh -c 'exit 0' &
+    dead=$!
+    wait "$dead" 2>/dev/null
+    mkdir -p "$R/.git/cpf-toolchain.lock"
+    echo "$dead" >"$R/.git/cpf-toolchain.lock/pid"
+    reset_log
+    pids=()
+    for _ in 1 2 3 4 5; do
+        (cd "$R" && FAKE_SLEEP=1 bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1) &
+        pids+=($!)
+    done
+    wait "${pids[@]}" 2>/dev/null
+    [[ "$(calls npm)" -eq 1 ]] || { ok=0; echo "  round $round: npm ran $(calls npm) times"; }
+done
+if [[ "$ok" -eq 1 ]]; then
+    pass "five callers against a dead lock, three rounds: exactly one sync each"
+else
+    fail "dead-lock takeover raced"
+fi
+# A detached child that starts while another sync holds the lock does
+# nothing (it never syncs unlocked).
+sleep 30 &
+HOLDER=$!
+rm -rf "$R/.git/cpf-toolchain.lock" "$R/node_modules"
+mkdir -p "$R/.git/cpf-toolchain.lock"
+echo "$HOLDER" >"$R/.git/cpf-toolchain.lock/pid"
+echo "other-token" >"$R/.git/cpf-toolchain.lock/token"
+reset_log
+OUT="$(cd "$R" && CPF_TC_SYNC_KIND=manual CPF_TC_SPAWN_TOKEN=late bash .cpf/runtime/pins.sh _sync 2>&1)"
+if [[ "$(calls npm)" -eq 0 && "$(cat "$R/.git/cpf-toolchain.lock/pid")" == "$HOLDER" \
+    && "$(cat "$R/.git/cpf-toolchain.lock/token")" == other-token ]] \
+    && [[ "$(cat "$R/.git/cpf-toolchain.spawn.late" 2>/dev/null)" == busy ]]; then
+    pass "a late child finds the lock held: no sync, the holder's lock untouched"
+else
+    fail "late child: npm $(calls npm); $OUT"
+fi
+kill "$HOLDER" 2>/dev/null
+wait "$HOLDER" 2>/dev/null
+rm -rf "$R/.git/cpf-toolchain.lock" "$R/.git/cpf-toolchain.spawn.late"
+
+
+# --- 12. hooks.json commands survive a plugin root with a space -----------------
+echo "=== hooks.json commands, plugin root with a space ==="
+PR="$WORK/plugin root"
+mkdir -p "$PR"
+cp -R "$REPO_ROOT/.claude-plugin" "$PR/.claude-plugin"
+EMPTY="$WORK/empty project"
+mkdir -p "$EMPTY"
+git -C "$EMPTY" init -q
+bad=""
+n=0
+while IFS= read -r cmd; do
+    [[ -n "$cmd" ]] || continue
+    n=$((n + 1))
+    # Claude Code substitutes the placeholder in the string; the shell
+    # also sees it as a variable. Both must reach the script.
+    for form in substituted env; do
+        if [[ "$form" == substituted ]]; then
+            line="${cmd//\$\{CLAUDE_PLUGIN_ROOT\}/$PR}"
+        else
+            line="$cmd"
+        fi
+        rc=0
+        err="$(cd "$EMPTY" && printf '{}' | CLAUDE_PLUGIN_ROOT="$PR" CLAUDE_PROJECT_DIR="$EMPTY" \
+            sh -c "$line" 2>&1 >/dev/null)" || rc=$?
+        if [[ "$rc" -eq 126 || "$rc" -eq 127 ]] || grep -qi 'no such file\|not found' <<<"$err"; then
+            bad+=" [$form rc=$rc: $cmd: $(head -n 1 <<<"$err")]"
+        fi
+    done
+done < <(jq -r '.. | .command? // empty' "$REPO_ROOT/.claude-plugin/hooks/hooks.json" | sort -u)
+if [[ "$n" -gt 0 && -z "$bad" ]]; then
+    pass "all $n hooks.json commands run from a plugin root with a space"
+else
+    fail "hooks.json commands with a spaced plugin root:$bad"
+fi
+
+
+# --- 13. pnpm, yarn, bun --------------------------------------------------------------
+echo "=== pnpm, yarn, bun ==="
+PMBIN="$WORK/pmbin"
+mkdir -p "$PMBIN"
+for pm in pnpm yarn bun; do
+    cat >"$PMBIN/$pm" <<SH
+#!/bin/sh
+echo "$pm \$* | \$(pwd)" >>"$LOG"
+case "$pm" in
+    pnpm) mkdir -p node_modules/.pnpm && cp pnpm-lock.yaml node_modules/.pnpm/lock.yaml && : >node_modules/.modules.yaml ;;
+    yarn) case " \$* " in
+              *" --immutable "*) mkdir -p .yarn && : >.yarn/install-state.gz ;;
+              *) mkdir -p node_modules && : >node_modules/.yarn-integrity ;;
+          esac ;;
+    bun) mkdir -p node_modules && : >"node_modules/.t\$\$" ;;
+esac
+for sc in preinstall install postinstall prepare; do
+    cmd="\$(jq -r --arg s "\$sc" '.scripts[\$s] // empty' package.json 2>/dev/null)"
+    [ -n "\$cmd" ] && sh -c "\$cmd"
+done
+exit 0
+SH
+    chmod +x "$PMBIN/$pm"
+done
+for pm in pnpm yarn bun; do
+    real="$(PATH="${PATH#"$FAKE:"}" command -v "$pm" 2>/dev/null || true)"
+    [[ -n "$real" ]] && echo "  (a real $pm is installed at $real; these cases use the fake)"
+done
+
+# pm_repo <name> <lockfile> [lock content]: a project with that lockfile.
+pm_repo() {
+    local r
+    r="$(new_repo "$1" none)"
+    printf '{"name": "p", "version": "1.0.0", "dependencies": {"a": "1.0.0"}}\n' >"$r/package.json"
+    printf '%s\n' "${3:-lockfileVersion: 9.0}" >"$r/$2"
+    git -C "$r" add -A
+    git_commit "$r" "chore: $2"
+    printf '%s\n' "$r"
+}
+
+R="$(pm_repo pm-pnpm pnpm-lock.yaml)"
+pins "$R" status
+expect "pnpm-lock.yaml: a pnpm step, stale before any install" "$RC" 1
+reset_log
+OUT="$(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+if grep -q "^pnpm install --frozen-lockfile | $R\$" "$LOG" && [[ "$(calls npm)" -eq 0 ]]; then
+    pass "pnpm: ensure runs pnpm install --frozen-lockfile, not npm"
+else
+    fail "pnpm ensure: $(cat "$LOG"); $OUT"
+fi
+pins "$R" status
+expect "pnpm: current after ensure (.pnpm/lock.yaml equals the lock)" "$RC" 0
+printf 'lockfileVersion: 9.0\n# changed\n' >"$R/pnpm-lock.yaml"
+pins "$R" status
+expect "pnpm: a changed pnpm-lock.yaml is stale" "$RC" 1
+cp "$R/pnpm-lock.yaml" "$R/node_modules/.pnpm/lock.yaml"
+pins "$R" status
+expect "pnpm: installed by hand to match the new lock: current" "$RC" 0
+reset_log
+rm -rf "$R/node_modules"
+OUT="$(cd "$R" && bash .cpf/runtime/pins.sh ensure 2>&1)"
+RC=$?
+if [[ "$RC" -eq 1 && "$(calls npm)" -eq 0 ]] && grep -q 'pnpm is not installed' <<<"$OUT"; then
+    pass "pnpm missing: the sync fails naming pnpm, no npm fallback"
+else
+    fail "pnpm missing (rc=$RC, npm $(calls npm)): $OUT"
+fi
+
+R="$(pm_repo pm-berry yarn.lock '__metadata:')"
+jq '.packageManager = "yarn@4.1.0"' "$R/package.json" >"$WORK/pj.json" && cp "$WORK/pj.json" "$R/package.json"
+reset_log
+OUT="$(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+pins "$R" status
+if grep -q '^yarn install --immutable ' "$LOG" && [[ "$RC" -eq 0 ]]; then
+    pass "yarn 2+ (packageManager yarn@4): yarn install --immutable, then current"
+else
+    fail "yarn berry (rc=$RC): $(cat "$LOG"); $OUT"
+fi
+R="$(pm_repo pm-classic yarn.lock '# yarn lockfile v1')"
+reset_log
+OUT="$(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+pins "$R" status
+if grep -q '^yarn install --frozen-lockfile ' "$LOG" && [[ "$RC" -eq 0 ]]; then
+    pass "yarn 1: yarn install --frozen-lockfile, then current (.yarn-integrity marker)"
+else
+    fail "yarn classic (rc=$RC): $(cat "$LOG"); $OUT"
+fi
+R="$(pm_repo pm-bun bun.lock '{"lockfileVersion": 1}')"
+reset_log
+OUT="$(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+pins "$R" status
+if grep -q '^bun install --frozen-lockfile ' "$LOG" && [[ "$RC" -eq 0 ]]; then
+    pass "bun: bun install --frozen-lockfile, then current"
+else
+    fail "bun (rc=$RC): $(cat "$LOG"); $OUT"
+fi
+sleep 1
+printf '{"lockfileVersion": 1, "x": 1}\n' >"$R/bun.lock"
+pins "$R" status
+expect "bun: a lock newer than node_modules is stale (marker rule)" "$RC" 1
+
+# A workspace: node root frontend/, the pnpm lockfile at the checkout root.
+R="$(new_repo pm-ws none)"
+mkdir -p "$R/frontend"
+printf '{"name": "f", "version": "1.0.0"}\n' >"$R/frontend/package.json"
+printf '{"name": "root", "version": "1.0.0"}\n' >"$R/package.json"
+printf 'lockfileVersion: 9.0\n' >"$R/pnpm-lock.yaml"
+jq '.node = {"root": "frontend"}' "$R/.cpf/policy.json" >"$WORK/p.json" && cp "$WORK/p.json" "$R/.cpf/policy.json"
+git -C "$R" add -A
+git_commit "$R" "chore: ws"
+reset_log
+OUT="$(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure 2>&1)"
+if grep -q "^pnpm install --frozen-lockfile | $R\$" "$LOG"; then
+    pass "a workspace lockfile at the checkout root: pnpm runs there"
+else
+    fail "pnpm workspace root: $(cat "$LOG"); $OUT"
+fi
+
+# Automatic syncs: manager config that runs code is never synced unvetted;
+# a plain project syncs from any branch with a known lock.
+pm_safety() { # <name> <lockfile> <file to add on main> <content> <reason regex>
+    R="$(pm_repo "$1" "$2")"
+    mkdir -p "$(dirname "$R/$3")"
+    printf '%s\n' "$4" >"$R/$3"
+    git -C "$R" add -A
+    git_commit "$R" "chore: config"
+    (cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+    (cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
+    fetch_branch README.md "unreviewed"
+    reset_log
+    OUT="$(PATH="$PMBIN:$PATH" CLAUDECODE=1 git -C "$R" worktree add "$WORK/$1-wt" fetched 2>&1)"
+    wait_unlocked "$R/.git/worktrees/$1-wt"
+    if [[ "$(grep -cE '^(pnpm|yarn|bun|npm) ' "$LOG")" -eq 0 ]] && grep -q "not synced automatically: .*$5" <<<"$OUT"; then
+        pass "$1: not synced automatically ($5)"
+    else
+        fail "$1: $(cat "$LOG"); $OUT"
+    fi
+}
+pm_safety pm-pnpmfile pnpm-lock.yaml .pnpmfile.cjs 'module.exports = {}' '.pnpmfile.cjs'
+pm_safety pm-yarnplugin yarn.lock .yarn/plugins/p.cjs 'module.exports = {}' '.yarn/plugins'
+pm_safety pm-link pnpm-lock.yaml pnpm-lock.yaml $'lockfileVersion: 9.0\nimporters:\n  .:\n    dependencies:\n      a: link:../a' 'local packages in pnpm-lock.yaml'
+R="$(pm_repo pm-plain pnpm-lock.yaml)"
+(cd "$R" && bash .cpf/scripts/install-hooks.sh >/dev/null)
+(cd "$R" && PATH="$PMBIN:$PATH" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
+fetch_branch README.md "unreviewed"
+reset_log
+OUT="$(PATH="$PMBIN:$PATH" CLAUDECODE=1 git -C "$R" worktree add "$WORK/pm-plain-wt" fetched 2>&1)"
+wait_unlocked "$R/.git/worktrees/pm-plain-wt"
+if grep -q "^pnpm install --frozen-lockfile | $WORK/pm-plain-wt\$" "$LOG"; then
+    pass "a plain pnpm project with a known lock syncs from any branch"
+else
+    fail "plain pnpm auto: $(cat "$LOG"); $OUT"
+fi
+
+
+# --- a turned-on linter that is installed nowhere --------------------------------
+# No sync step can install it: ensure finishes and says so, instead of
+# leaving the checkout stale with a command that cannot help. The gate
+# still fails on it.
+R="$(new_repo absent-linter)"
+printf '%s\n' '{"hooks": {"markdownlint": {"include": ["**/*.md"], "severity": "error"}, "verify-quality": {"orchestrator": "custom", "custom_command": "true", "severity": "error"}}}' >"$R/.cpf/policy.json"
+printf '# A\n' >"$R/a.md"
+git -C "$R" add -A
+git_commit "$R" "docs: a"
+if command -v markdownlint-cli2 >/dev/null 2>&1; then
+    echo "  (markdownlint-cli2 is on PATH; the absent-linter case does not apply)"
+else
+    pins "$R" ensure
+    ENSURE_RC="$RC" ENSURE_OUT="$OUT"
+    pins "$R" status
+    if [[ "$ENSURE_RC" -eq 0 && "$RC" -eq 0 ]] && grep -q 'note: markdownlint-cli2: .*not something a sync installs' <<<"$ENSURE_OUT"; then
+        pass "ensure completes and notes a linter no sync can install"
+    else
+        fail "absent linter: ensure rc=$ENSURE_RC status rc=$RC; $(tail -4 <<<"$ENSURE_OUT")"
+    fi
+    verify "$R" agent
+    expect "the gate still fails on the absent linter" "$RC" 2
+fi
+
+echo ""
+echo "Results: $PASSED passed, $FAILED failed"
+[[ "$FAILED" -eq 0 ]]

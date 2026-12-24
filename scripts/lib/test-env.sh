@@ -38,3 +38,24 @@ if _cpf_p="$(_cpf_test_real_bin jq)"; then
 fi
 unset _cpf_p
 export PATH
+
+# A suite that cannot run here: SKIP on a developer machine, a failure in
+# CI, where a skip would read as a pass.
+cpf_test_skip() {
+    if [[ -n "${CI:-}" ]]; then
+        echo "FAIL: cannot run in CI: $1"
+        exit 1
+    fi
+    echo "SKIP: $1"
+    exit 0
+}
+
+# Path of the shellcheck this repo pins (downloaded once, checksum
+# verified). For fixtures that take shellcheck from PATH: link it into a
+# directory put first on PATH, so the result does not depend on whether
+# the machine has a shellcheck, or which.
+cpf_test_pinned_shellcheck() {
+    local root
+    root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+    CPF_PROJECT_ROOT="$root" bash "$root/.claude-plugin/scaffold/common/.cpf/runtime/lib/cpf-shellcheck.sh" --print-path
+}

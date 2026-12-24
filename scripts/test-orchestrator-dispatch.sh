@@ -142,10 +142,11 @@ else
 fi
 
 # ===========================================================================
-# 3. orchestrator = "task" with test failing -> exit 0 + WARNING line
+# 3. orchestrator = "task" with test failing -> exit 2; with
+#    test_failures = "warn" -> exit 0 + WARNING line
 # ===========================================================================
 echo ""
-echo "=== orchestrator=task: test-fail = WARNING ==="
+echo "=== orchestrator=task: test-fail blocks, test_failures=warn warns ==="
 FIX="$WORKDIR/task-test-fail"
 mkdir -p "$FIX"
 write_policy "$FIX" '{
@@ -154,8 +155,19 @@ write_policy "$FIX" '{
   }
 }'
 run_hook "$FIX" CPF_TEST_TASK_BEHAVIOR=lint-pass-test-fail
+if [[ "$LAST_RC" -eq 2 ]] && grep -q 'FAIL: task test' <<<"$LAST_OUT"; then
+    pass "task orchestrator: test fail -> exit 2 (block stop)"
+else
+    fail "task orchestrator: test fail expected exit 2, got $LAST_RC"
+fi
+write_policy "$FIX" '{
+  "hooks": {
+    "verify-quality": { "orchestrator": "task", "severity": "error", "test_failures": "warn" }
+  }
+}'
+run_hook "$FIX" CPF_TEST_TASK_BEHAVIOR=lint-pass-test-fail
 if [[ "$LAST_RC" -eq 0 ]]; then
-    pass "task orchestrator: test fail -> exit 0"
+    pass "task orchestrator: test fail with test_failures=warn -> exit 0"
 else
     fail "task orchestrator: test fail expected exit 0, got $LAST_RC"
 fi

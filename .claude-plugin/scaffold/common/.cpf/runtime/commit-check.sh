@@ -27,14 +27,32 @@
 #
 # Rules:
 #   subject    conventional format (feat|fix|docs|style|refactor|perf|test|
-#              build|ci|chore|revert); commit subject over 72 chars warns;
-#              PR title must leave room for GitHub's " (#N)" suffix
+#              build|ci|chore|revert), with an optional ! for a breaking
+#              change; commit subject over 72 chars warns; PR title must
+#              leave room for GitHub's " (#N)" suffix.
+#              Git's own Revert "..." and Reapply "..." subjects pass; what
+#              they quote is not judged, and as a title they only warn on
+#              length. fixup!, squash! and amend! commits pass in
+#              --message-file and fail elsewhere: they must not land.
 #   prose      no emoji; no self-references, filler, marketing adjectives,
-#              or AI branding; "Claude" only as "Claude Code" (identifiers
-#              and paths such as CLAUDE_PROJECT_DIR are not words);
-#              no Co-Authored-By trailer
+#              or AI branding; "Claude" only as "Claude Code"; no
+#              "Generated with <AI tool>" line; no Co-Authored-By trailer.
+#              Identifiers, paths and URLs (CLAUDE_PROJECT_DIR,
+#              @anthropic-ai/sdk) are not words. The package name in a
+#              dependency bump is not branding, nor is GPT next to
+#              partition, MBR, UEFI, GUID or timer.
+#   emoji      what Unicode draws as a picture (Emoji_Presentation), flags,
+#              keycaps, anything followed by U+FE0F, and the text-style
+#              emoji of the Miscellaneous Symbols and Dingbats blocks
+#              (U+26A0, U+2764, U+2714). Plain symbols such as U+2713,
+#              U+2717, U+2605, U+2122, arrows and card suits pass.
 #   message    draft markers (WIP, TODO, ...) and body lines over 100
 #              chars warn
+#
+# --message-file reads the message as git will store it: see
+# _committed_message. Lengths count characters in every locale.
+#
+# Needs bash, git and POSIX tools only; no python3.
 #
 # Exit 0 when there are no errors (warnings allowed), 1 otherwise.
 
@@ -53,72 +71,283 @@ warn() {
     WARNINGS=$((WARNINGS + 1))
 }
 
-CONVENTIONAL_RE='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\(.+\))?: .+'
+CONVENTIONAL_RE='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\(.+\))?!?: .+'
+# git revert, git revert of a revert, and the same with GitHub's suffix.
+REVERT_RE='^(Revert|Reapply) ".+"( \(#[0-9]+\))?$'
+AUTOSQUASH_RE='^(fixup|squash|amend)! '
 
-_has_emoji() {
-    command -v python3 >/dev/null 2>&1 || return 1
-    python3 -c '
-import re, sys
-text = sys.stdin.read()
-pattern = re.compile(
-    "["
-    "\U0001F300-\U0001F9FF"
-    "\U00002600-\U000027BF"
-    "\U0000FE00-\U0000FE0F"
-    "\U0000200D"
-    "\U00002702-\U000027B0"
-    "\U0001FA00-\U0001FA6F"
-    "\U0001FA70-\U0001FAFF"
-    "]+",
-    re.UNICODE,
-)
-sys.exit(0 if pattern.search(text) else 1)
-' <<<"$1"
+# Characters in $1: UTF-8 bytes without the continuation bytes. ${#x}
+# counts bytes in the C locale, which CI and git hooks often run in.
+_char_count() {
+    printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | LC_ALL=C wc -c | tr -d ' '
 }
 
-# Return 0 if "Claude" appears as a standalone word, i.e. not in
-# "Claude Code" and not inside an identifier or path such as
-# CLAUDE_PROJECT_DIR or .claude/settings.json.
-_has_standalone_claude() {
-    # Collect the words first: under pipefail, grep -q exiting on an early
-    # match would make the upstream stages fail with SIGPIPE and the match
-    # read as no match.
-    local words
-    words="$(printf '%s\n' "$1" | sed 's/Claude Code//g' | tr -s '[:space:]' '\n' \
-        | sed "s/^[\"'(\[{<,;:!?]*//; s/[\"')\]}>,;:!?.]*\$//")"
-    grep -qix 'claude' <<<"$words"
+# Matched on the UTF-8 bytes in hex, so that no locale, grep or python3
+# decides the result. The three-byte ranges come from Unicode's
+# emoji-data.txt (18.0): see "emoji" in the rules above.
+_has_emoji() {
+    local hex
+    hex="$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\177' | od -An -v -tx1 | tr -s ' \n' ' ')"
+    [[ -n "${hex// /}" ]] || return 1
+    local re='ef b8 8f|e2 83 a3'
+    re="$re|e2 8c 9[ab]|e2 8f (a[9a-f]|b[0-389a])|e2 97 b[de]"
+    re="$re|e2 98 (8[0-4e]|9[1458d]|a[0236aef]|b[89a])"
+    re="$re|e2 99 (8[89a-f]|9[0-3]|a8|b[bef])"
+    re="$re|e2 9a (9[2-79bc]|a[017ab]|b[01de])"
+    re="$re|e2 9b (8[458ef]|9[134]|a[9a]|b[0-5789ad])"
+    re="$re|e2 9c (8[2589a-df]|9[246d]|a[18]|b[34])"
+    re="$re|e2 9d (8[47ce]|9[3-57]|a[34])|e2 9e (9[5-7]|b[0f])"
+    re="$re|e2 ac 9[bc]|e2 ad 9[05]"
+    re="$re|f0 9f (80 84|83 8f|85 (b[01ef])|86 (8e|9[1-9a])|87 (a[6-9a-f]|b.)|88 ..|89 9[01])"
+    re="$re|f0 9f (8[c-f]|9[0-8ab]) ..|f0 9f 99 8.|f0 9f 9f [ab].|f0 9f a[4-7] ..|f0 9f a9 b.|f0 9f a[ab] .."
+    grep -qE "(^| )($re)" <<<"$hex"
+}
+
+# The text as the prose rules read it: one line per paragraph, list item
+# or heading, so that a phrase wrapped over a line break is still one
+# phrase; typographic apostrophes as plain ones.
+_prose_lines() {
+    printf '%s\n' "$1" | tr -d '\r' | LC_ALL=C sed $'s/\xe2\x80\x99/\'/g' | LC_ALL=C awk '
+        {
+            line = $0
+            sub(/^[ \t]*(>[ \t]*)*/, "", line)
+            if (line == "") { if (open) printf "\n"; open = 0; next }
+            if (open && (line ~ /^([-*+]|[0-9]+[.)])[ \t]/ || line ~ /^([#|]|```|---)/)) {
+                printf "\n"; open = 0
+            }
+            printf "%s%s", (open ? " " : ""), line
+            open = 1
+        }
+        END { if (open) printf "\n" }'
+}
+
+# Prints the AI-name findings in <prose lines>, one word each: "claude"
+# (the word outside "Claude Code"), "brand" (another vendor or product),
+# "generated" (an attribution line).
+_ai_names() {
+    LC_ALL=C awk '
+        function trim(w) {
+            gsub(/^[^A-Za-z0-9@]+|[^A-Za-z0-9]+$/, "", w)
+            return w
+        }
+        # Is the word at [s, s + n) of <line> part of an identifier, path,
+        # domain, option or assignment?
+        function is_name(line, s, n, word, lower,    before, before2, after, after2) {
+            before = s > 1 ? substr(line, s - 1, 1) : " "
+            before2 = s > 2 ? substr(line, s - 2, 1) : " "
+            after = substr(line, s + n, 1)
+            after2 = substr(line, s + n + 1, 1)
+            if (after == "") after = " "
+            if (after2 == "") after2 = " "
+            if (before ~ /[A-Za-z0-9]/ || after ~ /[A-Za-z0-9]/) return 1
+            # _Claude_ is emphasis, claude_x and x_claude are not.
+            if (before == "_" && before2 ~ /[A-Za-z0-9_]/) return 1
+            if (after == "_" && after2 ~ /[A-Za-z0-9_]/) return 1
+            if (before ~ /[.\/@\\$%~#]/) return 1
+            if (before ~ /[=:]/ && before2 ~ /[A-Za-z0-9_]/) return 1
+            if (after ~ /[\/\\@=(]/) return 1
+            if (after ~ /[.:]/ && after2 ~ /[A-Za-z0-9\/]/) return 1
+            if (before == "-" && (before2 ~ /[A-Za-z0-9]/ || lower)) return 1
+            if (after == "-" && after2 ~ /[A-Za-z0-9]/ && (lower || after2 ~ /[0-9]/)) return 1
+            if (lower && (before == "`" || after == "`" || before == "*" || after == "*")) return 1
+            return 0
+        }
+        function find_claude(line,    low, off, p, s, word) {
+            gsub(/`[^`]*`/, "`x`", line)
+            low = tolower(line)
+            off = 0
+            while ((p = index(substr(low, off + 1), "claude")) > 0) {
+                s = off + p
+                word = substr(line, s, 6)
+                off = s + 5
+                if (substr(line, s, 11) == "Claude Code" && substr(line, s + 11, 1) !~ /[A-Za-z0-9_]/) continue
+                if (is_name(line, s, 6, word, word == "claude")) continue
+                return 1
+            }
+            return 0
+        }
+        # Drop the package names of a dependency bump: "bump a from 1 to 2",
+        # "bump a and b", "update dependency a to v2", "update a requirement
+        # from ~=1 to ~=2".
+        function drop_packages(line,    n, w, i, j, k, first, last, versioned, dep, bump, name, out) {
+            n = split(line, w, " ")
+            for (i = 1; i < n; i++) {
+                if (tolower(w[i]) !~ /^(bump|update|upgrade|downgrade|pin)s?$/) continue
+                bump = tolower(w[i]) ~ /^bump/
+                j = i + 1
+                dep = 0
+                while (j < n && tolower(w[j]) ~ /^(the|dependency|dependencies|package|packages|module|npm|pip)$/) {
+                    if (tolower(w[j]) != "the") dep = 1
+                    j++
+                }
+                first = j
+                while (j < n && (w[j] ~ /,$/ || tolower(w[j + 1]) == "and")) {
+                    j += (tolower(w[j + 1]) == "and") ? 2 : 1
+                }
+                last = j > n ? n : j
+                k = last + 1
+                versioned = 0
+                while (k <= n && tolower(w[k]) ~ /^(requirement|digest|action|orb|image|tag|docker|group|monorepo)$/) {
+                    if (tolower(w[k]) == "requirement") versioned = 1
+                    k++
+                }
+                versioned = versioned || (k < n && tolower(w[k]) ~ /^(from|to)$/ && w[k + 1] ~ /[0-9]/)
+                for (j = first; j <= last; j++) {
+                    name = trim(w[j])
+                    if (tolower(name) ~ /^(chat)?gpt/) continue
+                    if (versioned || ((dep || bump) && name == tolower(name))) w[j] = "x"
+                }
+            }
+            out = ""
+            for (i = 1; i <= n; i++) out = out w[i] " "
+            return out
+        }
+        function find_brand(line,    low, names, count, i, off, p, s, len, word, lower) {
+            low = tolower(line)
+            if (low !~ /openai|anthropic|gpt|copilot/) return 0
+            # A link whose text is a package name, link targets, URLs, and
+            # code spans that hold an identifier.
+            gsub(/\[`?[a-z@][^] A-Z]*`?\]\([^)]*\)/, "x", line)
+            gsub(/\]\([^)]*\)/, "]", line)
+            gsub(/[a-z]+:\/\/[^ ]+/, "x", line)
+            gsub(/`[^`A-Z]*`/, "x", line)
+            gsub(/`[^`]*[_().:\/=][^`]*`/, "x", line)
+            gsub(/dependency-name: *[^ ]+/, "x", line)
+            if (length(line) < 20000) line = drop_packages(line)
+            low = tolower(line)
+            if (low ~ /partition|(^|[^a-z])(mbr|guid|uefi|gdisk|sgdisk|parted|timers?)([^a-z]|$)/) {
+                while (match(low, /(^|[^a-z0-9_])gpt([^a-z0-9_]|$)/)) {
+                    low = substr(low, 1, RSTART) "   " substr(low, RSTART + 4)
+                    line = substr(line, 1, RSTART) "   " substr(line, RSTART + 4)
+                }
+            }
+            count = split("openai anthropic chatgpt gpt copilot", names, " ")
+            for (i = 1; i <= count; i++) {
+                len = length(names[i])
+                off = 0
+                while ((p = index(substr(low, off + 1), names[i])) > 0) {
+                    s = off + p
+                    word = substr(line, s, len)
+                    lower = (word == names[i])
+                    off = s + len - 1
+                    # A model name (GPT-4, gpt-4.1) is branding.
+                    if (names[i] ~ /gpt$/ && substr(line, s + len, 1) == "-" \
+                        && (s == 1 || substr(line, s - 1, 1) !~ /[A-Za-z0-9_\/.-]/)) return 1
+                    if (is_name(line, s, len, word, lower)) continue
+                    # "the openai 1.2.3 bump": a package with its version.
+                    if (lower && names[i] !~ /gpt$/ && substr(line, s + len, 8) ~ /^ v?[0-9]+[.][0-9]/) continue
+                    return 1
+                }
+            }
+            return 0
+        }
+        {
+            # "Claude/Copilot" are two words, not a path.
+            while (match($0, /(^|[ (])[A-Z][A-Za-z]*\/[A-Z][A-Za-z]*([ ,.;:)\/]|$)/)) {
+                s = RSTART + index(substr($0, RSTART), "/") - 1
+                $0 = substr($0, 1, s - 1) " " substr($0, s + 1)
+            }
+            low = tolower($0)
+            if (low ~ /claude/ && find_claude($0)) print "claude"
+            if (find_brand($0)) print "brand"
+            if (low ~ /^[^a-z]*(co-?)?(generated|written|created|authored|made|built|produced|powered|assisted) ((entirely|automatically) )?(with|by|using|via) (the )?[^a-z]*(claude|codex|chatgpt|copilot|github copilot|openai|anthropic|gemini|an? ai|ai)([^a-z]|$)/) print "generated"
+        }' <<<"$1"
+}
+
+# _says <extended regex> <prose lines>
+_says() {
+    LC_ALL=C grep -qiE "\\b($1)\\b" <<<"$2"
 }
 
 check_prose() {
-    local text="$1" label="$2"
+    local text="$1" label="$2" lines names
     if _has_emoji "$text"; then
         err "Emoji in $label."
     fi
-    if grep -qiE "\\b(I have|I've|I updated|I fixed|I added|I removed|I refactored|my changes)\\b" <<<"$text"; then
+    lines="$(_prose_lines "$text")"
+    if _says "I have|I've|I updated|I fixed|I added|I removed|I refactored|my changes" "$lines"; then
         err "Self-referential language in $label."
     fi
-    if grep -qiE "\\b(Certainly|I'd be happy to|As an AI|Happy to help)\\b" <<<"$text"; then
+    if _says "Certainly|I'd be happy to|As an AI|Happy to help" "$lines"; then
         err "AI filler language in $label."
     fi
-    if grep -qiE '\b(seamless|robust|powerful|elegant|streamlined|polished|enhanced|refined|beautified|improved efficiency)\b' <<<"$text"; then
+    if _says 'seamless|robust|powerful|elegant|streamlined|polished|enhanced|refined|beautified|improved efficiency' "$lines"; then
         err "Marketing adjective in $label."
     fi
-    if grep -qiE '\b(Anthropic|GPT|OpenAI|Copilot)\b' <<<"$text"; then
+    names="$(_ai_names "$lines")"
+    if [[ "$names" == *brand* ]]; then
         err "AI branding in $label."
     fi
-    if _has_standalone_claude "$text"; then
+    if [[ "$names" == *claude* ]]; then
         err "Standalone 'Claude' in $label (use 'Claude Code' if needed)."
     fi
-    if grep -qi 'Co-Authored-By:' <<<"$text"; then
+    if [[ "$names" == *generated* ]]; then
+        err "AI attribution line (\"Generated with ...\") in $label."
+    fi
+    if LC_ALL=C grep -qi 'Co-Authored-By:' <<<"$lines"; then
         err "Co-Authored-By trailer in $label."
     fi
 }
 
 check_subject() {
     local subject="$1" label="$2"
+    [[ "$subject" =~ $REVERT_RE ]] && return 0
+    if [[ "$subject" =~ $AUTOSQUASH_RE ]]; then
+        [[ "$MODE" == --message-file ]] && return 0
+        err "$label is a ${BASH_REMATCH[1]}! commit; squash it first (git rebase -i --autosquash)."
+        return 0
+    fi
     if ! grep -qE "$CONVENTIONAL_RE" <<<"$subject"; then
         err "$label does not match conventional commit format: type(scope)?: description"
     fi
+}
+
+# The part of a subject the prose rules apply to. A Revert or autosquash
+# subject quotes a commit that already exists.
+_own_subject() {
+    if [[ "$1" =~ $REVERT_RE || "$1" =~ $AUTOSQUASH_RE ]]; then
+        return 0
+    fi
+    printf '%s\n' "$1"
+}
+
+# _committed_message <file>: the message as git will store it. A commit-msg
+# hook gets the file before git's cleanup, which depends on:
+# - whether an editor was used: git sets GIT_EDITOR=: for the hook when
+#   not (commit -m, -F, --no-edit). "#" lines are then part of the message,
+#   and CI would judge them; after an editor they are dropped;
+# - commit.cleanup and core.commentChar / core.commentString;
+# - commit -v: the diff below the scissors line is dropped.
+# A --cleanup option on the command line is not visible to a hook.
+_committed_message() {
+    local file="$1" editor=1 comment mode
+    comment="$(git config --get-regexp '^core\.comment(char|string)$' 2>/dev/null | tail -n 1 || true)"
+    comment="${comment#* }"
+    if [[ "$comment" == auto ]]; then
+        # Git picked a character that starts no line of the message; its
+        # own comment block is at the end of the file.
+        comment="$(LC_ALL=C awk 'NF { c = substr($0, 1, 1) } END { print c }' "$file")"
+        [[ "$comment" == ['#;@!$%^&|:'] ]] || comment="#"
+    fi
+    comment="${comment:-#}"
+    if [[ "${GIT_EDITOR:-}" == ":" ]] \
+        && ! grep -qF -- "$comment Please enter the commit message" "$file"; then
+        editor=0
+    fi
+    mode="$(git config --get commit.cleanup 2>/dev/null || true)"
+    case "$mode" in
+        verbatim | whitespace | strip) ;;
+        scissors) mode="whitespace" ;;
+        *) if [[ "$editor" -eq 1 ]]; then mode="strip"; else mode="whitespace"; fi ;;
+    esac
+    CPF_COMMENT="$comment" LC_ALL=C awk -v editor="$editor" -v mode="$mode" '
+        BEGIN {
+            comment = ENVIRON["CPF_COMMENT"]
+            cut = comment " ------------------------ >8 ------------------------"
+        }
+        editor && $0 == cut { exit }
+        mode == "strip" && index($0, comment) == 1 { next }
+        { print }' "$file"
 }
 
 check_message() {
@@ -127,18 +356,21 @@ check_message() {
         err "Empty $label."
         return 0
     fi
-    local subject
+    # Git drops leading blank lines.
+    msg="$(awk 'NF { seen = 1 } seen' <<<"$msg")"
+    local subject length
     subject="$(head -n 1 <<<"$msg")"
     check_subject "$subject" "Subject of $label"
-    if [[ ${#subject} -gt 72 ]]; then
-        warn "Subject of $label exceeds 72 characters (${#subject})."
+    length="$(_char_count "$subject")"
+    if [[ "$length" -gt 72 ]]; then
+        warn "Subject of $label exceeds 72 characters ($length)."
     fi
-    check_prose "$msg" "$label"
+    check_prose "$(_own_subject "$subject")"$'\n'"$(tail -n +2 <<<"$msg")" "$label"
     if grep -qE '\b(WIP|FIXME|TODO|XXX|DO NOT MERGE)\b' <<<"$msg"; then
         warn "Draft marker in $label."
     fi
     local long
-    long="$(tail -n +3 <<<"$msg" | awk 'length > 100 { n++ } END { print n + 0 }')"
+    long="$(tail -n +3 <<<"$msg" | LC_ALL=C tr -d '\200-\277' | LC_ALL=C awk 'length > 100 { n++ } END { print n + 0 }')"
     if [[ "$long" -gt 0 ]]; then
         warn "$long body line(s) of $label exceed 100 characters."
     fi
@@ -152,6 +384,10 @@ GITLAB_DRAFT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --message-file | --range | --title | --text-file)
+            if [[ $# -lt 2 ]]; then
+                echo "commit-check.sh: $1 needs a value" >&2
+                exit 2
+            fi
             MODE="$1"
             ARG="${2:-}"
             shift 2
@@ -181,19 +417,51 @@ done
 
 case "$MODE" in
     --message-file)
-        # git passes the message file; drop comment lines as git does.
-        check_message "$(grep -v '^#' "$ARG" || true)"
+        msg="$(_committed_message "$ARG")"
+        # A merge in progress with git's own message ("Merge branch ...",
+        # from git merge or git pull) is exempt, as merge commits are in
+        # --range. Only with MERGE_HEAD: a normal commit cannot use it.
+        if [[ "$msg" == "Merge "* && -f "$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true)" ]]; then
+            exit 0
+        fi
+        check_message "$msg"
         ;;
     --range)
+        # git reads a missing side as HEAD; in CI it is an unset variable.
+        case "$ARG" in
+            -* | ..* | *..) range_ok=0 ;;
+            *..*) range_ok=1 ;;
+            *) range_ok=0 ;;
+        esac
+        if [[ "$range_ok" -eq 0 ]]; then
+            echo "commit-check.sh: --range needs <base>..<head>, got '$ARG'" >&2
+            exit 2
+        fi
+        # List the commits first: read from a process substitution, a range
+        # git cannot resolve looks like an empty one and passes.
+        if ! shas="$(git rev-list --no-merges "$ARG" --)"; then
+            echo "commit-check.sh: --range $ARG: git cannot list the commits (see above); is the target branch fetched?" >&2
+            exit 1
+        fi
+        # In a shallow clone the list ends at the clone's edge without an
+        # error, and the commits beyond it would go unchecked.
+        shallow="$(git rev-parse --git-path shallow)"
+        if [[ -n "$shas" && -s "$shallow" ]] && grep -qxFf "$shallow" <<<"$shas"; then
+            echo "commit-check.sh: --range $ARG: the shallow clone ends inside the range; fetch the full history (git fetch --unshallow, or depth 0 in CI)" >&2
+            exit 1
+        fi
         while IFS= read -r sha; do
             [[ -z "$sha" ]] && continue
             msg="$(git log --format='%B' -n 1 "$sha")"
-            # Merge commits (branch updates, dependency bots) are exempt.
-            if grep -qE '^Merge ' <<<"$msg"; then
+            # Merge subjects (branch updates, dependency bots) are exempt.
+            # The subject only: a body line starting with "Merge " must
+            # not switch the rules off.
+            # Only in the forms git and GitHub write.
+            if [[ "$msg" =~ ^Merge\ (branch|branches|remote-tracking\ branch|remote-tracking\ branches|pull\ request|tag|commit)\  ]]; then
                 continue
             fi
             check_message "$msg" "commit ${sha:0:7}"
-        done < <(git rev-list --no-merges "$ARG")
+        done <<<"$shas"
         ;;
     --title)
         # With --gitlab-draft: a GitLab draft MR title starts with Draft:,
@@ -210,18 +478,25 @@ case "$MODE" in
             suffix=" (#${PR_NUMBER})"
             max=$((72 - ${#suffix}))
         fi
-        if [[ ${#ARG} -gt "$max" ]]; then
-            msg="PR title is ${#ARG} chars; max $max so the squash subject stays within 72."
-            if [[ "$TITLE_LENGTH" == warn ]]; then
+        length="$(_char_count "$ARG")"
+        if [[ "$length" -gt "$max" ]]; then
+            msg="PR title is $length chars; max $max so the squash subject stays within 72."
+            # GitHub and git write Revert titles around the original one.
+            if [[ "$TITLE_LENGTH" == warn || "$ARG" =~ $REVERT_RE ]]; then
                 warn "$msg"
             else
                 err "$msg"
             fi
         fi
-        check_prose "$ARG" "PR title"
+        check_prose "$(_own_subject "$ARG")" "PR title"
         ;;
     --text-file)
-        check_prose "$(cat "$ARG")" "PR description"
+        # Read first: a failing cat inside the argument would be ignored.
+        if ! text="$(cat -- "$ARG")"; then
+            echo "commit-check.sh: --text-file: cannot read '$ARG'" >&2
+            exit 1
+        fi
+        check_prose "$text" "PR description"
         ;;
     *)
         echo "Usage: commit-check.sh --message-file F | --range A..B | --title T [--pr N] [--title-length warn] [--gitlab-draft] | --text-file F" >&2

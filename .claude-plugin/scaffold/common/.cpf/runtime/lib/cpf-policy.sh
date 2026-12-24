@@ -73,88 +73,69 @@ cpf_validate_policy() {
         echo "ERROR: $file must be an object with a top-level \"hooks\" object" >&2
         return 4
     fi
+    # The same rules as cpf-policy.schema.json (test-policy.sh compares
+    # them key by key).
     local errors
-    errors="$(jq -r '
-        def allowed_keys: [
-            "include","exclude","orchestrator","severity",
-            "on_missing_runner","on_missing_tests","custom_command"
-        ];
-        def orch_values:   ["none","task","custom"];
-        def sev_values:    ["error","warning","info"];
-        def runner_values: ["warn","skip"];
-        def tests_values:  ["warn","skip"];
-        .hooks
-        | to_entries[]
-        | . as $e
-        | [
-            ( if ($e.value | has("orchestrator"))
-                and (orch_values | index($e.value.orchestrator)) == null
-                then "\($e.key): invalid orchestrator \"\($e.value.orchestrator)\" (allowed: \(orch_values | join(", ")))"
-              else empty end ),
-            ( if ($e.value | has("severity")) | not
-                then "\($e.key): missing required field \"severity\""
-              elif (sev_values | index($e.value.severity)) == null
-                then "\($e.key): invalid severity \"\($e.value.severity)\" (allowed: \(sev_values | join(", ")))"
-              else empty end ),
-            ( if ($e.value | has("on_missing_runner"))
-                and (runner_values | index($e.value.on_missing_runner)) == null
-                then "\($e.key): invalid on_missing_runner \"\($e.value.on_missing_runner)\" (allowed: \(runner_values | join(", ")))"
-              else empty end ),
-            ( if ($e.value | has("on_missing_tests"))
-                and (tests_values | index($e.value.on_missing_tests)) == null
-                then "\($e.key): invalid on_missing_tests \"\($e.value.on_missing_tests)\" (allowed: \(tests_values | join(", ")))"
-              else empty end ),
-            ( $e.value
-              | keys[]
-              | . as $k
-              | if (allowed_keys | index($k)) == null
-                  then "\($e.key): unknown field \"\($k)\""
-                else empty end ),
-            ( if $e.value.orchestrator == "custom" then
-                if ($e.value | has("custom_command")) | not
-                  then "\($e.key): orchestrator \"custom\" requires non-empty \"custom_command\""
-                elif ($e.value.custom_command | type) != "string"
-                  then "\($e.key): \"custom_command\" must be a string"
-                elif ($e.value.custom_command | length) == 0
-                  then "\($e.key): orchestrator \"custom\" requires non-empty \"custom_command\""
-                else empty end
-              else empty end )
-          ]
-        | .[]
-    ' "$file" 2>/dev/null)"
+    if ! errors="$(jq -r '
+        # Value errors of one key, prefixed with its section.
+        def enum($at; $k; $allowed):
+            if has($k) and (.[$k] as $v | any($allowed[]; . == $v) | not)
+            then "\($at): invalid \($k) \"\(.[$k])\" (allowed: \($allowed | join(", ")))"
+            else empty end;
+        def typed($at; $k; $want):
+            if has($k) and (.[$k] | type) != $want
+            then "\($at): \($k) must be a \($want)" else empty end;
+        def strings($at; $k):
+            if has($k) and ((.[$k] | type) != "array" or any(.[$k][]; type != "string"))
+            then "\($at): \($k) must be an array of strings" else empty end;
+        def known($at; $allowed):
+            keys[] | . as $k | select(any($allowed[]; . == $k) | not)
+            | "\($at): unknown field \"\($k)\"";
+        def section($name; check):
+            if has($name) | not then empty
+            elif (.[$name] | type) != "object" then "\($name): must be an object"
+            else .[$name] | check end;
 
-    local pin_errors
-    pin_errors="$(jq -r '
-        if has("pins") | not then empty
-        elif (.pins | type) != "object" then "pins: must be an object"
-        else
-          ( .pins | keys[] | select(. != "severity") | "pins: unknown field \"\(.)\"" ),
-          ( .pins.severity as $s
-            | if (.pins | has("severity")) and ((["warn","error"] | index($s)) == null)
-                then "pins: invalid severity \"\($s)\" (allowed: warn, error)"
-              else empty end )
-        end
-    ' "$file" 2>/dev/null)"
-    if [[ -n "$pin_errors" ]]; then
-        errors="${errors:+$errors$'\n'}$pin_errors"
-    fi
-    local node_errors
-    node_errors="$(jq -r '
-        if has("node") | not then empty
-        elif (.node | type) != "object" then "node: must be an object"
-        else
-          ( .node | keys[] | select(. != "root") | "node: unknown field \"\(.)\"" ),
-          ( .node.root as $r
-            | if (.node | has("root")) | not then empty
-              elif ($r | type) != "string" or ($r | length) == 0
-                then "node: root must be a non-empty string"
-              elif ($r | startswith("/")) or ($r | test("(^|/)\\.\\.(/|$)"))
-                then "node: root must be a path inside the project (\"\($r)\")"
-              else empty end )
-        end
-    ' "$file" 2>/dev/null)"
-    if [[ -n "$node_errors" ]]; then
-        errors="${errors:+$errors$'\n'}$node_errors"
+        ( keys[] | select(. as $k | any("_comment", "$schema", "hooks", "pins", "node", "toolchain"; . == $k) | not)
+          | "unknown top-level field \"\(.)\"" ),
+        typed("policy"; "_comment"; "string"),
+        typed("policy"; "$schema"; "string"),
+        # A key that starts with "_" is a note, not a hook.
+        ( .hooks | to_entries[] | select(.key | startswith("_") | not) | .key as $h | .value
+          | if type != "object" then "\($h): must be an object" else
+              known($h; ["include","exclude","orchestrator","severity","on_missing_runner",
+                         "on_missing_tests","test_failures","custom_command"]),
+              strings($h; "include"),
+              strings($h; "exclude"),
+              enum($h; "orchestrator"; ["none","task","custom"]),
+              ( if has("severity") then enum($h; "severity"; ["error","warning","info"])
+                else "\($h): missing required field \"severity\"" end ),
+              enum($h; "on_missing_runner"; ["fail","warn","skip"]),
+              enum($h; "on_missing_tests"; ["warn","skip"]),
+              enum($h; "test_failures"; ["fail","warn"]),
+              ( if has("custom_command") and (.custom_command | type) != "string"
+                  then "\($h): \"custom_command\" must be a string"
+                elif .orchestrator == "custom" and ((.custom_command // "") == "")
+                  then "\($h): orchestrator \"custom\" requires non-empty \"custom_command\""
+                else empty end )
+            end ),
+        section("pins";
+            known("pins"; ["severity"]),
+            enum("pins"; "severity"; ["warn","error"])),
+        section("node";
+            known("node"; ["root"]),
+            ( if has("root") | not then empty
+              elif (.root | type) != "string" or .root == "" then "node: root must be a non-empty string"
+              elif .root | startswith("/") or contains("..")
+                then "node: root must be a path inside the project, without \"..\" (\"\(.root)\")"
+              else empty end )),
+        section("toolchain";
+            known("toolchain"; ["sync_command", "sync_on_switch"]),
+            typed("toolchain"; "sync_command"; "string"),
+            typed("toolchain"; "sync_on_switch"; "boolean"))
+    ' "$file" 2>&1)"; then
+        # A validator that cannot finish has not validated anything.
+        errors="the policy could not be checked: $errors"
     fi
 
     if [[ -n "$errors" ]]; then

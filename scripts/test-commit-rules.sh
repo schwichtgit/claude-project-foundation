@@ -102,6 +102,12 @@ check 0 "feat: add login"
 check 0 "fix(auth): resolve token expiry"
 check 0 "docs: update Claude Code usage"
 check 0 "fix: read CLAUDE_PROJECT_DIR in .claude/settings.json"
+check 0 "feat!: drop node 18"
+check 0 "feat(api)!: drop v1"
+check 0 "chore: bump openai from 1.0 to 1.1"
+check 0 "chore: bump @anthropic-ai/sdk to 1.2"
+check 0 "fix: read GPT partition tables"
+check 0 "docs: mark finished steps with ✓"
 
 echo ""
 echo "=== rejected everywhere ==="
@@ -115,6 +121,105 @@ check 1 "feat: switch to OpenAI"
 check 1 "fix: beautified the parser"
 check 1 "perf: improved efficiency of the parser"
 check 1 "fix: apply my changes to the parser"
+check 1 "feat: add star ⭐"
+check 1 "docs: add flag 🇩🇪"
+check 1 "docs: show Claude's output"
+check 1 "docs: by **Claude**"
+check 1 "docs: see [Claude](https://claude.ai)"
+check 1 "feat: switch to openai"
+check 1 "feat: use GPT-4 for summaries"
+check 1 "feat drop the colon"
+
+echo ""
+echo "=== names, branding, emoji: commit-check.sh --title in two locales ==="
+# One "<expected exit> <title>" per line.
+title_table() {
+    local want title lc rc bad=0
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        want="${line%% *}"
+        title="${line#* }"
+        for lc in C en_US.UTF-8; do
+            rc=0
+            LC_ALL="$lc" bash "$REPO/.cpf/runtime/commit-check.sh" --title "$title" >/dev/null 2>&1 || rc=$?
+            if [[ "$rc" -ne "$want" ]]; then
+                fail "LC_ALL=$lc: expected $want, got $rc: $title"
+                bad=1
+            fi
+        done
+    done
+    [[ "$bad" -eq 0 ]] && pass "$1"
+}
+title_table "Claude: the word, identifiers, the product name" <<'EOF'
+0 docs: see Claude Code
+1 docs: Claude's output
+1 docs: by **Claude**
+1 docs: by _Claude_
+1 docs: [Claude](https://claude.ai)
+1 docs: Claude-generated text
+1 docs: Claude: does it
+1 docs: ask Claude.
+1 docs: Claude’s output
+0 docs: claude-code and claude.ai and /claude and ~/.claude/x
+0 docs: use claude_x, CLAUDE.md, .claude/settings.json, $CLAUDE
+0 docs: Works in [Claude Code](https://claude.com/claude-code)
+0 docs: run `claude --version`
+1 docs: Claude Codex
+1 docs: Claude Opus
+0 docs: Claude Code's hooks
+1 docs: "Claude" quoted
+1 docs: update claude integration
+EOF
+title_table "vendors: branding fails; packages, identifiers, GPT disks pass" <<'EOF'
+0 chore: bump openai from 1.0 to 1.1
+0 chore: bump @anthropic-ai/sdk to 1.2
+0 chore(deps): bump openai
+0 chore(deps): bump openai and anthropic
+0 chore(deps): bump openai, anthropic, and gitpython from 1 to 2
+0 chore(deps): update dependency openai to v4.5.0
+0 chore: update openai requirement from ~=1.0 to ~=1.1
+0 chore: Bump OpenAI from 2.0 to 2.1
+0 chore: Bump Azure.AI.OpenAI from 2.0 to 2.1
+0 fix: read GPT partition tables
+0 fix: convert MBR to GPT
+0 fix: reset the GPT timer
+0 docs: call api.openai.com via langchain-openai
+0 fix: read OPENAI_API_KEY and src/OpenAI/Client.php
+1 feat: switch to OpenAI
+1 feat: switch to openai
+1 feat: use GPT-4 for it
+1 feat: use gpt-4.1 for it
+1 feat: ChatGPT export
+1 feat: GPT summaries
+1 feat: Anthropic/OpenAI support
+1 docs: by GitHub Copilot
+1 chore: bump GPT to 5
+1 docs: ask OpenAI's API
+0 docs: edit .github/copilot-instructions.md
+1 docs: Claude/Copilot support
+0 docs: edit App/Http/OpenAI.php
+EOF
+title_table "emoji: pictures fail, plain symbols and other scripts pass" <<'EOF'
+1 docs: ⭐ new
+1 docs: 🇩🇪
+1 docs: 1️⃣ x
+1 docs: ✅
+1 docs: ⚠ x
+1 docs: ✔ x
+0 docs: ✓ ✗ ★ → ➜ ™ © ♠ é ü 漢字 … –
+0 docs: क्‍ष zwj
+1 docs: 🚀
+1 docs: 🫠
+EOF
+title_table "git's own subjects and autosquash commits in a title" <<'EOF'
+0 Revert "feat: a robust thing"
+0 Revert "feat: x (#12)" (#13)
+0 Reapply "feat: x"
+1 Revert the thing
+1 fixup! feat: x
+1 squash! feat: x
+1 amend! feat: x
+EOF
 
 echo ""
 echo "=== PR title length: error by default, warning on request (bot PRs) ==="
@@ -135,6 +240,176 @@ if ! bash "$CC" --title "bump prettier" --title-length warn >/dev/null 2>&1; the
     pass "--title-length warn keeps the conventional format rule"
 else
     fail "--title-length warn skipped the format rule"
+fi
+
+# Characters, not bytes, whatever the locale.
+UMLAUTS="fix: $(printf 'ü%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 \
+    31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67)"
+for lc in C en_US.UTF-8; do
+    if LC_ALL="$lc" bash "$CC" --title "$UMLAUTS" >/dev/null 2>&1 \
+        && ! LC_ALL="$lc" bash "$CC" --title "${UMLAUTS}x" >/dev/null 2>&1; then
+        pass "title length counts characters with LC_ALL=$lc"
+    else
+        fail "title length is wrong with LC_ALL=$lc"
+    fi
+done
+if OUT="$(bash "$CC" --title "Revert \"$LONG_TITLE\"" --pr 62 2>&1)" && grep -q 'WARN: PR title is' <<<"$OUT"; then
+    pass "a Revert title over the limit warns: GitHub wrote it"
+else
+    fail "a long Revert title: $OUT"
+fi
+
+echo ""
+echo "=== prose over line breaks, attribution, no python3 needed ==="
+TEXT="$WORKDIR/text.md"
+text_rc() {
+    printf '%s\n' "$1" >"$TEXT"
+    local rc=0
+    bash "$CC" --text-file "$TEXT" >/dev/null 2>&1 || rc=$?
+    echo "$rc"
+}
+expect_text() {
+    if [[ "$(text_rc "$3")" == "$1" ]]; then pass "$2"; else fail "$2"; fi
+}
+expect_text 0 "Claude Code wrapped over a line break" $'This documents how Claude\nCode runs hooks.'
+expect_text 0 "Claude Code wrapped in a list item and a quote" $'- see Claude\n  Code\n\n> with Claude\n> Code'
+expect_text 1 "Claude at the end of a paragraph, Code in the next" $'Written by Claude\n\nCode follows.'
+expect_text 1 "a banned phrase wrapped over a line break" $'It shows improved\nefficiency.'
+expect_text 0 "words of two paragraphs are no phrase" $'For users I\n\nhave been told'
+expect_text 1 "Generated with Claude" 'Generated with [Claude](https://claude.ai)'
+expect_text 1 "Generated with Claude Code" 'Generated with [Claude Code](https://claude.com/claude-code)'
+expect_text 0 "a link to Claude Code" 'Works in [Claude Code](https://claude.com/claude-code)'
+expect_text 0 "generated files are no attribution" 'The files are generated by the build.'
+expect_text 1 "typographic apostrophe" $'I\xe2\x80\x99ve done it.'
+# shellcheck disable=SC2016  # Markdown code spans
+DEPENDABOT='chore(deps): bump openai
+
+Bumps the ai group with 2 updates: [openai](https://github.com/openai/openai-python) and [anthropic](https://github.com/anthropics/anthropic-sdk-python).
+
+
+Updates `openai` from 3.59.0 to 3.62.2
+- [Release notes](https://github.com/openai/openai-python/releases)
+- [Commits](https://github.com/openai/openai-python/compare/v3.59.0...v3.62.2)
+
+---
+updated-dependencies:
+- dependency-name: openai
+  dependency-version: 3.62.2
+  dependency-type: direct:production
+- dependency-name: "@anthropic-ai/sdk"
+  dependency-version: 1.2.0
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>'
+expect_text 0 "the body of a Dependabot commit" "$DEPENDABOT"
+STUB="$WORKDIR/stub"
+mkdir -p "$STUB"
+printf '#!/bin/sh\necho "No version is set for shim" >&2\nexit 1\n' >"$STUB/python3"
+chmod +x "$STUB/python3"
+if PATH="$STUB:$PATH" bash "$CC" --title "feat: rocket 🚀" >/dev/null 2>&1; then
+    fail "an emoji passes when python3 does not run"
+else
+    pass "emoji are found when python3 does not run"
+fi
+
+echo ""
+echo "=== the message git will store: hook and CI agree ==="
+CM="$WORKDIR/cm"
+git init -q -b feat/x "$CM"
+mkdir -p "$CM/.cpf"
+cp -R "$SCAFFOLD/runtime" "$CM/.cpf/runtime"
+cp "$SCAFFOLD/scripts/hooks/commit-msg" "$CM/.git/hooks/commit-msg"
+chmod +x "$CM/.git/hooks/commit-msg"
+git -C "$CM" commit -q --allow-empty --no-verify -m "chore: base"
+# An editor that puts $EDIT_TEXT before what git wrote.
+cat >"$WORKDIR/editor" <<'EOF'
+#!/bin/bash
+{ printf '%b' "$EDIT_TEXT"; cat "$1"; } >"$1.new" && mv "$1.new" "$1"
+EOF
+chmod +x "$WORKDIR/editor"
+# commit_case <hook verdict> <label> <git commit args...>: the verdict of the
+# hook, and the same from --range on what git stored.
+commit_case() {
+    local want="$1" label="$2" rc=0 ci=0 head
+    shift 2
+    git -C "$CM" reset -q --hard
+    head="$(git -C "$CM" rev-parse HEAD)"
+    # In a tracked file: only commit -v shows these words.
+    echo "robust, I have it, Claude $RANDOM" >>"$CM/f.txt"
+    git -C "$CM" add f.txt
+    (cd "$CM" && GIT_EDITOR="${CASE_EDITOR-$WORKDIR/editor}" git "$@") >"$WORKDIR/cm.log" 2>&1 || rc=1
+    if [[ "$rc" -ne "$want" ]]; then
+        fail "$label: hook verdict $rc, expected $want: $(tr '\n' ';' <"$WORKDIR/cm.log")"
+        return
+    fi
+    if [[ "$rc" -eq 1 ]]; then
+        (cd "$CM" && GIT_EDITOR="${CASE_EDITOR-$WORKDIR/editor}" git "$1" --no-verify "${@:2}") >/dev/null 2>&1
+    fi
+    if [[ "$(git -C "$CM" rev-parse HEAD)" == "$head" ]]; then
+        fail "$label: nothing was committed"
+        return
+    fi
+    (cd "$CM" && bash .cpf/runtime/commit-check.sh --range "$head..HEAD") >/dev/null 2>&1 || ci=1
+    if [[ "$ci" -eq "$want" ]]; then
+        pass "$label: hook and CI say $want"
+    else
+        fail "$label: hook says $want, CI says $ci"
+    fi
+}
+export EDIT_TEXT=""
+commit_case 1 "commit -m keeps a # line" commit -m "feat: x" -m "# I have done it"
+commit_case 0 "commit -m with a harmless # line" commit -m "feat: x" -m "# Heading"
+EDIT_TEXT='feat: x\n\n# I have a comment\n' commit_case 0 "an editor's # lines are comments" commit
+EDIT_TEXT='feat: x\n' commit_case 0 "commit -v: the diff is not the message" commit -v
+EDIT_TEXT='\n\nfeat: x\n' commit_case 0 "leading blank lines" commit
+CASE_EDITOR=: commit_case 1 "GIT_EDITOR=: from the user, comments stripped" commit -e -m "feat: I have x"
+CASE_EDITOR=: commit_case 0 "GIT_EDITOR=: from the user, git's template" commit -e -v -m "feat: x"
+git -C "$CM" config commit.verbose true
+EDIT_TEXT='feat: x\n' commit_case 0 "commit.verbose" commit
+git -C "$CM" config --unset commit.verbose
+git -C "$CM" config commit.cleanup whitespace
+EDIT_TEXT='feat: x\n\n# I have a line\n' commit_case 1 "commit.cleanup=whitespace keeps # lines" commit
+git -C "$CM" config commit.cleanup scissors
+EDIT_TEXT='feat: x\n\n# I have a line\n' commit_case 1 "commit.cleanup=scissors keeps # lines" commit
+EDIT_TEXT='feat: x\n' commit_case 0 "commit.cleanup=scissors cuts at the scissors" commit
+git -C "$CM" config commit.cleanup strip
+commit_case 0 "commit.cleanup=strip drops # lines of -m" commit -m "feat: x" -m "# I have done it"
+git -C "$CM" config --unset commit.cleanup
+git -C "$CM" config core.commentChar ";"
+EDIT_TEXT='feat: x\n\n; I have a comment\n' commit_case 0 "core.commentChar: its lines are comments" commit
+EDIT_TEXT='feat: x\n\n# I have a line\n' commit_case 1 "core.commentChar: # lines are text" commit
+git -C "$CM" config --unset core.commentChar
+printf 'feat: gr\374n, Claude did\n' >"$WORKDIR/latin1"
+git -C "$CM" config i18n.commitEncoding ISO-8859-1
+commit_case 1 "a Latin-1 message" commit -F "$WORKDIR/latin1"
+git -C "$CM" config --unset i18n.commitEncoding
+
+# Allowed in the hook, not in CI.
+hook_only() {
+    local label="$1" rc=0
+    shift
+    echo "$RANDOM" >>"$CM/f.txt"
+    git -C "$CM" add f.txt
+    (cd "$CM" && GIT_EDITOR=true git "$@") >/dev/null 2>&1 || rc=1
+    if [[ "$rc" -eq 0 ]] && ! (cd "$CM" && bash .cpf/runtime/commit-check.sh --range HEAD~1..HEAD) >/dev/null 2>&1; then
+        pass "$label: accepted locally, rejected in CI"
+    else
+        fail "$label: hook verdict $rc, or CI accepts it"
+    fi
+}
+git -C "$CM" commit -q --allow-empty --no-verify -m "feat: target"
+TARGET="$(git -C "$CM" rev-parse HEAD)"
+hook_only "fixup!" commit --fixup "$TARGET"
+hook_only "squash!" commit --squash "$TARGET" -m "more"
+hook_only "amend!" commit --fixup "amend:$TARGET"
+echo "more" >>"$CM/f.txt"
+git -C "$CM" commit -q -a --no-verify -m "feat: a robust thing"
+if (cd "$CM" && git revert --no-edit HEAD) >/dev/null 2>&1 \
+    && (cd "$CM" && git revert --no-edit HEAD) >/dev/null 2>&1 \
+    && (cd "$CM" && bash .cpf/runtime/commit-check.sh --range HEAD~2..HEAD) >/dev/null 2>&1; then
+    pass "git revert, and the revert of a revert, pass the hook and CI"
+else
+    fail "git revert is rejected: $(git -C "$CM" log -2 --format=%s | tr '\n' ';')"
 fi
 
 echo ""
@@ -197,6 +472,50 @@ if grep -qF -- "$GL_CALL" "$REPO_ROOT/.claude-plugin/scaffold/gitlab/ci/gitlab/g
 else
     fail "--gitlab-draft wiring in the CI templates is wrong"
 fi
+
+echo ""
+echo "=== merges: git's own message passes, nothing else gets the exemption ==="
+MR="$(mktemp -d)"
+git -C "$MR" init -q -b main
+mkdir -p "$MR/.cpf"
+cp -R "$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime" "$MR/.cpf/runtime"
+git -C "$MR" commit -q --allow-empty -m "chore: base"
+git -C "$MR" switch -q -c side
+echo side >"$MR/side.txt" && git -C "$MR" add side.txt && git -C "$MR" commit -q -m "feat: side"
+git -C "$MR" switch -q main
+echo main >"$MR/main.txt" && git -C "$MR" add main.txt && git -C "$MR" commit -q -m "feat: main"
+cp "$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/scripts/hooks/commit-msg" "$MR/.git/hooks/commit-msg"
+chmod +x "$MR/.git/hooks/commit-msg"
+if (cd "$MR" && git merge -q --no-ff --no-edit side) >/dev/null 2>&1; then
+    pass "git merge with the default message passes commit-msg"
+else
+    fail "git merge with the default message is rejected"
+fi
+if (cd "$MR" && git commit -q --allow-empty -m "Merge my things") >/dev/null 2>&1; then
+    fail "a normal commit used the merge exemption"
+else
+    pass "a normal commit titled 'Merge ...' is still checked"
+fi
+BASE_SHA="$(git -C "$MR" rev-parse HEAD)"
+git -C "$MR" commit -q --no-verify --allow-empty -m "Added stuff" -m "Merge notes: see above"
+if (cd "$MR" && bash .cpf/runtime/commit-check.sh --range "$BASE_SHA..HEAD") >/dev/null 2>&1; then
+    fail "--range: a body line starting with 'Merge ' switched the rules off"
+else
+    pass "--range: a body line starting with 'Merge ' does not exempt a commit"
+fi
+git -C "$MR" commit -q --no-verify --allow-empty -m "Merge robust things"
+if (cd "$MR" && bash .cpf/runtime/commit-check.sh --range "HEAD~1..HEAD") >/dev/null 2>&1; then
+    fail "--range: any subject starting with 'Merge ' is exempt"
+else
+    pass "--range: only git's and GitHub's merge subjects are exempt"
+fi
+git -C "$MR" commit -q --no-verify --allow-empty -m "Merge branch 'main' into feat/x"
+if (cd "$MR" && bash .cpf/runtime/commit-check.sh --range "HEAD~1..HEAD") >/dev/null 2>&1; then
+    pass "--range: a rewritten 'Merge branch ...' commit is exempt"
+else
+    fail "--range: 'Merge branch ...' is rejected"
+fi
+rm -rf "$MR"
 
 echo ""
 echo "$PASSED of $TOTAL tests passed"

@@ -23,8 +23,7 @@ fail() {
 }
 
 if ! command -v go >/dev/null 2>&1; then
-    echo "SKIP: go not installed"
-    exit 0
+    cpf_test_skip "go not installed"
 fi
 
 WORK="$(mktemp -d)"

@@ -21,7 +21,8 @@ set -euo pipefail
 PROJECT_ROOT="${CPF_PROJECT_ROOT:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}}"
 VERSION=""
 if [[ -f "$PROJECT_ROOT/.tool-versions" ]]; then
-    VERSION="$(awk '$1 == "shellcheck" { print $2 }' "$PROJECT_ROOT/.tool-versions")"
+    # The first version of the first line counts, as in asdf and mise.
+    VERSION="$(awk '$1 == "shellcheck" { sub(/\r$/, ""); print $2; exit }' "$PROJECT_ROOT/.tool-versions")"
 fi
 if [[ -z "$VERSION" ]]; then
     echo "cpf-shellcheck: .tool-versions pins no shellcheck version" >&2

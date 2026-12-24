@@ -24,8 +24,7 @@ fail() {
 }
 
 if ! command -v npm >/dev/null 2>&1; then
-    echo "SKIP: npm not installed"
-    exit 0
+    cpf_test_skip "npm not installed"
 fi
 
 WORK="$(mktemp -d)"

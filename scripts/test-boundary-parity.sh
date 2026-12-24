@@ -148,20 +148,23 @@ printf '#   Scratch\n\n\n' >"$P/docs/scratch.md"
 expect "unformatted untracked scratch file" "2 0 0" "$(verdicts "$P")"
 
 echo ""
-echo "=== missing linters: ci fails, agent and git warn ==="
+echo "=== missing linters fail at every boundary ==="
 P="$(new_project nolinters)"
 rm "$P/node_modules"
 # Keep PATH free of any globally installed prettier/markdownlint.
 verdicts_no_global() {
     PATH="/usr/bin:/bin" verdicts "$1"
 }
-expect "node linters not installed" "0 0 2" "$(verdicts_no_global "$P")"
-if grep -q 'WARN: prettier not installed' "$WORKDIR/agent.log" \
-    && grep -q 'FAIL: prettier not installed' "$WORKDIR/ci.log"; then
-    pass "missing linters are reported (agent WARN, ci FAIL), not skipped silently"
-else
-    fail "missing-linter messages not found in the boundary logs"
-fi
+expect "node linters not installed" "2 2 2" "$(verdicts_no_global "$P")"
+for b in agent git ci; do
+    if grep -q 'FAIL: prettier not installed; [0-9]* file(s) not checked' "$WORKDIR/$b.log" \
+        && grep -q 'install and pin it: npm install --save-dev --save-exact prettier' "$WORKDIR/$b.log" \
+        && grep -q 'or turn it off: remove hooks.prettier' "$WORKDIR/$b.log"; then
+        pass "$b: the missing linter is named, with the ways out"
+    else
+        fail "$b: missing-linter message not found"
+    fi
+done
 
 echo ""
 echo "=== the runtime never references the plugin tree ==="

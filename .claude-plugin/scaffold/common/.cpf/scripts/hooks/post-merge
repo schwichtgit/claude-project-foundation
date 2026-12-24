@@ -1,0 +1,69 @@
+#!/bin/bash
+# cpf-managed-hook
+# Git post-merge hook: after git merge and git pull. Arg: <1 squash | 0>.
+#
+# Keeps the checkout's pinned toolchain in step with its pins: the cpf
+# checks runtime (.cpf/runtime/pins.sh trigger) decides, by the rules in
+# .cpf/runtime/lib/cpf-toolchain.sh. A new worktree syncs known pin
+# content (inline in a terminal, in the background inside Claude Code);
+# a branch switch, pull, or finished rebase that changes the pins reports
+# the command (and syncs known content with toolchain.sync_on_switch).
+# Rebase and bisect steps and file checkouts do nothing. The runtime runs
+# only when .cpf/runtime/ matches the trusted record (see below).
+#
+# A hook another tool installed here first (git-lfs, ...) was kept by
+# install-hooks.sh as post-merge.cpf-chained and runs first;
+# its exit status is this hook's. The cpf part never fails a git command.
+
+set -u
+
+# The trusted-runtime record: "<git hash-object> <path>" per file under
+# .cpf/runtime/, sorted by path. Inline here on purpose: this file is a
+# copy in the hooks dir (or the plugin's own file), never the checked-out
+# branch's, so the check runs no code the branch ships.
+_cpf_runtime_record() { # <checkout root>
+    local root="$1" f h i=0 out="" hashes files=()
+    [[ -d "$root/.cpf/runtime" ]] || return 1
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && files+=("$f")
+    done < <(cd "$root" && find -H .cpf/runtime -type f 2>/dev/null | LC_ALL=C sort)
+    [[ "${#files[@]}" -gt 0 ]] || return 1
+    hashes="$(cd "$root" && git hash-object --no-filters -- "${files[@]}" 2>/dev/null)" || return 1
+    while IFS= read -r h; do
+        [[ -n "$h" ]] || continue
+        out+="$h ${files[$i]}"$'\n'
+        i=$((i + 1))
+    done <<<"$hashes"
+    printf '%s' "$out"
+}
+
+# Return 0 when <root>'s .cpf/runtime/ matches the record install-hooks.sh
+# wrote ($(git rev-parse --git-common-dir)/cpf-runtime-trusted). Otherwise
+# print the one line and return 1: an automatic trigger never runs runtime
+# code that a checkout (a fetched branch) brought in unvetted.
+_cpf_runtime_trusted() { # <checkout root>
+    local root="$1" common record="" now=""
+    common="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+        git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
+    if [[ -n "$common" && -f "$common/cpf-runtime-trusted" ]]; then
+        record="$(<"$common/cpf-runtime-trusted")"
+        now="$(_cpf_runtime_record "$root")" || now=""
+    fi
+    if [[ -n "$record" && "$record" == "${now%$'\n'}" ]]; then
+        return 0
+    fi
+    echo "cpf: .cpf/runtime differs from the trusted copy; toolchain check skipped. Run: bash .cpf/runtime/pins.sh status (to trust this runtime: bash .cpf/scripts/install-hooks.sh)"
+    return 1
+}
+
+rc=0
+if [[ -x "$0.cpf-chained" ]]; then
+    "$0.cpf-chained" "$@" || rc=$?
+fi
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit "$rc"
+# Runtimes without toolchain support (a branch cut before it): nothing.
+if [[ -f "$ROOT/.cpf/runtime/lib/cpf-toolchain.sh" ]] && _cpf_runtime_trusted "$ROOT"; then
+    CLAUDE_PROJECT_DIR="$ROOT" bash "$ROOT/.cpf/runtime/pins.sh" trigger post-merge "$@" </dev/null || true
+fi
+exit "$rc"

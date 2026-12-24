@@ -63,6 +63,7 @@ report() { # <policy key> <exts>
         ext="${f##*.}"
         [[ "$f" == *.* ]] || continue
         [[ " $exts " == *" $ext "* ]] || continue
+        cpf_tool_skips_lockfile "$tool" "$f" && continue
         grep -Fxq -- "$f" <<<"$covered" && continue
         if [[ "${#excludes[@]}" -gt 0 ]] && cpf_path_matches_any "$f" "${excludes[@]}"; then
             continue

@@ -70,7 +70,7 @@ if [[ -s "$R" ]]; then
     pass "report written to the git dir by default"
     expect "report verdict" "$(jq -r .verdict "$R")" pass
     expect "report boundary" "$(jq -r .boundary "$R")" agent
-    expect "gate ids" "$(jq -r '[.gates[].id] | join(",")' "$R")" "shellcheck,prettier,markdownlint,project"
+    expect "gate ids" "$(jq -r '[.gates[].id] | join(",")' "$R")" "toolchain-stamp,shellcheck,prettier,markdownlint,project,language"
     expect "prettier file count" "$(jq -r '.gates[] | select(.id == "prettier") | .files' "$R")" 1
     expect "prettier tool source" "$(jq -r '.gates[] | select(.id == "prettier") | .tool_source' "$R")" node_modules
     if jq -e '[.gates[].duration_ms] | all(type == "number" and . >= 0)' "$R" >/dev/null; then
@@ -115,6 +115,81 @@ else
 fi
 expect "missing report renders a notice and exits 0" \
     "$(bash "$RUNTIME_SRC/report.sh" github "$WORK/none.json" >/dev/null 2>&1; echo $?)" 0
+
+# --- renderers: hostile content ---
+# Tool output and titles are data: they must not end the code fence, add
+# table columns or HTML, or make the XML invalid.
+FENCE='```'
+jq -n --arg fence "$FENCE" '
+  {runtime_version: "0", boundary: "ci", verdict: "fail", failed: 1, warnings: 0, duration_ms: 10,
+   gates: [
+     {id: "a", title: "a|b <i>*x*</i>\nnext `c`", verdict: "fail", failed: 1, duration_ms: 1,
+      files: 1, tool_source: "p|q", detail: ("before\n" + $fence + "\n## injected\n" + $fence + "``\nafter")},
+     {id: "b", title: "plain", verdict: "warn", failed: 0, duration_ms: 1,
+      files: null, tool_source: null, detail: "bad \ufffe\uffff\u0007\u001b[31m <&>\" end"}]}
+' >"$WORK/hostile.json"
+GH="$(bash "$RUNTIME_SRC/report.sh" github "$WORK/hostile.json")"
+if [[ "$(grep -c '^``````text$' <<<"$GH")" -eq 1 && "$(grep -c '^``````$' <<<"$GH")" -eq 1 ]]; then
+    pass "github: the fence is longer than any backtick run in the detail"
+else
+    fail "github: fence can be closed by the detail: $GH"
+fi
+if [[ "$(grep -c '^```text$' <<<"$GH")" -eq 1 ]]; then
+    pass "github: a detail without backticks keeps the three-backtick fence"
+else
+    fail "github: plain detail fence changed"
+fi
+expect "github: a title stays in one escaped table cell" \
+    "$(grep '^| a' <<<"$GH")" \
+    "| a\\|b &lt;i&gt;\\*x\\*&lt;/i&gt; next \\\`c\\\` | **FAIL** | 0 s | 1 | p\\|q |"
+expect "github: the details title is escaped" "$(grep '<summary>a' <<<"$GH")" \
+    "<details><summary>a|b &lt;i&gt;*x*&lt;/i&gt; next \`c\`: fail</summary>"
+bash "$RUNTIME_SRC/report.sh" junit "$WORK/hostile.json" >"$WORK/hostile.xml"
+if python3 -c '
+import sys, xml.dom.minidom as m
+d = m.parse(sys.argv[1])
+t = d.getElementsByTagName("system-out")[0].firstChild.data
+sys.exit(0 if t == "bad [31m <&>\" end" else 1)' "$WORK/hostile.xml" 2>/dev/null; then
+    pass "junit: characters XML forbids (U+FFFE, U+FFFF, controls) are dropped"
+else
+    fail "junit: hostile detail gives invalid or changed XML"
+fi
+
+# --- renderers: a report that cannot be used ---
+# report.sh runs under if: always(); a broken record must not fail the job.
+head -c 200 "$WORK/bad.json" >"$WORK/truncated.json"
+echo 'not json' >"$WORK/text.json"
+echo '[]' >"$WORK/array.json"
+echo '{"verdict": "pass"}' >"$WORK/partial.json"
+echo '{"boundary": "ci", "verdict": "pass", "duration_ms": 1, "gates": ["x"]}' >"$WORK/badgate.json"
+cat "$WORK/bad.json" "$WORK/bad.json" >"$WORK/double.json"
+printf ' \n' >"$WORK/blank.json"
+mkdir -p "$WORK/dir.json"
+for f in truncated text array partial badgate double blank dir; do
+    RC=0
+    GH="$(bash "$RUNTIME_SRC/report.sh" github "$WORK/$f.json" 2>/dev/null)" || RC=$?
+    if [[ "$RC" -eq 0 && "$(grep -c . <<<"$GH")" -eq 2 ]] && grep -q '^No usable report' <<<"$GH"; then
+        pass "github: $f report gives a notice and exit 0"
+    else
+        fail "github: $f report: rc $RC, $(head -4 <<<"$GH")"
+    fi
+    RC=0
+    bash "$RUNTIME_SRC/report.sh" junit "$WORK/$f.json" >"$WORK/$f.xml" 2>/dev/null || RC=$?
+    if [[ "$RC" -eq 0 ]] && python3 -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$WORK/$f.xml" 2>/dev/null; then
+        pass "junit: $f report gives valid empty XML and exit 0"
+    else
+        fail "junit: $f report: rc $RC"
+    fi
+    RC=0
+    OUT="$(bash "$RUNTIME_SRC/report.sh" text "$WORK/$f.json" 2>&1)" || RC=$?
+    if [[ "$RC" -eq 0 ]] && grep -q 'no usable report' <<<"$OUT"; then
+        pass "text: $f report gives a notice and exit 0"
+    else
+        fail "text: $f report: rc $RC, $OUT"
+    fi
+done
+expect "an unknown format is a usage error, report or not" \
+    "$(bash "$RUNTIME_SRC/report.sh" html "$WORK/none.json" >/dev/null 2>&1; echo $?)" 2
 
 # --- CI log sections ---
 P="$(new_project sections)"
