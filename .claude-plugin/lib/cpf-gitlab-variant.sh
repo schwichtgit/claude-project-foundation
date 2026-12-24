@@ -23,6 +23,8 @@
 #       the project-relative path of that variant's base
 #   cpf-gitlab-variant.sh other <default|mise>
 #       the path of the other variant's base (the one not to project)
+#   cpf-gitlab-variant.sh image
+#       the pinned jdxcode/mise image
 #   cpf-gitlab-variant.sh host-ci <source_file>
 #       print <source_file> (a host .gitlab-ci.yml, or the scaffold
 #       template) switched to the mise base: the include names
@@ -44,6 +46,9 @@ CPF_GV_LIB_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=cpf-project-dir.sh
 # shellcheck disable=SC1091
 source "$CPF_GV_LIB_DIR/cpf-project-dir.sh"
+# shellcheck source=cpf-gitlab-yaml.sh
+# shellcheck disable=SC1091
+source "$CPF_GV_LIB_DIR/cpf-gitlab-yaml.sh"
 
 DEFAULT_BASE="ci/gitlab/gitlab-ci-base.yml"
 MISE_BASE="ci/gitlab/gitlab-ci-base.mise.yml"
@@ -53,7 +58,7 @@ MISE_BASE="ci/gitlab/gitlab-ci-base.mise.yml"
 MISE_IMAGE="jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e"
 
 usage() {
-    echo "usage: cpf-gitlab-variant.sh detect|active <project_dir> | base|other <default|mise> | host-ci|diff|switch <file>" >&2
+    echo "usage: cpf-gitlab-variant.sh detect|active <project_dir> | base|other <default|mise> | image | host-ci|diff|switch <file>" >&2
     exit 2
 }
 
@@ -121,32 +126,9 @@ host_ci() {
     }
     note="${MISE_IMAGE%@*}"
     note="${note/:/ }"
-    # Plain awk: the plugin needs no YAML parser. It relies on one YAML
-    # rule: a line that starts in column 0 and is not a comment, a list item
-    # ("- "), or a closing bracket starts the next top-level key. So a
-    # top-level block ends there, whatever its layout, and new keys are safe
-    # right after the last content line of the block. The first output line
-    # is the status, or the reason of a refusal (exit 3).
-    out="$(awk -v img="$MISE_IMAGE" -v note="$note" '
-        function is_key(line, key) {
-            return line ~ ("^[\"\047]?" key "[\"\047]?[ \t]*:([ \t\r]|$)")
-        }
-        function is_content(line) { return line !~ /^[ \t\r]*(#|$)/ }
-        # Last content line of the top-level block that starts at line i.
-        function block_end(i,   j, last) {
-            last = i
-            for (j = i + 1; j <= n; j++) {
-                if (L[j] ~ /^[^] \t\r#}-]/ || L[j] ~ /^-[^ \t\r]/) break
-                if (is_content(L[j])) last = j
-            }
-            return last
-        }
-        function uncomment(line) {
-            if (line ~ /^[ \t]*#/) return ""
-            sub(/[ \t]#.*$/, "", line)
-            sub(/\r$/, "", line)
-            return line
-        }
+    # Plain awk: the plugin needs no YAML parser. The first output line is
+    # the status, or the reason of a refusal (exit 3).
+    out="$(awk -v img="$MISE_IMAGE" -v note="$note" "$CPF_GITLAB_AWK"'
         function refuse(why) { print why; exit 3 }
         { L[++n] = $0 }
         END {
@@ -263,6 +245,10 @@ diff_host() {
     printf '%s' "${text%x}" | diff -u "$1" - || [[ $? -eq 1 ]]
 }
 
+if [[ $# -eq 1 && "$1" == image ]]; then
+    echo "$MISE_IMAGE"
+    exit 0
+fi
 [[ $# -eq 2 ]] || usage
 case "$1" in
     detect | active) cpf_require_project_dir cpf-gitlab-variant.sh "$2" || exit 2 ;;

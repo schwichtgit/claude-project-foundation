@@ -31,6 +31,7 @@ CPF="$REPO_ROOT/.claude-plugin"
 MF="$CPF/lib/cpf-managed-file.sh"
 VARIANT="$CPF/lib/cpf-gitlab-variant.sh"
 LEVEL="$CPF/lib/cpf-gitlab-level.sh"
+BRANCHES="$CPF/lib/cpf-default-branch.sh"
 TIERS="$CPF/upgrade-tiers.json"
 BUNDLED_VERIFY="$CPF/scaffold/common/.cpf/runtime/verify.sh"
 FROM_TAG="v0.1.0-alpha.14"
@@ -249,8 +250,8 @@ run_upgrade() {
         state="$(bash "$MF" status "$host" "$path" "$new")"
         echo "status $path $state" >>"$log"
         case "$state" in
-            missing | current | clean) bash "$MF" apply "$host" "$path" "$new" >>"$log" ;;
-            unchanged) ;;
+            missing | current | clean | merged | unchanged) bash "$MF" apply "$host" "$path" "$new" >>"$log" ;;
+            kept) ;;
             modified | unknown | symlink | blocked) bash "$MF" keep "$host" "$path" "$new" >>"$log" ;;
         esac
     done < <(jq -r '.tiers.overwrite[]' "$TIERS")
@@ -268,20 +269,20 @@ run_upgrade() {
             echo "gitlab switched" >>"$log"
         fi
     fi
+    # Step 10: the default branch; the hosts are on main.
+    local branch=main
+    [[ "$platform" != github ]] || bash "$BRANCHES" check "$host" "$branch" >>"$log"
     # Step 10b: review tier (the Jenkinsfile flow is Jenkins only).
     while IFS= read -r path; do
         [[ "$path" == Jenkinsfile && "$platform" != jenkins ]] && continue
         new="$(src_of "$CPF" "$platform" "$path")" || continue
-        cmp -s "$host/$path" "$new" 2>/dev/null && continue
+        bash "$BRANCHES" diff "$host" "$branch" "$path" "$new" >/dev/null && continue
         echo "review $path differs" >>"$log"
-        if [[ "$review" == accept ]]; then
-            mkdir -p "$host/$(dirname "$path")"
-            cp "$new" "$host/$path"
-        fi
+        [[ "$review" != accept ]] || bash "$BRANCHES" write "$host" "$branch" "$path" "$new" >>"$log"
     done < <(jq -r '.tiers.review[]' "$TIERS")
     # Step 12: customizable tier, added only when missing.
     [[ -f "$host/.cpf/policy.json" ]] \
-        || bash "$CPF/lib/cpf-policy-infer.sh" "$host" "$host/.cpf/policy.json" >>"$log" 2>&1
+        || bash "$CPF/lib/cpf-policy-infer.sh" "$host" "$host/.cpf/policy.json" --upgrade >>"$log" 2>&1
     if [[ "$(bash "$CPF/lib/cpf-prettier-config.sh" find "$host")" == none ]]; then
         cp "$CPF/scaffold/common/.prettierrc.json" "$host/.prettierrc.json"
     fi
@@ -319,7 +320,8 @@ run_upgrade() {
     # Step 16: .sh files executable.
     find "$host" -name '*.sh' -not -path '*/.git/*' -not -path '*/node_modules/*' \
         -exec chmod +x {} +
-    # Step 18: version tracking.
+    # Step 18: version tracking. Step 19: what still waits for a merge.
+    bash "$MF" kept "$host" "$CPF/scaffold" >>"$log"
     printf '%s\n' "$PLUGIN_VERSION" >"$host/.specforge-version"
 }
 
@@ -360,7 +362,7 @@ assert_writes() { # <label> <host> [extra allowed paths...]
             continue
         fi
         case "$path" in
-            .cpf/upstream-cache/* | .specforge-version | .specforge-migrations-applied) continue ;;
+            .cpf/upstream-cache/* | .cpf/kept-files.txt | .specforge-version | .specforge-migrations-applied) continue ;;
             .prettierignore | .markdownlint-cli2.yaml | .cpf/shellcheck-excludes.txt) continue ;;
         esac
         case " $* " in *" $path "*) continue ;; esac
@@ -404,7 +406,7 @@ assert_idempotent() { # <label> <host> <platform> <review> <switch> [expected un
     local states
     states="$(grep -E '^status ' "$log" | grep -vE ' (current|missing)$' || true)"
     local want="" p
-    for p in "$@"; do want+="status $p unchanged"$'\n'; done
+    for p in "$@"; do want+="status $p kept"$'\n'; done
     if diff -q "$WORKDIR/$label.sum1" "$WORKDIR/$label.sum2" >/dev/null \
         && [[ "$states" == "${want%$'\n'}" ]] \
         && ! grep -q '^status .* missing$' "$log"; then

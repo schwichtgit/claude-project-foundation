@@ -11,11 +11,18 @@
 # that baseline tells an untouched file from a locally edited one.
 #
 # Usage (executable CLI):
-#   cpf-managed-file.sh status <project_dir> <relpath> <new_file>
-#   cpf-managed-file.sh apply  <project_dir> <relpath> <new_file>
-#   cpf-managed-file.sh accept <project_dir> <relpath> <new_file>
-#   cpf-managed-file.sh keep   <project_dir> <relpath> <new_file>
-#   cpf-managed-file.sh adopt  <project_dir> <relpath> <legacy_relpath>
+#   cpf-managed-file.sh status   <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh apply    <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh preview  <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh merge    <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh keep     <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh accept   <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh resolved <project_dir> <relpath> <new_file>
+#   cpf-managed-file.sh adopt    <project_dir> <relpath> <legacy_relpath>
+#   cpf-managed-file.sh kept     <project_dir> <scaffold_dir>
+#
+# The Jenkinsfile (review tier) goes through the same commands: it is one
+# file that cpf ships and the project extends.
 #
 # status prints one word on stdout:
 #   missing   host file does not exist
@@ -24,6 +31,9 @@
 #             projected it) and differs from the new version
 #   unchanged host edited locally, but upstream has not changed since
 #             the cached baseline: nothing new to take, nothing to ask
+#   merged    host has every change of the new version, and local edits
+#   kept      the user has already chosen to keep the host file instead of
+#             this new version, and has not merged it yet: nothing to ask
 #   modified  host differs from the cached baseline (edited locally)
 #             and upstream has a new version
 #   unknown   no baseline cached, host differs from the new version, and
@@ -39,14 +49,23 @@
 # edited, so it reports `clean` and is upgraded without prompting.
 #
 # apply    missing|current|clean: host := new, cache := new.
-#          Restores a lost executable bit. unchanged: no-op. Exits 3 for
-#          every other state without touching anything.
+#          Restores a lost executable bit. merged: cache := new.
+#          unchanged: only drops a leftover pending copy of another version.
+#          Exits 3 for every other state without touching anything.
+# preview  what is at stake, as text: the project's own changes, and what
+#          merge would do. Writes nothing.
+# merge    three-way merge (git merge-file) of the host's edits and the
+#          changes from the baseline to the new version. Exits 3 and writes
+#          nothing when they conflict, without a baseline, or for a symlink.
+# keep     host unchanged; new version written to .cpf/pending/<relpath>
+#          for a manual merge, and recorded in .cpf/kept-files.txt. The
+#          baseline stays: the host still derives from that version, and a
+#          later merge needs it. It is renamed to <relpath>.base.
 # accept   host := new, cache := new, pending removed. Discards local edits
 #          and replaces a symlink with a file; only on explicit user choice.
 #          Exits 3 for blocked.
-# keep     host unchanged; new version written to .cpf/pending/<relpath>
-#          for a manual merge; cache := new so the next upgrade compares
-#          against the version the user has now seen.
+# resolved the user has merged by hand, or wants no reminder: host
+#          unchanged, cache := new, pending and record removed.
 # adopt    the file moved (upgrade-tiers.json relocations). If <relpath>
 #          is missing and <legacy_relpath> exists, copy the host's legacy
 #          file to <relpath> so local edits move with it; the normal
@@ -54,14 +73,21 @@
 #          file is left in place (no longer used by cpf) for the user to
 #          remove. A legacy file that never was cpf's (no released version,
 #          no cpf header) is the project's own and is left alone ("own:").
+# kept     every file that is still kept, one line each. Recreates a missing
+#          pending copy (.cpf/pending/ is git-ignored, so a fresh clone has
+#          none) and writes nothing else.
 #
-# Exit codes: 0 ok, 1 write failed, 2 usage error, 3 apply or accept refused.
+# .cpf/kept-files.txt is committed with the project: "<sha256>  <relpath>"
+# of the new version that was not taken, one line per file.
+#
+# Exit codes: 0 ok, 1 write failed, 2 usage error, 3 refused.
 
 CPF_MF_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPF_MF_KNOWN="${CPF_MF_KNOWN:-$CPF_MF_LIB_DIR/cpf-known-upstream.json}"
 # shellcheck source=cpf-project-dir.sh
 # shellcheck disable=SC1091
 source "$CPF_MF_LIB_DIR/cpf-project-dir.sh"
+CPF_MF_KEPT=".cpf/kept-files.txt"
 
 _cpf_mf_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -84,7 +110,66 @@ _cpf_mf_paths() {
     local project_dir="$1" rel="$2"
     MF_HOST="$project_dir/$rel"
     MF_CACHE="$project_dir/.cpf/upstream-cache/$rel"
+    MF_CACHE_NEW="$MF_CACHE"
+    [[ -f "$MF_CACHE" || ! -f "$MF_CACHE.base" ]] || MF_CACHE="$MF_CACHE.base"
     MF_PENDING="$project_dir/.cpf/pending/$rel"
+    MF_SEEN="$(_cpf_mf_kept_sha "$project_dir" "$rel")"
+}
+
+# The sha256 recorded for <relpath> in .cpf/kept-files.txt, or empty.
+_cpf_mf_kept_sha() {
+    [[ -f "$1/$CPF_MF_KEPT" ]] || return 0
+    CPF_REL="$2" awk '
+        { sub(/\r$/, ""); sha = $1; sub(/^[^ ]+ +/, "") }
+        $0 == ENVIRON["CPF_REL"] { hit = sha }
+        END { print hit }' "$1/$CPF_MF_KEPT"
+}
+
+# Record <sha> for <relpath>; an empty <sha> removes the line.
+_cpf_mf_record_kept() {
+    local file="$1/$CPF_MF_KEPT" rel="$2" sha="$3" text=""
+    [[ "$(_cpf_mf_kept_sha "$1" "$rel")" != "$sha" ]] || return 0
+    if ! cpf_file_in_project "$1" "$CPF_MF_KEPT"; then
+        echo "cpf-managed-file.sh: $CPF_MF_KEPT is a symlink, a directory, or outside the project; not written" >&2
+        return 1
+    fi
+    if [[ -f "$file" ]]; then
+        text="$(CPF_REL="$rel" awk '
+            { line = $0; sub(/\r$/, ""); sub(/^[^ ]+ +/, "") }
+            $0 != ENVIRON["CPF_REL"] { print line }' "$file")"
+    fi
+    [[ -z "$sha" ]] || text+="${text:+$'\n'}$sha  $rel"
+    if [[ -z "$text" ]]; then
+        rm -f "$file"
+    else
+        mkdir -p "$1/.cpf"
+        LC_ALL=C sort -k2 <<<"$text" >"$file"
+    fi
+}
+
+# _cpf_mf_merged <out>: the three-way merge of MF_HOST and <new> on the
+# baseline. 0 clean, 1 conflicts, 2 no baseline or not a text file.
+_cpf_mf_merged() {
+    local new="$1" out="$2" rc=0
+    [[ -f "$MF_CACHE" && ! -L "$MF_HOST" ]] || return 2
+    # Before alpha.15 a kept file moved the baseline on although nothing was
+    # merged: a pending copy of that version, without a record, shows it.
+    if [[ -f "$MF_PENDING" && -z "$MF_SEEN" ]] && cmp -s "$MF_PENDING" "$MF_CACHE"; then
+        return 2
+    fi
+    git merge-file -p "$MF_HOST" "$MF_CACHE" "$new" >"$out" 2>/dev/null || rc=$?
+    [[ "$rc" -eq 0 ]] && return 0
+    [[ "$rc" -lt 128 ]] && return 1
+    return 2
+}
+
+# Return 0 when the host has every change of <new> already.
+_cpf_mf_has_all() {
+    local tmp rc=0
+    tmp="$(mktemp)"
+    _cpf_mf_merged "$1" "$tmp" && cmp -s "$tmp" "$MF_HOST" || rc=1
+    rm -f "$tmp"
+    return "$rc"
 }
 
 # Copy src over dest, creating parents; dest is executable when src is, and
@@ -118,25 +203,45 @@ cpf_mf_status() {
         echo missing
     elif cmp -s "$MF_HOST" "$new"; then
         echo current
-    elif [[ -L "$MF_HOST" ]]; then
-        if [[ -f "$MF_CACHE" ]] && cmp -s "$MF_CACHE" "$new"; then
-            echo unchanged
-        else
-            echo symlink
-        fi
-    elif [[ ! -f "$MF_CACHE" ]]; then
-        if _cpf_mf_is_known_upstream "$rel" "$MF_HOST"; then
-            echo clean
-        else
-            echo unknown
-        fi
-    elif cmp -s "$MF_HOST" "$MF_CACHE" || _cpf_mf_is_known_upstream "$rel" "$MF_HOST"; then
+    elif _cpf_mf_unedited "$rel" && ! { [[ "$rel" == Jenkinsfile ]] && _cpf_mf_is_kept "$new"; }; then
+        # An unedited Jenkinsfile is asked about too (review tier).
         echo clean
-    elif cmp -s "$MF_CACHE" "$new"; then
+    elif _cpf_mf_has_all "$new" && ! cmp -s "$MF_CACHE" "$new"; then
+        echo merged
+    elif _cpf_mf_is_kept "$new"; then
+        echo kept
+    elif [[ -f "$MF_CACHE" ]] && cmp -s "$MF_CACHE" "$new"; then
         echo unchanged
+    elif [[ -L "$MF_HOST" ]]; then
+        echo symlink
+    elif [[ ! -f "$MF_CACHE" ]]; then
+        echo unknown
     else
         echo modified
     fi
+}
+
+_cpf_mf_unedited() {
+    [[ ! -L "$MF_HOST" ]] || return 1
+    [[ -f "$MF_CACHE" ]] && cmp -s "$MF_HOST" "$MF_CACHE" && return 0
+    _cpf_mf_is_known_upstream "$1" "$MF_HOST"
+}
+
+# The user has seen <new> and kept the host file. Before alpha.15 only the
+# pending copy tells.
+_cpf_mf_is_kept() {
+    if [[ -n "$MF_SEEN" ]]; then
+        [[ "$MF_SEEN" == "$(_cpf_mf_sha256 "$1")" ]]
+    else
+        [[ -f "$MF_PENDING" ]] && cmp -s "$MF_PENDING" "$1"
+    fi
+}
+
+# Host and new version are in step: move the baseline, drop the reminders.
+_cpf_mf_settle() {
+    _cpf_mf_install "$3" "$MF_CACHE_NEW" || return 1
+    rm -f "$MF_PENDING" "$MF_CACHE_NEW.base"
+    _cpf_mf_record_kept "$1" "$2" ""
 }
 
 cpf_mf_apply() {
@@ -151,11 +256,25 @@ cpf_mf_apply() {
                 chmod +x "$MF_HOST" || return 1
                 echo "restored the executable bit: $rel"
             fi
-            _cpf_mf_install "$new" "$MF_CACHE" || return 1
-            rm -f "$MF_PENDING"
+            _cpf_mf_settle "$project_dir" "$rel" "$new" || return 1
             echo "$state: $rel"
             ;;
+        merged)
+            _cpf_mf_paths "$project_dir" "$rel"
+            _cpf_mf_settle "$project_dir" "$rel" "$new" || return 1
+            echo "merged: $rel (has the new version's changes; local edits kept)"
+            ;;
         unchanged)
+            _cpf_mf_paths "$project_dir" "$rel"
+            if [[ -n "$MF_SEEN" ]]; then
+                # Kept against a version that is not offered any more (the
+                # other GitLab feature level, for example).
+                if [[ -f "$MF_PENDING" && "$(_cpf_mf_sha256 "$MF_PENDING")" == "$MF_SEEN" ]]; then
+                    rm -f "$MF_PENDING"
+                fi
+                _cpf_mf_record_kept "$project_dir" "$rel" "" || return 1
+            fi
+            [[ "$MF_CACHE" == "$MF_CACHE_NEW" ]] || mv -f "$MF_CACHE" "$MF_CACHE_NEW" || return 1
             echo "unchanged: $rel (local edits kept; no new upstream version)"
             ;;
         blocked)
@@ -163,7 +282,7 @@ cpf_mf_apply() {
             return 3
             ;;
         *)
-            echo "refused: $rel has local changes ($state); choose accept or keep" >&2
+            echo "refused: $rel has local changes ($state); choose merge, keep or accept" >&2
             return 3
             ;;
     esac
@@ -178,22 +297,153 @@ cpf_mf_accept() {
     _cpf_mf_paths "$project_dir" "$rel"
     [[ -L "$MF_HOST" ]] && link="; it was a symlink to $(readlink "$MF_HOST")"
     _cpf_mf_install "$new" "$MF_HOST" || return 1
-    _cpf_mf_install "$new" "$MF_CACHE" || return 1
-    rm -f "$MF_PENDING"
+    _cpf_mf_settle "$project_dir" "$rel" "$new" || return 1
     echo "replaced: $rel (local changes discarded$link)"
 }
 
 cpf_mf_keep() {
     local project_dir="$1" rel="$2" new="$3"
     _cpf_mf_paths "$project_dir" "$rel"
-    _cpf_mf_install "$new" "$MF_PENDING" || return 1
-    # Merge aids only: keep them out of commits and out of lint scope
-    # without touching the project's own .gitignore.
-    [[ -f "$project_dir/.cpf/pending/.gitignore" ]] \
-        || printf '*\n' >"$project_dir/.cpf/pending/.gitignore"
-    _cpf_mf_install "$new" "$MF_CACHE" || return 1
+    _cpf_mf_record_kept "$project_dir" "$rel" "$(_cpf_mf_sha256 "$new")" || return 1
+    # An old version of a script or a YAML file can fail the linters of today.
+    # Under a name they do not look for it stays out of their way.
+    if [[ -f "$MF_CACHE_NEW" ]] && ! cmp -s "$MF_CACHE_NEW" "$new"; then
+        mv -f "$MF_CACHE_NEW" "$MF_CACHE_NEW.base" || return 1
+    fi
+    _cpf_mf_pend "$project_dir" "$new" || return 1
     echo "kept: $rel (upstream version at .cpf/pending/$rel;" \
         "merge with: diff -u $rel .cpf/pending/$rel)"
+}
+
+_cpf_mf_pend() {
+    _cpf_mf_install "$2" "$MF_PENDING" || return 1
+    # Merge aids only: keep them out of commits and out of lint scope
+    # without touching the project's own .gitignore.
+    [[ -f "$1/.cpf/pending/.gitignore" ]] \
+        || printf '*\n' >"$1/.cpf/pending/.gitignore"
+}
+
+cpf_mf_merge() {
+    local project_dir="$1" rel="$2" new="$3" state tmp rc=0
+    state="$(cpf_mf_status "$project_dir" "$rel" "$new")"
+    case "$state" in
+        modified | kept) ;;
+        missing | current | clean | merged | unchanged)
+            cpf_mf_apply "$@"
+            return
+            ;;
+        *)
+            echo "refused: $rel cannot be merged ($state)" >&2
+            return 3
+            ;;
+    esac
+    _cpf_mf_paths "$project_dir" "$rel"
+    tmp="$(mktemp)"
+    _cpf_mf_merged "$new" "$tmp" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        rm -f "$tmp"
+        if [[ "$rc" -eq 1 ]]; then
+            echo "refused: $rel has local changes in the lines that the new version changes; merge by hand" >&2
+        else
+            echo "refused: the version that $rel was made from is not known (no baseline); merge by hand" >&2
+        fi
+        return 3
+    fi
+    [[ ! -x "$MF_HOST" && ! -x "$new" ]] || chmod +x "$tmp"
+    _cpf_mf_install "$tmp" "$MF_HOST" || rc=1
+    rm -f "$tmp"
+    [[ "$rc" -eq 0 ]] || return 1
+    _cpf_mf_settle "$project_dir" "$rel" "$new" || return 1
+    echo "merged: $rel (new version taken, local edits kept)"
+}
+
+cpf_mf_preview() {
+    local project_dir="$1" rel="$2" new="$3" state tmp rc=0
+    state="$(cpf_mf_status "$project_dir" "$rel" "$new")"
+    echo "$rel: $state"
+    case "$state" in modified | kept | unknown | symlink | clean) ;; *) return 0 ;; esac
+    _cpf_mf_paths "$project_dir" "$rel"
+    tmp="$(mktemp)"
+    if [[ "$state" == clean ]] || { [[ "$state" == kept ]] && _cpf_mf_unedited "$rel"; }; then
+        echo "No local changes. The new version changes:"
+        diff -u "$MF_HOST" "$new" || true
+    elif _cpf_mf_merged "$new" "$tmp" || { rc=$?; [[ "$rc" -eq 1 ]]; }; then
+        echo "The project's own changes, which accept would discard:"
+        diff -u "$MF_CACHE" "$MF_HOST" || true
+        echo ""
+        if [[ "$rc" -eq 0 ]]; then
+            echo "merge: possible. It keeps them and changes:"
+            diff -u "$MF_HOST" "$tmp" || true
+            echo ""
+            echo "After the merge the file differs from the new version only here. Anything that is not the project's own change was skipped at an earlier upgrade:"
+            diff -u "$new" "$tmp" || true
+        else
+            echo "merge: not possible, both sides changed the same lines. The new version changes:"
+            diff -u "$MF_CACHE" "$new" || true
+        fi
+    else
+        echo "merge: not possible, the version this file was made from is not known, or it is a symlink."
+        echo "The file and the new version differ; accept would discard every line marked with -:"
+        diff -u "$MF_HOST" "$new" || true
+    fi
+    rm -f "$tmp"
+}
+
+cpf_mf_resolved() {
+    local project_dir="$1" rel="$2" new="$3"
+    case "$(cpf_mf_status "$project_dir" "$rel" "$new")" in
+        missing | blocked)
+            echo "refused: $rel is not a file of the project" >&2
+            return 3
+            ;;
+    esac
+    _cpf_mf_paths "$project_dir" "$rel"
+    _cpf_mf_settle "$project_dir" "$rel" "$new" || return 1
+    echo "resolved: $rel (file unchanged; no reminder until cpf changes it again)"
+}
+
+# One line for a file that is still kept. <new>: the version it was kept
+# against, or empty when the plugin has a newer one.
+_cpf_mf_kept_line() {
+    local project_dir="$1" rel="$2" new="$3"
+    if [[ -z "$new" ]]; then
+        echo "kept: $rel is still on an older cpf version, and cpf has a newer one than was offered: run /cpf:specforge upgrade"
+        return 0
+    fi
+    [[ "$(cpf_mf_status "$project_dir" "$rel" "$new" 2>/dev/null)" == kept ]] || return 0
+    _cpf_mf_paths "$project_dir" "$rel"
+    [[ -e "$MF_PENDING" ]] || _cpf_mf_pend "$project_dir" "$new" || return 1
+    echo "kept: $rel does not have cpf's current version, because the project has changed it; merge .cpf/pending/$rel into it"
+}
+
+cpf_mf_kept() {
+    local project_dir="$1" scaffold="$2" sha rel f new out=""
+    if [[ -f "$project_dir/$CPF_MF_KEPT" ]]; then
+        while read -r sha rel; do
+            rel="${rel%$'\r'}"
+            cpf_path_in_project "$project_dir" ".cpf/pending/$rel" || continue
+            [[ -e "$project_dir/$rel" || -L "$project_dir/$rel" ]] || continue
+            new=""
+            for f in "$scaffold"/*/"$rel"; do
+                if [[ -f "$f" && "$(_cpf_mf_sha256 "$f")" == "$sha" ]]; then new="$f"; fi
+            done
+            out+="$(_cpf_mf_kept_line "$project_dir" "$rel" "$new")"$'\n'
+        done <"$project_dir/$CPF_MF_KEPT"
+    fi
+    # Kept before alpha.15: only the pending copy tells.
+    if [[ -d "$project_dir/.cpf/pending" ]]; then
+        while IFS= read -r rel; do
+            rel="${rel#./}"
+            [[ "$rel" != .gitignore && -z "$(_cpf_mf_kept_sha "$project_dir" "$rel")" ]] || continue
+            for f in "$scaffold"/*/"$rel"; do
+                if [[ -f "$f" ]] && cmp -s "$f" "$project_dir/.cpf/pending/$rel"; then
+                    out+="$(_cpf_mf_kept_line "$project_dir" "$rel" "$f")"$'\n'
+                    break
+                fi
+            done
+        done < <(cd "$project_dir/.cpf/pending" && find . -type f)
+    fi
+    grep . <<<"$out" || echo "No cpf file waits for a merge."
 }
 
 # Return 0 when <file> is, or was edited from, a cpf version of <relpath>.
@@ -238,10 +488,20 @@ cpf_mf_adopt() {
 
 if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
     set -euo pipefail
+    if [[ "${1:-}" == kept && $# -eq 3 ]]; then
+        cpf_require_project_dir cpf-managed-file.sh "$2" || exit 2
+        if [[ ! -d "$3/common" ]]; then
+            echo "cpf-managed-file.sh: not cpf's scaffold directory: $3" >&2
+            exit 2
+        fi
+        cpf_mf_kept "$2" "$3"
+        exit
+    fi
     if [[ $# -ne 4 ]]; then
         cat >&2 <<'USAGE'
-Usage: cpf-managed-file.sh <status|apply|accept|keep> <project_dir> <relpath> <new_file>
+Usage: cpf-managed-file.sh <status|apply|preview|merge|keep|accept|resolved> <project_dir> <relpath> <new_file>
        cpf-managed-file.sh adopt <project_dir> <relpath> <legacy_relpath>
+       cpf-managed-file.sh kept <project_dir> <scaffold_dir>
 USAGE
         exit 2
     fi
@@ -274,6 +534,9 @@ USAGE
         apply) cpf_mf_apply "$@" ;;
         accept) cpf_mf_accept "$@" ;;
         keep) cpf_mf_keep "$@" ;;
+        preview) cpf_mf_preview "$@" ;;
+        merge) cpf_mf_merge "$@" ;;
+        resolved) cpf_mf_resolved "$@" ;;
         *)
             echo "cpf-managed-file.sh: unknown command: $cmd" >&2
             exit 2

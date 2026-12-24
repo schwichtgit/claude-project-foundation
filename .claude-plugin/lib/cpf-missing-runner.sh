@@ -23,6 +23,9 @@
 # Nothing to ask: no policy, no such key (the default is "fail"), "fail",
 # and "skip", which cpf never wrote: somebody chose it.
 #
+# "fail" is recommended, except when the project uses Python linters that
+# CI cannot install (cpf-python-tools.sh): then "warn", with the ways out.
+#
 # The missing tools are what the checks runtime itself says when it runs
 # with a copy of the policy that has "fail". That is the plugin's copy of
 # the runtime, the version being installed. It runs the project's checks
@@ -123,18 +126,22 @@ show_missing() {
         echo "Missing on this machine now; each would fail instead of warn:"
         LC_ALL=C sort -u "$TMP/missing" | sed 's/^/  - /'
     elif [[ ! -s "$TMP/stopped" ]]; then
-        echo "Missing on this machine now: nothing. Nothing would fail that passes today."
+        echo "Missing on this machine now: nothing. That says nothing about CI."
     fi
     if [[ -s "$TMP/stopped" ]]; then
         echo "Not everything could be looked at, because the checks stopped early:"
         LC_ALL=C sort -u "$TMP/stopped" | sed 's/^/  /'
     fi
-    echo "The CI image can lack other tools than this machine."
+    if [[ "$RECOMMENDED" == warn ]]; then
+        cat "$TMP/python"
+    else
+        echo "The CI image can lack other tools than this machine."
+    fi
 }
 
 answer_needed() { # <why>
     echo "$KEY: left at \"warn\" ($1)." >&2
-    echo "  Change it to \"fail\", as in new projects? [fail/warn] (recommended: fail)" >&2
+    echo "  Change it to \"fail\", as in new projects? [fail/warn] (recommended: $RECOMMENDED)" >&2
     echo "  Rerun with CPF_MISSING_RUNNER_ANSWER=<answer>. Until it is answered" \
         "nothing changes, and the next upgrade asks again." >&2
     exit 4
@@ -182,12 +189,16 @@ set_fail() {
     echo "cpf-missing-runner.sh: $POLICY was rewritten; run the project's formatter on it" >&2
 }
 
+# "fail" is no help where CI cannot have the tool: it would only be red.
+RECOMMENDED=fail
+"${BASH:-bash}" "$CPF_MR_LIB_DIR/cpf-python-tools.sh" "$DIR" >"$TMP/python" || RECOMMENDED=warn
+
 ANSWER="${CPF_MISSING_RUNNER_ANSWER:-}"
 if [[ -z "$ANSWER" ]]; then
     echo "$KEY is \"warn\": a tool the checks need but cannot find only warns, at Stop and in CI."
     show_missing
     [[ -t 0 ]] || answer_needed "no answer"
-    printf 'Change it to "fail", as in new projects? [fail/warn] (recommended: fail) '
+    printf 'Change it to "fail", as in new projects? [fail/warn] (recommended: %s) ' "$RECOMMENDED"
     IFS= read -r ANSWER || true
 fi
 case "$ANSWER" in

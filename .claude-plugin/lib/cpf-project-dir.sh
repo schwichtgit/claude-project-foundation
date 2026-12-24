@@ -50,3 +50,11 @@ cpf_path_in_project() {
 cpf_file_in_project() {
     cpf_path_in_project "$1" "$2" && [[ ! -L "$1/$2" && ! -d "$1/$2" ]]
 }
+
+# cpf_policy_declined <project_dir>: 0 when the project has decided to have no
+# .cpf/policy.json: the alpha.12 migration, which asks, is recorded as done
+# and there is none (the answer was "skip", or the file was removed since).
+cpf_policy_declined() {
+    [[ ! -e "$1/.cpf/policy.json" && ! -L "$1/.cpf/policy.json" ]] \
+        && grep -qsFx 0.1.0-alpha.12 "$1/.specforge-migrations-applied"
+}

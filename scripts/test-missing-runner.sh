@@ -67,6 +67,7 @@ for i in first second; do
         fail "$i run: rc $RC, $(git -C "$P" status --porcelain)"
     fi
 done
+if grep -qi 'nothing would fail' <<<"$OUT"; then fail "it promises that nothing would fail"; else pass "it promises nothing about CI"; fi
 for want in 'left at "warn" (no answer)' 'recommended: fail' 'CPF_MISSING_RUNNER_ANSWER=' 'Missing on this machine now: nothing'; do
     if grep -qF "$want" <<<"$OUT"; then pass "it says: $want"; else fail "it does not say '$want': $OUT"; fi
 done
@@ -201,7 +202,7 @@ git -C "$P" commit -q -m "feat: services"
 cp "$P/.cpf/policy.json" "$WORK/before.json"
 path_ask() { PATH="$WORK/bin" ask "$@"; }
 path_ask
-listed="$(sed -n 's/^  - //p' <<<"$OUT")"
+listed="$(sed -n -e '/^CI cannot find/q' -e 's/^  - //p' <<<"$OUT")"
 expect "exit 4, nothing written" "$RC $(git -C "$P" status --porcelain)" "4 "
 for want in "Ruff lint (svc): ruff not found" "mypy not found" "pytest not found" "npm not found"; do
     if grep -qF "$want" <<<"$listed"; then pass "listed: $want"; else fail "not listed: $want in: $OUT"; fi
@@ -214,6 +215,143 @@ for b in ci agent; do
         --boundary "$b" --report "$WORK/r.json" 2>&1 </dev/null | sed -n 's/^  FAIL: //p')"$'\n'
 done
 expect "exactly these fail once it is \"fail\"" "$listed" "$(LC_ALL=C sort -u <<<"$real" | sed '/^$/d')"
+
+echo ""
+echo "=== Python linters that CI cannot install ==="
+# A .venv on this machine has the tool: nothing is missing here, and the
+# runtime in a fresh clone, as in CI, does not find it.
+PT="$CPF/lib/cpf-python-tools.sh"
+py_project() { # <name>: the declaring files are written by the caller
+    project "$1"
+    echo 'x = 1' >"$P/app.py"
+    mkdir -p "$P/.venv/bin"
+    for t in ruff black; do printf '#!/bin/sh\nexit 0\n' >"$P/.venv/bin/$t"; chmod +x "$P/.venv/bin/$t"; done
+    echo '.venv/' >"$P/.gitignore"
+}
+py_done() {
+    git -C "$P" add -A
+    git -C "$P" commit -q -m "feat: x"
+    cp "$P/.cpf/policy.json" "$WORK/before.json"
+}
+ci_lines() { # what CI reports for a fresh clone with "fail"
+    rm -rf "$WORK/ci"
+    git clone -q "$P" "$WORK/ci"
+    sed -i.bak 's/"on_missing_runner": "warn"/"on_missing_runner": "fail"/' "$WORK/ci/.cpf/policy.json"
+    (cd "$WORK/ci" && PATH="$WORK/bin" CLAUDE_PROJECT_DIR="$WORK/ci" /bin/bash "$CPF/scaffold/common/.cpf/runtime/verify.sh" --boundary ci 2>&1 </dev/null) \
+        | grep -cE 'FAIL: .*(ruff|black) not found' || true
+}
+declared() { # <label> <file that names ruff> <found|-> <fails in CI: yes|no>
+    local rc=0 out n
+    py_done
+    out="$(/bin/bash "$PT" "$P" 2>&1)" || rc=$?
+    n="$(ci_lines)"
+    if [[ "$3" == found ]]; then
+        if [[ "$rc" -eq 1 ]] && grep -qF -- "- ruff ($2)" <<<"$out" && grep -q 'uv.lock' <<<"$out"; then pass "$1: named"; else fail "$1: rc $rc, $out"; fi
+    else
+        expect "$1: nothing to say" "$rc" 0
+    fi
+    if [[ "$4" == yes ]]; then
+        if [[ "$n" -gt 0 ]]; then pass "$1: the runtime agrees, a fresh clone fails"; else fail "$1: a fresh clone does not fail"; fi
+    else
+        expect "$1: a fresh clone does not fail for it" "$n" 0
+    fi
+    PATH="$WORK/bin" ask
+    if [[ "$3" == found ]]; then
+        if [[ "$RC" -eq 4 ]] && grep -q 'recommended: warn' <<<"$OUT" && grep -q 'CI cannot find these' <<<"$OUT" \
+            && grep -q 'machine now: nothing. That says nothing about CI' <<<"$OUT"; then
+            pass "$1: the question recommends warn"
+        else
+            fail "$1: the question: rc $RC, $OUT"
+        fi
+    elif grep -q 'recommended: fail' <<<"$OUT"; then
+        pass "$1: the question recommends fail"
+    else
+        fail "$1: the question: $OUT"
+    fi
+}
+py_project req
+printf 'flask\nruff==0.6.0 # lint\n' >"$P/requirements-dev.txt"
+printf 'flask\n' >"$P/requirements.txt"
+declared "requirements-dev.txt" requirements-dev.txt found yes
+py_project extra
+printf '[project]\nname = "x"\nversion = "1"\n[project.optional-dependencies]\ndev = ["ruff>=0.6"]\n' >"$P/pyproject.toml"
+declared "an extra in pyproject.toml" pyproject.toml found yes
+py_project group
+printf '[project]\nname = "x"\nversion = "1"\n[dependency-groups]\nlint = [\n  "ruff",\n]\n' >"$P/pyproject.toml"
+declared "a dependency group" pyproject.toml found yes
+py_project poetry
+printf '[tool.poetry]\nname = "x"\n[tool.poetry.group.dev.dependencies]\nruff = "^0.6"\n' >"$P/pyproject.toml"
+touch "$P/poetry.lock"
+declared "Poetry" pyproject.toml found yes
+py_project pdm
+printf '[project]\nname = "x"\n[tool.pdm.dev-dependencies]\nlint = ["ruff"]\n' >"$P/pyproject.toml"
+declared "PDM" pyproject.toml found yes
+py_project pipenv
+printf '[dev-packages]\nruff = "*"\n' >"$P/Pipfile"
+declared "Pipenv (the runtime does not read a Pipfile)" Pipfile found no
+py_project uv
+printf '[project]\nname = "x"\nversion = "1"\n[dependency-groups]\ndev = ["ruff"]\n' >"$P/pyproject.toml"
+printf 'version = 1\n[[package]]\nname = "ruff"\nversion = "0.6.0"\n' >"$P/uv.lock"
+rc=0
+/bin/bash "$PT" "$P" >/dev/null || rc=$?
+expect "a uv.lock that lists it: nothing to say" "$rc" 0
+printf 'version = 1\n[[package]]\nname = "flask"\nversion = "3.0.0"\n' >"$P/uv.lock"
+rc=0
+/bin/bash "$PT" "$P" >/dev/null || rc=$?
+expect "a uv.lock without it: named" "$rc" 1
+py_project mise
+printf 'ruff\n' >"$P/requirements.txt"
+printf '[tools]\nruff = "0.6.0"\n' >"$P/mise.toml"
+rc=0
+/bin/bash "$PT" "$P" >/dev/null || rc=$?
+expect "pinned with mise: nothing to say" "$rc" 0
+py_project other
+printf '# ruff would be nice\nruff-lsp\n' >"$P/requirements.txt"
+declared "a comment and a longer name" requirements.txt - no
+project nopy
+printf 'ruff\n' >"$P/requirements.txt"
+rc=0
+/bin/bash "$PT" "$P" >/dev/null || rc=$?
+expect "no Python files: nothing to say" "$rc" 0
+
+echo ""
+echo "=== the own step the CI guides describe ==="
+# Its commands, run in a fresh clone with a stub python3, give the runtime
+# the linter.
+# These names are links to the machine's own tools: remove them first.
+rm -f "$WORK/bin/python3" "$WORK/bin/apt-get"
+cat >"$WORK/bin/python3" <<'STUB'
+#!/bin/sh
+[ "$1 $2" = "-m venv" ] || exit 1
+mkdir -p "$3/bin"
+cat >"$3/bin/pip" <<'PIP'
+#!/bin/sh
+[ "$1 $2" = "install -r" ] && [ -f "$3" ] || exit 1
+printf '#!/bin/sh\necho ran >>"$RUFF_LOG"\n' >"$(dirname "$0")/ruff"
+chmod +x "$(dirname "$0")/ruff"
+PIP
+chmod +x "$3/bin/pip"
+STUB
+printf '#!/bin/sh\nexit 0\n' >"$WORK/bin/apt-get"
+chmod +x "$WORK/bin/python3" "$WORK/bin/apt-get"
+py_project own-step
+printf 'ruff==0.6.0\n' >"$P/requirements-dev.txt"
+py_done
+for g in gitlab/ci/gitlab/gitlab-ci-guide.md jenkins/ci/jenkins/jenkinsfile-guide.md; do
+    before="$(ci_lines)"
+    # The lines of the example that make the environment.
+    sed -nE "s/^ *(- |sh ')?(apt-get .*|python3 -m venv .*|\\.venv\\/bin\\/pip .*)\$/\\2/p" "$CPF/scaffold/$g" | sed "s/'\$//" >"$WORK/step.sh"
+    n="$(grep -c . "$WORK/step.sh")"
+    rm -f "$WORK/ruff.log"
+    out="$(cd "$WORK/ci" && export PATH="$WORK/bin" RUFF_LOG="$WORK/ruff.log" CLAUDE_PROJECT_DIR="$WORK/ci" && sh -e "$WORK/step.sh" 2>&1 \
+        && /bin/bash "$CPF/scaffold/common/.cpf/runtime/verify.sh" --boundary ci 2>&1 </dev/null)"
+    if [[ "$before" -gt 0 && "$n" -ge 2 && -s "$WORK/ruff.log" ]] && ! grep -q 'ruff not found' <<<"$out"; then
+        pass "${g##*/}: the checks find the linter"
+    else
+        fail "${g##*/}: $n command(s), $(tail -n 5 <<<"$out")"
+    fi
+done
+rm "$WORK/bin/python3" "$WORK/bin/apt-get"
 
 echo ""
 echo "=== checks that stop early are not \"nothing missing\" ==="

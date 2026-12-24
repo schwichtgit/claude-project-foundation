@@ -110,7 +110,12 @@ fill() {
     l="${l//<command>/npm test && echo \\\"ok\\\"}"
     l="${l//<defaults|infer|skip>/infer}"
     l="${l//<fail|warn>/fail}"
+    l="${l//<version|unknown|none>/17.2}"
     l="${l//<version|unknown>/14.10.5}"
+    l="${l//<host>/git14.example.invalid}"
+    l="${l//<default branch>/master}"
+    l="${l//<workflow path>/.github/workflows/ci.yml}"
+    l="${l//<default|mise>/default}"
     l="${l//<relpath>/.specify/WORKFLOW.md}"
     l="${l//<directory of path>/.cpf/scripts}"
     l="${l//<legacy-path>/scripts/install-hooks.sh}"
@@ -145,8 +150,33 @@ while IFS= read -r line; do
         *cpf-migrate-*) want="4" ;; # the question, for the user
         "cp -n "*) mkdir -p "$H/.cpf/scripts" ;;
         *cpf-managed-file.sh*" apply "* | *cpf-managed-file.sh*" adopt "*) ;;
+        *cpf-managed-file.sh*" merge "*) # an edited file with its baseline
+            seed
+            mkdir -p "$H/.cpf/upstream-cache/.cpf/scripts"
+            sed 1d "$H/.cpf/scripts/install-hooks.sh" >"$H/.cpf/upstream-cache/.cpf/scripts/install-hooks.sh"
+            { sed 1d "$H/.cpf/scripts/install-hooks.sh"; echo "# ours"; } >"$H/x"
+            mv "$H/x" "$H/.cpf/scripts/install-hooks.sh"
+            ;;
+        *cpf-default-branch.sh*" check "*) # the template says main
+            mkdir -p "$H/.github/workflows"
+            cp "$CPF/scaffold/github/.github/workflows/ci.yml" "$H/.github/workflows/"
+            want="1"
+            ;;
+        *cpf-default-branch.sh*" diff "*) want="1" ;; # no such file yet
+        *cpf-default-branch.sh*) ;;
+        *cpf-gitlab-host.sh*" diff "* | *cpf-gitlab-host.sh*" write "*) # no include yet
+            printf 'unit:\n  script: [make]\n' >"$H/.gitlab-ci.yml"
+            ;;
+        *cpf-python-tools.sh*)
+            touch "$H/x.py"
+            echo ruff >"$H/requirements.txt"
+            want="1"
+            ;;
+        *'cpf-gitlab-level.sh" record '*'<host>'*)
+            git -C "$H" remote add origin git@gitlab.com:g/p.git
+            git -C "$H" remote add old git@git14.example.invalid:g/p.git
+            ;;
         *cpf-taskfile-detect.sh*) want="1" ;;
-        *cpf-jenkinsfile-upgrade.sh*" diff "*) seed; want="1" ;;
         *doctor.sh*) seed; want="0 1" ;; # 1: a required tool is missing here
         *) seed ;;
     esac

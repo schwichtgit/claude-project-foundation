@@ -1,279 +1,203 @@
 #!/bin/bash
-set -euo pipefail
+set -uo pipefail
 
 # shellcheck source=lib/test-env.sh
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
 
-# INFRA-028: Jenkinsfile upstream-cache flow test.
-# Exercises the seven scenario testing_steps for the
-# `jenkinsfile-review-tier` feature without needing a live upgrade
-# session. Sources .claude-plugin/lib/cpf-jenkinsfile-upgrade.sh and
-# drives its verbs against mktemp fixtures.
+# The Jenkinsfile at init and upgrade (INFRA-028): one file that cpf ships
+# and the project extends. It goes through cpf-managed-file.sh.
+# - the project's own stages are never lost: a three-way merge, or the file
+#   is kept and the new version is pending;
+# - what is shown before the question names the project's own changes;
+# - init seeds the baseline; a symlink is never written through.
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# Pinned shellcheck (.tool-versions); never the OS binary.
-SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
-HELPER="$REPO_ROOT/.claude-plugin/lib/cpf-jenkinsfile-upgrade.sh"
-TIERS_FILE="$REPO_ROOT/.claude-plugin/upgrade-tiers.json"
-
-# shellcheck source=.claude-plugin/lib/cpf-jenkinsfile-upgrade.sh
-# shellcheck disable=SC1091
-source "$HELPER"
-
-PASSED=0
-FAILED=0
-TOTAL=0
-
+REPO_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+CPF="$REPO_ROOT/.claude-plugin"
+MF="$CPF/lib/cpf-managed-file.sh"
+NEW="$CPF/scaffold/jenkins/Jenkinsfile"
+TIERS="$CPF/upgrade-tiers.json"
+FROM_TAG="v0.1.0-alpha.14"
+J=Jenkinsfile
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
+PASS=0
+FAIL=0
 pass() {
     echo "PASS: $1"
-    PASSED=$((PASSED + 1))
-    TOTAL=$((TOTAL + 1))
+    PASS=$((PASS + 1))
 }
-
 fail() {
     echo "FAIL: $1"
-    FAILED=$((FAILED + 1))
-    TOTAL=$((TOTAL + 1))
+    FAIL=$((FAIL + 1))
 }
-
-WORKDIR=""
-trap '[[ -n "$WORKDIR" && -d "$WORKDIR" ]] && rm -rf "$WORKDIR"' EXIT
-
-WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'cpf-jf')"
-
-OLD_CONTENT="pipeline { agent any; stages { stage('old') { steps { sh 'true' } } } }"
-NEW_CONTENT="pipeline { agent any; stages { stage('new') { steps { sh 'make ci' } } } }"
-
-# Build a fixture directory pair. Each case runs in isolation.
-make_fixture() {
-    local name="$1"
-    local dir="$WORKDIR/$name"
-    mkdir -p "$dir"
-    printf '%s\n' "$dir"
+expect() { # <label> <got> <want>
+    if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1 (got [$2], want [$3])"; fi
 }
+WORK="$(mktemp -d)"
+WORK="$(cd -P "$WORK" && pwd -P)"
+trap 'rm -rf "$WORK"' EXIT
 
-# --- 1: tier membership jq probes (testing_steps 1 & 2) ---
-echo "=== tier membership ==="
+echo "=== tiers ==="
+expect "Jenkinsfile is review tier only" \
+    "$(jq -r '[.tiers | to_entries[] | select(.value | index("Jenkinsfile")) | .key] | join(" ")' "$TIERS")" review
+expect "the records of an upgrade are skip tier" \
+    "$(jq -r '[.tiers.skip[] | select(. == ".cpf/upstream-cache/" or . == ".cpf/kept-files.txt")] | length' "$TIERS")" 2
 
-IDX_REVIEW="$(jq '.tiers.review | index("Jenkinsfile")' "$TIERS_FILE")"
-if [[ "$IDX_REVIEW" != "null" && -n "$IDX_REVIEW" ]]; then
-    pass "Jenkinsfile is under .tiers.review (index=$IDX_REVIEW)"
-else
-    fail "Jenkinsfile not present under .tiers.review"
+git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$FROM_TAG" >/dev/null \
+    || cpf_test_skip "tag $FROM_TAG not available (git fetch --tags)"
+git -C "$REPO_ROOT" show "$FROM_TAG:.claude-plugin/scaffold/jenkins/Jenkinsfile" >"$WORK/old"
+if cmp -s "$WORK/old" "$NEW"; then
+    fail "the Jenkinsfile did not change since $FROM_TAG: these tests need a change"
 fi
+P=""
+project() { # <name>: alpha.14's Jenkinsfile with its baseline
+    P="$WORK/$1"
+    mkdir -p "$P/.cpf/upstream-cache"
+    cp "$WORK/old" "$P/$J"
+    cp "$WORK/old" "$P/.cpf/upstream-cache/$J"
+}
+own_stage() { # the project's test stage and a stage of its own
+    awk '
+        /No test command configured/ { print "                sh \047make LOCAL_TEST\047"; next }
+        { print }
+        /^        \/\/ keeps it for a manual merge\./ { mark = 1 }
+        mark && /^        \/\/ =+$/ {
+            print "        stage(\047Deploy\047) {\n            steps { sh \047make LOCAL_DEPLOY\047 }\n        }"
+            mark = 0
+        }' "$1"
+}
+mf() { # <command>: RC, OUT
+    RC=0
+    OUT="$(bash "$MF" "$1" "$P" "$J" "$NEW" 2>&1)" || RC=$?
+}
+sums() { (cd "$P" && find . -type f -exec cksum {} + | LC_ALL=C sort -k3); }
 
-IDX_SKIP="$(jq '.tiers.skip | index(".cpf/upstream-cache/")' "$TIERS_FILE")"
-if [[ "$IDX_SKIP" != "null" && -n "$IDX_SKIP" ]]; then
-    pass ".cpf/upstream-cache/ is under .tiers.skip (index=$IDX_SKIP)"
-else
-    fail ".cpf/upstream-cache/ not present under .tiers.skip"
-fi
-
-# --- 2: stale cache + new upstream -> diff shown (testing_step 3) ---
 echo ""
-echo "=== diff against stale cache ==="
-
-FIX="$(make_fixture case-diff)"
-HOST="$FIX/Jenkinsfile"
-CACHE="$FIX/.cpf/upstream-cache/Jenkinsfile"
-NEW="$FIX/new/Jenkinsfile"
-mkdir -p "$FIX/.cpf/upstream-cache" "$FIX/new"
-printf '%s\n' "$OLD_CONTENT" >"$CACHE"
-printf '%s\n' "$OLD_CONTENT" >"$HOST"
-printf '%s\n' "$NEW_CONTENT" >"$NEW"
-
-DIFF_OUT=""
-set +e
-DIFF_OUT="$(cpf_jf_diff "$HOST" "$CACHE" "$NEW")"
-DIFF_RC=$?
-set -e
-
-if [[ "$DIFF_RC" -eq 1 ]]; then
-    pass "stale cache vs new returns exit 1"
+echo "=== init seeds the baseline ==="
+P="$WORK/fresh"
+mkdir -p "$P"
+mf apply
+if [[ "$RC" -eq 0 ]] && cmp -s "$P/$J" "$NEW" && cmp -s "$P/.cpf/upstream-cache/$J" "$NEW"; then
+    pass "no Jenkinsfile: installed with its baseline"
 else
-    fail "stale cache vs new: expected exit 1, got $DIFF_RC"
+    fail "no Jenkinsfile: rc $RC, $OUT"
 fi
+echo "// ours" >>"$P/$J"
+mf status
+expect "the first edit after init is no question for upgrade" "$OUT" unchanged
 
-if grep -q '^--- ' <<<"$DIFF_OUT" && grep -q '^+++ ' <<<"$DIFF_OUT"; then
-    pass "diff output contains unified diff headers"
-else
-    fail "diff output missing unified diff headers"
-fi
-
-# --- 3: accept -> both files updated (testing_step 4) ---
 echo ""
-echo "=== accept refreshes host and cache ==="
-
-FIX="$(make_fixture case-accept)"
-HOST="$FIX/Jenkinsfile"
-CACHE="$FIX/.cpf/upstream-cache/Jenkinsfile"
-NEW="$FIX/new/Jenkinsfile"
-mkdir -p "$FIX/.cpf/upstream-cache" "$FIX/new"
-printf '%s\n' "$OLD_CONTENT" >"$CACHE"
-printf '%s\n' "$OLD_CONTENT" >"$HOST"
-printf '%s\n' "$NEW_CONTENT" >"$NEW"
-
-cpf_jf_accept "$HOST" "$CACHE" "$NEW"
-if cmp -s "$HOST" "$NEW"; then
-    pass "accept: host equals new upstream"
+echo "=== an unedited Jenkinsfile ==="
+project clean
+mf status
+expect "alpha.14's file" "$OUT" clean
+rm "$P/.cpf/upstream-cache/$J"
+mf status
+expect "alpha.14's file without a baseline (init did not seed one)" "$OUT" clean
+mf preview
+if grep -q '^No local changes' <<<"$OUT" && grep -q '^+.*CHANGE_FORK' <<<"$OUT"; then
+    pass "preview shows what the new version changes"
 else
-    fail "accept: host does not equal new upstream"
+    fail "preview of an unedited file: $(head -5 <<<"$OUT")"
 fi
-if cmp -s "$CACHE" "$NEW"; then
-    pass "accept: cache equals new upstream"
-else
-    fail "accept: cache does not equal new upstream"
-fi
+mf keep
+mf status
+expect "the user says no: not asked again" "$OUT" kept
+mf preview
+if grep -q '^No local changes' <<<"$OUT"; then pass "and preview still works"; else fail "preview after keep: $(head -3 <<<"$OUT")"; fi
+mf merge
+if [[ "$RC" -eq 0 || "$RC" -eq 3 ]] && ! grep -q LOCAL "$P/$J"; then pass "merge of a kept, unedited file does no harm"; else fail "merge: $RC $OUT"; fi
+project clean2
+mf apply
+if [[ "$RC" -eq 0 ]] && cmp -s "$P/$J" "$NEW"; then pass "the user says yes: taken"; else fail "apply: rc $RC, $OUT"; fi
 
-# --- 4: decline -> host unchanged, cache refreshed (testing_step 5) ---
 echo ""
-echo "=== decline leaves host, refreshes cache ==="
-
-FIX="$(make_fixture case-decline)"
-HOST="$FIX/Jenkinsfile"
-CACHE="$FIX/.cpf/upstream-cache/Jenkinsfile"
-NEW="$FIX/new/Jenkinsfile"
-mkdir -p "$FIX/.cpf/upstream-cache" "$FIX/new"
-printf '%s\n' "$OLD_CONTENT" >"$CACHE"
-HOST_CUSTOM="$OLD_CONTENT // host-local edit"
-printf '%s\n' "$HOST_CUSTOM" >"$HOST"
-printf '%s\n' "$NEW_CONTENT" >"$NEW"
-
-cpf_jf_decline "$HOST" "$CACHE" "$NEW"
-ACTUAL_HOST="$(cat "$HOST")"
-if [[ "$ACTUAL_HOST" == "$HOST_CUSTOM" ]]; then
-    pass "decline: host content preserved"
+echo "=== the project's own stages ==="
+project own
+own_stage "$WORK/old" >"$P/$J"
+expect "the fixture has two own stages" "$(grep -c LOCAL_ "$P/$J")" 2
+before="$(sums)"
+mf status
+expect "status" "$OUT" modified
+mf preview
+if grep -q '^+.*LOCAL_DEPLOY' <<<"$OUT" && grep -q '^+.*LOCAL_TEST' <<<"$OUT" \
+    && grep -q 'accept would discard' <<<"$OUT" && grep -q '^merge: possible' <<<"$OUT" \
+    && grep -q '^+.*CHANGE_FORK' <<<"$OUT"; then
+    pass "preview names the own stages, and what the merge changes"
 else
-    fail "decline: host was mutated"
+    fail "preview: $OUT"
 fi
-if cmp -s "$CACHE" "$NEW"; then
-    pass "decline: cache refreshed to new upstream"
+mf apply
+expect "apply refuses" "$RC" 3
+expect "none of this writes anything" "$(sums)" "$before"
+mf merge
+if [[ "$RC" -eq 0 && "$(grep -c LOCAL_ "$P/$J")" -eq 2 ]] && grep -q CHANGE_FORK "$P/$J" \
+    && ! grep -q '^<<<<<<<' "$P/$J" && cmp -s "$P/.cpf/upstream-cache/$J" "$NEW"; then
+    pass "merge: new version taken, both stages kept"
 else
-    fail "decline: cache not refreshed"
+    fail "merge: rc $RC, $OUT"
 fi
+expect "merge: the file is the new version with the own stages" \
+    "$(diff -u "$NEW" "$P/$J" | grep -c '^-[^-]')" 1 # the placeholder that LOCAL_TEST replaced
+mf status
+expect "the next upgrade has nothing to ask" "$OUT" unchanged
 
-# --- 5: idempotence after accept (testing_step 6) ---
-echo ""
-echo "=== idempotent re-run after accept ==="
-
-FIX="$(make_fixture case-idem)"
-HOST="$FIX/Jenkinsfile"
-CACHE="$FIX/.cpf/upstream-cache/Jenkinsfile"
-NEW="$FIX/new/Jenkinsfile"
-mkdir -p "$FIX/.cpf/upstream-cache" "$FIX/new"
-printf '%s\n' "$OLD_CONTENT" >"$HOST"
-printf '%s\n' "$OLD_CONTENT" >"$CACHE"
-printf '%s\n' "$NEW_CONTENT" >"$NEW"
-cpf_jf_accept "$HOST" "$CACHE" "$NEW"
-
-set +e
-IDEM_OUT="$(cpf_jf_diff "$HOST" "$CACHE" "$NEW")"
-IDEM_RC=$?
-set -e
-if [[ "$IDEM_RC" -eq 0 && -z "$IDEM_OUT" ]]; then
-    pass "post-accept re-run: no diff, exit 0"
+project conflict
+sed 's/^\(  *\)bash .cpf\/runtime\/commit-check.sh --range .*/\1echo LOCAL_RULES/' "$WORK/old" >"$P/$J"
+cp "$P/$J" "$WORK/conflict.orig"
+mf preview
+if grep -q '^merge: not possible, both sides' <<<"$OUT" && grep -q '^+.*LOCAL_RULES' <<<"$OUT"; then
+    pass "changes in the same lines: preview says so and shows both"
 else
-    fail "post-accept re-run: expected silent exit 0, got rc=$IDEM_RC output=$(echo "$IDEM_OUT" | wc -l) lines"
+    fail "conflict preview: $OUT"
 fi
-
-# --- 6: first-run fallback with host present, no cache (testing_step 7a) ---
-echo ""
-echo "=== first-run: host present, no cache ==="
-
-FIX="$(make_fixture case-host-nocache)"
-HOST="$FIX/Jenkinsfile"
-CACHE="$FIX/.cpf/upstream-cache/Jenkinsfile"
-NEW="$FIX/new/Jenkinsfile"
-mkdir -p "$FIX/new"
-printf '%s\n' "$OLD_CONTENT" >"$HOST"
-printf '%s\n' "$NEW_CONTENT" >"$NEW"
-
-set +e
-FALLBACK_OUT="$(cpf_jf_diff "$HOST" "$CACHE" "$NEW")"
-FALLBACK_RC=$?
-set -e
-
-if [[ "$FALLBACK_RC" -eq 1 ]] && grep -q '^--- ' <<<"$FALLBACK_OUT"; then
-    pass "host-only baseline: diff falls back to host (exit 1)"
+mf merge
+if [[ "$RC" -eq 3 ]] && cmp -s "$P/$J" "$WORK/conflict.orig"; then pass "conflict: merge refuses, file unchanged"; else fail "conflict: rc $RC"; fi
+mf keep
+if cmp -s "$P/$J" "$WORK/conflict.orig" && cmp -s "$P/.cpf/pending/$J" "$NEW"; then
+    pass "conflict: kept, the new version is pending"
 else
-    fail "host-only baseline: expected exit 1 with diff, got rc=$FALLBACK_RC"
+    fail "conflict: keep: $OUT"
 fi
-
-cpf_jf_accept "$HOST" "$CACHE" "$NEW"
-if [[ -f "$CACHE" ]] && cmp -s "$CACHE" "$NEW"; then
-    pass "host-only baseline: accept seeds cache"
+mf status
+expect "conflict: not asked again" "$OUT" kept
+if grep -q '^kept: Jenkinsfile ' <<<"$(bash "$MF" kept "$P" "$CPF/scaffold")"; then
+    pass "conflict: listed until it is resolved"
 else
-    fail "host-only baseline: cache not seeded after accept"
-fi
-
-# --- 7: fresh install, no host no cache (testing_step 7b) ---
-echo ""
-echo "=== first-run: no host, no cache ==="
-
-FIX="$(make_fixture case-fresh)"
-HOST="$FIX/Jenkinsfile"
-CACHE="$FIX/.cpf/upstream-cache/Jenkinsfile"
-NEW="$FIX/new/Jenkinsfile"
-mkdir -p "$FIX/new"
-printf '%s\n' "$NEW_CONTENT" >"$NEW"
-
-set +e
-cpf_jf_diff "$HOST" "$CACHE" "$NEW" >/dev/null
-FRESH_RC=$?
-set -e
-
-if [[ "$FRESH_RC" -eq 2 ]]; then
-    pass "fresh install: diff returns exit 2 (no baseline)"
-else
-    fail "fresh install: expected exit 2, got $FRESH_RC"
-fi
-
-cpf_jf_first_run "$HOST" "$CACHE" "$NEW"
-if [[ -f "$HOST" ]] && cmp -s "$HOST" "$NEW"; then
-    pass "first-run: host seeded from new upstream"
-else
-    fail "first-run: host not seeded"
-fi
-if [[ -f "$CACHE" ]] && cmp -s "$CACHE" "$NEW"; then
-    pass "first-run: cache seeded from new upstream"
-else
-    fail "first-run: cache not seeded"
-fi
-
-# --- 8: lint the helper (testing_step 8, shellcheck+prettier surface) ---
-echo ""
-echo "=== helper lint ==="
-
-if "$SHELLCHECK" "$HELPER" >/dev/null 2>&1; then
-    pass "shellcheck clean on helper"
-else
-    fail "shellcheck reported issues on helper"
+    fail "conflict: not listed"
 fi
 
 echo ""
-echo "=== the CLI writes only next to an existing project ==="
-# An unset project directory makes the first argument "/Jenkinsfile".
-printf '%s\n' "$NEW_CONTENT" >"$WORKDIR/new.jf"
-mkdir -p "$WORKDIR/dir-target/Jenkinsfile"
-for host in "/Jenkinsfile" "$WORKDIR/none/Jenkinsfile" "$WORKDIR/dir-target/Jenkinsfile"; do
-    bad=""
-    for c in diff accept decline first-run; do
-        rc=0
-        /bin/bash "$HELPER" "$c" "$host" "$WORKDIR/cache-$c" "$WORKDIR/new.jf" >/dev/null 2>&1 || rc=$?
-        [[ "$rc" -eq 4 && ! -e "$WORKDIR/cache-$c" ]] || bad+=" $c:rc=$rc"
-    done
-    if [[ -z "$bad" && ! -e "$WORKDIR/none" && ! -e /Jenkinsfile ]]; then
-        pass "refused with exit 4, nothing written: ${host#"$WORKDIR"/}"
-    else
-        fail "${host#"$WORKDIR"/}:$bad"
-    fi
+echo "=== a Jenkinsfile that is not cpf's ==="
+P="$WORK/foreign"
+mkdir -p "$P"
+echo "node { stage('LOCAL_BUILD') { sh 'make' } }" >"$P/$J"
+mf status
+expect "status" "$OUT" unknown
+mf preview
+if grep -q '^-node.*LOCAL_BUILD' <<<"$OUT" && grep -q 'merge: not possible' <<<"$OUT"; then
+    pass "preview shows that accept would discard it"
+else
+    fail "foreign preview: $(head -5 <<<"$OUT")"
+fi
+mf merge
+if [[ "$RC" -eq 3 ]] && grep -q LOCAL_BUILD "$P/$J"; then pass "merge refuses"; else fail "foreign merge: rc $RC"; fi
+
+echo ""
+echo "=== a symlink is never written through ==="
+project linked
+mv "$P/$J" "$WORK/shared"
+echo "// LOCAL shared" >>"$WORK/shared"
+cp "$WORK/shared" "$WORK/shared.orig"
+ln -s ../shared "$P/$J"
+mf status
+expect "status" "$OUT" symlink
+for c in apply merge keep; do
+    mf "$c"
+    if cmp -s "$WORK/shared" "$WORK/shared.orig" && [[ -L "$P/$J" ]]; then pass "$c leaves the link and its target"; else fail "$c wrote through the link"; fi
 done
 
 echo ""
-echo "$PASSED of $TOTAL tests passed"
-if [[ "$FAILED" -eq 0 ]]; then
-    exit 0
-else
-    exit 1
-fi
+echo "Passed: $PASS  Failed: $FAIL"
+[[ "$FAIL" -eq 0 ]]

@@ -40,7 +40,10 @@ W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 get() { jq -r ".hooks[\"verify-quality\"].$1 // \"-\"" "$W/policy.json"; }
 fresh() { cp "$CPF/scaffold/common/.cpf/policy.json" "$W/policy.json"; }
-cp "$CPF"/scaffold/common/.prettierrc.json "$W/.prettierrc.json"
+# Not above the projects: a config there would count for the plain prettier
+# calls below, but not for cpf.
+mkdir "$W/cfg"
+cp "$CPF"/scaffold/common/.prettierrc.json "$W/cfg/.prettierrc.json"
 
 # A command with quotes, a backslash, a pipe and && must survive as is.
 CMD='npm test && grep -E "a\.b|c" out.txt'
@@ -50,7 +53,7 @@ for v in none task custom; do
     [[ "$v" == custom ]] && args+=("$CMD")
     ok "$v: helper exits 0" "$(rc_of bash "$SET" "${args[@]}")"
     ok "$v: value set" "$(rc_of test "$(get orchestrator)" = "$v")"
-    ok "$v: file stays prettier-clean" "$(rc_of "$PRETTIER" --config "$W/.prettierrc.json" --check "$W/policy.json")"
+    ok "$v: file stays prettier-clean" "$(rc_of "$PRETTIER" --config "$W/cfg/.prettierrc.json" --check "$W/policy.json")"
     want="-"
     [[ "$v" == custom ]] && want="$CMD"
     ok "$v: custom_command is right" "$(rc_of test "$(get custom_command)" = "$want")"
@@ -60,7 +63,7 @@ ok "custom -> none drops the command" "$(rc_of test "$(get custom_command)" = "-
 ok "back to none equals a fresh none" "$(fresh2="$W/f.json"; cp "$CPF/scaffold/common/.cpf/policy.json" "$fresh2"; bash "$SET" "$fresh2" none; rc_of cmp "$fresh2" "$W/policy.json")"
 printf '{"hooks":{"prettier":{"severity":"error"}}}\n' >"$W/policy.json"
 bash "$SET" "$W/policy.json" task 2>/dev/null
-ok "a policy without the key is still prettier-clean" "$(rc_of "$PRETTIER" --config "$W/.prettierrc.json" --check "$W/policy.json")"
+ok "a policy without the key is still prettier-clean" "$(rc_of "$PRETTIER" --config "$W/cfg/.prettierrc.json" --check "$W/policy.json")"
 ok "a policy without the key still gets the value" "$(rc_of test "$(get orchestrator)/$(jq -r .hooks.prettier.severity "$W/policy.json")" = "task/error")"
 ok "an unknown value is refused" "$(rc_of test "$(rc_of bash "$SET" "$W/policy.json" bogus)" -eq 2)"
 

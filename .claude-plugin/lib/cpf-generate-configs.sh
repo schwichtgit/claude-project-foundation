@@ -44,7 +44,9 @@
 # to extend the policy schema with metadata about groups and lint rules;
 # that is out of scope for INFRA-018.
 #
-# Exits nonzero on missing policy, malformed JSON, or schema violation.
+# A project that answered "skip" to the policy question (upgrade) has none:
+# nothing is generated, exit 0. Otherwise exits nonzero on missing policy,
+# malformed JSON, or schema violation.
 # Each output is computed in a temp directory; the project is written only
 # after all three pass generation.
 
@@ -117,6 +119,10 @@ USAGE
     # picks up the project's policy without the env var being set globally.
     local policy_file
     policy_file="$(CLAUDE_PROJECT_DIR="$project_dir" cpf_policy_file)"
+    if [[ ! -f "$policy_file" && -z "${CPF_POLICY_FILE:-}" ]] && cpf_policy_declined "$project_dir"; then
+        echo "no .cpf/policy.json, as the project chose (skip): nothing to generate; its own lint configs stay as they are"
+        return 0
+    fi
     if [[ ! -f "$policy_file" ]]; then
         echo "ERROR: policy file not found: $policy_file" >&2
         return 3

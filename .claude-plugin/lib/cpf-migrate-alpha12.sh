@@ -227,8 +227,9 @@ _mig_prompt_policy_seed() {
             _mig_seed_infer "$project_dir"
             ;;
         skip | "")
-            echo "policy: skipped. Subsequent hook runs will emit the" \
-                "INFRA-019 deprecation notice until .cpf/policy.json is created."
+            echo "policy: skipped. Upgrade creates none and generates no lint" \
+                "configs. Hook runs emit the INFRA-019 deprecation notice" \
+                "until .cpf/policy.json is created (/cpf:specforge init)."
             ;;
         *)
             _mig_answer_needed "$project_dir" "unrecognized answer '$answer'"
@@ -378,9 +379,9 @@ _mig_announce_jenkinsfile() {
     fi
     echo ""
     echo "Jenkinsfile review-tier change (INFRA-028):"
-    echo "  Jenkinsfile now uses the upstream-cache diff flow. The baseline is"
-    echo "  .cpf/upstream-cache/Jenkinsfile, so local uncommenting stays invisible"
-    echo "  and the diff shows only upstream-vs-upstream changes."
+    echo "  Upgrade compares your Jenkinsfile with the version it was made from"
+    echo "  (.cpf/upstream-cache/Jenkinsfile) and the new one, and offers to merge."
+    echo "  Your own stages are kept."
 }
 
 _mig_announce_countdown() {

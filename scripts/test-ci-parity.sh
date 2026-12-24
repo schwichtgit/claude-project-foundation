@@ -136,6 +136,15 @@ if grep -qE 'image:.*\$|:latest' <<<"$(code "$GITLAB_BASE")"; then
 else
   pass "gitlab-ci-base.yml pins images literally (no variable, no :latest)"
 fi
+# GitLab raises "image is defined in top-level and `default:` entry" when the
+# host file sets at the top level what an included file sets in default:.
+for f in "$GITLAB_BASE" "$GITLAB_MISE"; do
+  if grep -qE '^(default|image|services|cache|before_script|after_script|workflow):' <<<"$(code "$f")"; then
+    fail "${f##*/} sets a pipeline-wide default that can clash with the host file"
+  else
+    pass "${f##*/} sets no pipeline-wide default"
+  fi
+done
 hits="$(code "$GITLAB_MISE" | grep -nE '^[[:space:]]*image:|^default:|NODE_VERSION|apt-get|apk add|npm install[^|]*(prettier|markdownlint)|unpinned fallback' || true)"
 if [[ -z "$hits" ]]; then
   pass "gitlab-ci-base.mise.yml names no image and no tool outside mise and the lockfiles"
@@ -172,9 +181,9 @@ for f in "$GITLAB_BASE" "$GITLAB_MISE"; do
     fi
   done
 done
-if [[ "$(code "$GITLAB_BASE" | grep -c 'image: node:')" -eq 3 \
+if [[ "$(code "$GITLAB_BASE" | grep -c 'image: node:')" -eq 2 \
     && "$(code "$GITLAB_BASE" | grep -o 'image: node:.*' | sort -u | wc -l)" -eq 1 ]]; then
-  pass "gitlab-ci-base.yml uses one node image (default, checks, summary)"
+  pass "gitlab-ci-base.yml uses one node image (checks, summary)"
 else
   fail "gitlab-ci-base.yml: node images differ"
 fi

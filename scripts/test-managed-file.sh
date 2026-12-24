@@ -104,19 +104,124 @@ if [[ "$(cat "$P/.cpf/pending/.gitignore" 2>/dev/null)" == "*" ]]; then
 else
     fail ".cpf/pending/.gitignore missing"
 fi
-status_is "edited after keep" "$P" "$WORKDIR/v2.yml" unchanged
+status_is "edited after keep" "$P" "$WORKDIR/v2.yml" kept
+if cmp -s "$P/.cpf/upstream-cache/$REL.base" "$WORKDIR/v1.yml" && [[ ! -e "$P/.cpf/upstream-cache/$REL" ]]; then
+    pass "keep leaves the baseline at the version the file was made from, under a name no linter looks for"
+else
+    fail "keep moved the baseline"
+fi
 RC=0
 bash "$MF" apply "$P" "$REL" "$WORKDIR/v2.yml" >/dev/null 2>&1 || RC=$?
-rm -f "$P/.cpf/pending/$REL"
-bash "$MF" apply "$P" "$REL" "$WORKDIR/v2.yml" >/dev/null 2>&1 || RC=$?
-if [[ "$RC" -eq 0 ]] && cmp -s "$P/$REL" "$WORKDIR/edited.orig" \
-    && [[ ! -e "$P/.cpf/pending/$REL" ]]; then
-    pass "unchanged upstream: apply is a silent no-op on the edited file"
+if [[ "$RC" -eq 3 ]] && cmp -s "$P/$REL" "$WORKDIR/edited.orig"; then
+    pass "kept: apply refuses and leaves the file"
 else
-    fail "unchanged upstream: rc=$RC or file/pending changed"
+    fail "kept: apply rc $RC"
 fi
 printf 'upstream: v3\n' >"$WORKDIR/v3.yml"
 status_is "edited, upstream moves again" "$P" "$WORKDIR/v3.yml" modified
+# Upstream back at the baseline: nothing to take, the reminder goes.
+bash "$MF" apply "$P" "$REL" "$WORKDIR/v1.yml" >/dev/null
+if [[ ! -e "$P/.cpf/kept-files.txt" && ! -e "$P/.cpf/pending/$REL" && ! -e "$P/.cpf/upstream-cache/$REL.base" ]] \
+    && cmp -s "$P/.cpf/upstream-cache/$REL" "$WORKDIR/v1.yml" && cmp -s "$P/$REL" "$WORKDIR/edited.orig"; then
+    pass "unchanged upstream: the file stays, the reminder of another version goes"
+else
+    fail "unchanged upstream: record or pending copy left"
+fi
+sum1="$(cd "$P" && find . -type f -exec cksum {} + | sort)"
+bash "$MF" apply "$P" "$REL" "$WORKDIR/v1.yml" >/dev/null
+if [[ "$sum1" == "$(cd "$P" && find . -type f -exec cksum {} + | sort)" ]]; then
+    pass "a second apply changes nothing"
+else
+    fail "a second apply changes something"
+fi
+
+echo ""
+echo "=== kept: listed until it is resolved, also in a fresh clone ==="
+SC="$WORKDIR/scaffold"
+mkdir -p "$SC/common" "$SC/github/.github/workflows"
+printf 'a: 1\nb: 1\nc: 1\nd: 1\ne: 1\nf: 1\n' >"$WORKDIR/b1.yml"
+sed 's/^b: 1/b: 2/' "$WORKDIR/b1.yml" >"$SC/github/$REL"
+NEW="$SC/github/$REL"
+kept_project() { # <name>: edited (f), then kept against $NEW
+    P="$(new_project "$1")"
+    bash "$MF" apply "$P" "$REL" "$WORKDIR/b1.yml" >/dev/null
+    sed 's/^f: 1/f: ours/' "$WORKDIR/b1.yml" >"$P/$REL"
+    bash "$MF" keep "$P" "$REL" "$NEW" >/dev/null
+}
+kept_project listed
+git init -q "$P"
+git -C "$P" add -A
+git -C "$P" commit -q -m "chore: x"
+rm -rf "$WORKDIR/clone"
+git clone -q "$P" "$WORKDIR/clone"
+if [[ ! -e "$WORKDIR/clone/.cpf/pending" ]]; then pass "the pending copy is not committed"; else fail "the pending copy is committed"; fi
+for i in first second; do
+    OUT="$(bash "$MF" kept "$WORKDIR/clone" "$SC")"
+    if [[ "$(grep -c "^kept: $REL .*merge .cpf/pending/$REL into it" <<<"$OUT")" == 1 ]] \
+        && cmp -s "$WORKDIR/clone/.cpf/pending/$REL" "$NEW" && [[ -z "$(git -C "$WORKDIR/clone" status --porcelain)" ]]; then
+        pass "fresh clone, $i run: listed, the pending copy is there, no other change"
+    else
+        fail "fresh clone, $i run: $OUT; $(git -C "$WORKDIR/clone" status --porcelain)"
+    fi
+done
+echo "half merged" >>"$WORKDIR/clone/.cpf/pending/$REL"
+bash "$MF" kept "$WORKDIR/clone" "$SC" >/dev/null
+if grep -q 'half merged' "$WORKDIR/clone/.cpf/pending/$REL"; then pass "a pending copy the user works on is left alone"; else fail "the user's pending copy was replaced"; fi
+P="$WORKDIR/clone"
+status_is "fresh clone" "$P" "$NEW" kept
+sed 's/^b: 1/b: 2/' "$P/$REL" >"$P/x" && mv "$P/x" "$P/$REL"
+status_is "merged by hand" "$P" "$NEW" merged
+OUT="$(bash "$MF" kept "$P" "$SC")"
+if [[ "$OUT" == "No cpf file waits for a merge." ]]; then pass "merged by hand: no longer listed"; else fail "merged by hand: $OUT"; fi
+bash "$MF" apply "$P" "$REL" "$NEW" >/dev/null
+if [[ ! -e "$P/.cpf/kept-files.txt" && ! -e "$P/.cpf/upstream-cache/$REL.base" ]] && grep -q 'f: ours' "$P/$REL" && cmp -s "$P/.cpf/upstream-cache/$REL" "$NEW"; then
+    pass "merged by hand: apply moves the baseline and keeps the edits"
+else
+    fail "merged by hand: apply"
+fi
+kept_project newer
+sed 's/^c: 1/c: 2/' "$NEW" >"$SC/new.tmp" && mv "$SC/new.tmp" "$NEW"
+if grep -q 'has a newer one than was offered: run /cpf:specforge upgrade' <<<"$(bash "$MF" kept "$P" "$SC")"; then
+    pass "a newer plugin: says that upgrade has more"
+else
+    fail "a newer plugin: $(bash "$MF" kept "$P" "$SC")"
+fi
+OUT="$(bash "$MF" merge "$P" "$REL" "$NEW")"
+if [[ "$(tr '\n' ' ' <"$P/$REL")" == "a: 1 b: 2 c: 2 d: 1 e: 1 f: ours " && ! -e "$P/.cpf/kept-files.txt" ]]; then
+    pass "a later merge brings the changes of the skipped version too"
+else
+    fail "a later merge: $(tr '\n' ' ' <"$P/$REL") $OUT"
+fi
+kept_project theirs
+bash "$MF" resolved "$P" "$REL" "$NEW" >/dev/null
+status_is "resolved by the user" "$P" "$NEW" unchanged
+if grep -q 'f: ours' "$P/$REL" && [[ "$(bash "$MF" kept "$P" "$SC")" == "No cpf"* ]]; then pass "resolved: file unchanged, not listed"; else fail "resolved"; fi
+# A project that kept a file with alpha.14: baseline moved on, no record.
+P="$(new_project old-keep)"
+bash "$MF" apply "$P" "$REL" "$WORKDIR/b1.yml" >/dev/null
+sed 's/^f: 1/f: ours/' "$WORKDIR/b1.yml" >"$P/$REL"
+mkdir -p "$P/.cpf/pending/.github/workflows"
+cp "$NEW" "$P/.cpf/pending/$REL"
+cp "$NEW" "$P/.cpf/upstream-cache/$REL"
+status_is "kept with alpha.14" "$P" "$NEW" kept
+if grep -q "^kept: $REL" <<<"$(bash "$MF" kept "$P" "$SC")"; then pass "kept with alpha.14: listed"; else fail "kept with alpha.14: not listed"; fi
+sed 's/^d: 1/d: 2/' "$NEW" >"$WORKDIR/b4.yml"
+RC=0
+bash "$MF" merge "$P" "$REL" "$WORKDIR/b4.yml" >"$WORKDIR/out" 2>&1 || RC=$?
+if [[ "$RC" -eq 3 ]] && grep -q 'no baseline' "$WORKDIR/out" && ! grep -q 'd: 2' "$P/$REL"; then
+    pass "kept with alpha.14: no merge on a baseline that never was merged"
+else
+    fail "kept with alpha.14: merge rc $RC: $(cat "$WORKDIR/out")"
+fi
+P="$(new_project record-link)"
+bash "$MF" apply "$P" "$REL" "$WORKDIR/b1.yml" >/dev/null
+echo "x: ours" >>"$P/$REL"
+ln -s "$WORKDIR/elsewhere" "$P/.cpf/kept-files.txt"
+if ! bash "$MF" keep "$P" "$REL" "$NEW" >/dev/null 2>&1 && [[ ! -e "$WORKDIR/elsewhere" ]]; then
+    pass "a symlinked record is not written through"
+else
+    fail "a symlinked record was written through"
+fi
 
 echo ""
 echo "=== project from before the cache existed: unknown -> refused ==="
@@ -271,7 +376,14 @@ else
     fail "symlink: apply rc $RC, link kept: $([[ -L "$P/$REL" ]] && echo yes || echo no)"
 fi
 bash "$MF" keep "$P" "$REL" "$WORKDIR/v2.yml" >/dev/null
-status_is "symlink after keep" "$P" "$WORKDIR/v2.yml" unchanged
+status_is "symlink after keep" "$P" "$WORKDIR/v2.yml" kept
+RC=0
+bash "$MF" merge "$P" "$REL" "$WORKDIR/v2.yml" >/dev/null 2>&1 || RC=$?
+if [[ "$RC" -eq 3 && -L "$P/$REL" ]] && cmp -s "$P/ours/ci.yml" "$WORKDIR/v1.yml"; then
+    pass "symlink: merge refuses"
+else
+    fail "symlink: merge rc $RC"
+fi
 OUT="$(bash "$MF" accept "$P" "$REL" "$WORKDIR/v2.yml")"
 if [[ ! -L "$P/$REL" ]] && cmp -s "$P/$REL" "$WORKDIR/v2.yml" \
     && cmp -s "$P/ours/ci.yml" "$WORKDIR/v1.yml" && grep -q 'was a symlink to ../../ours/ci.yml' <<<"$OUT"; then

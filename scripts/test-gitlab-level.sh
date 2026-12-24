@@ -89,7 +89,9 @@ const since = {
   'job:before_script:nested list': '13.9', // one level deep only
   'CI_COMMIT_TAG': '9.0', 'CI_COMMIT_BRANCH': '12.6', 'CI_DEFAULT_BRANCH': '12.4',
   'CI_MERGE_REQUEST_IID': '11.6', 'CI_MERGE_REQUEST_TARGET_BRANCH_NAME': '11.6',
-  'CI_MERGE_REQUEST_TITLE': '11.9', 'CI_SERVER_VERSION': '9.0',
+  'CI_MERGE_REQUEST_TITLE': '11.9', 'CI_MERGE_REQUEST_DIFF_BASE_SHA': '13.7',
+  'CI_MERGE_REQUEST_SOURCE_BRANCH_SHA': '11.9', 'CI_MERGE_REQUEST_PROJECT_ID': '11.6',
+  'CI_MERGE_REQUEST_PROJECT_URL': '11.6', 'CI_PROJECT_ID': '9.0', 'CI_SERVER_VERSION': '9.0',
   'CI_SERVER_VERSION_MAJOR': '11.4', 'CI_SERVER_VERSION_MINOR': '11.4',
 };
 const num = (v) => v.split('.').reduce((a, n) => a * 1000 + Number(n), 0);
@@ -162,7 +164,7 @@ done
 # --- the helper ---------------------------------------------------------------
 # A PATH without the machine's glab, and one with a stub in front.
 mkdir -p "$WORK/sys" "$WORK/glab" "$WORK/home"
-for t in bash sh jq git grep sed tr cat mktemp rm mkdir sleep env dirname basename sort; do
+for t in bash sh jq git grep sed tr cat mktemp rm mkdir sleep env dirname basename sort awk wc paste; do
     p="$(type -P "$t" 2>/dev/null)" && ln -sf "$p" "$WORK/sys/$t"
 done
 # The stub: signed in for the hosts in $WORK/hosts, one "host version" per
@@ -332,6 +334,69 @@ project two https://github.com/g/mirror.git
 git -C "$P" remote add lab git@git.example.invalid:g/p.git
 lv glab detect "$P"
 expect "origin on GitHub, another remote on GitLab: the latter" "$RC $OUT" "0 current"
+project altssh ssh://git@altssh.gitlab.com:443/g/p.git
+lv glab detect "$P"
+expect "altssh.gitlab.com is gitlab.com" "$RC $OUT [$(cat "$WORK/glab.log")]" "0 current []"
+
+echo ""
+echo "=== several GitLab instances ==="
+: >"$WORK/hosts"
+project several git@gitlab.com:g/p.git
+git -C "$P" remote add old git@git14.example.invalid:g/p.git
+lv plain detect "$P"
+expect "gitlab.com and one that nobody knows: safe, ask" "$RC $OUT $(rec)" "4 safe none"
+if grep -q 'Which GitLab version does git14.example.invalid run' <<<"$ERR" && ! grep -q 'does gitlab.com run' <<<"$ERR"; then
+    pass "the question is about that instance"
+else
+    fail "the question: $ERR"
+fi
+lv plain record "$P" 14.10
+expect "an answer without a host is not guessed" "$RC $OUT $(rec)" "2  none"
+lv plain record "$P" 14.10.5 git14.example.invalid
+expect "14.10: safe, recorded next to the main one" "$RC $OUT $(rec)" '0 safe {"others":{"git14.example.invalid":"14.10.5"}}'
+lv plain detect "$P"
+if [[ "$RC $OUT" == "0 safe" ]] && grep -q 'every one of them must be 16.10 or later.*git14.example.invalid' <<<"$ERR"; then
+    pass "and it says why"
+else
+    fail "why: $RC $OUT $ERR"
+fi
+lv plain record "$P" 17.2 git14.example.invalid
+expect "both new enough: current" "$RC $OUT" "0 current"
+lv plain record "$P" unknown git14.example.invalid
+lv plain detect "$P"
+expect "\"I do not know\" for one of them: safe, not asked again" "$RC $OUT" "0 safe"
+lv plain record "$P" none git14.example.invalid
+expect "it is no GitLab: does not count" "$RC $OUT" "0 current"
+lv plain detect "$P"
+expect "and is not asked about again" "$RC $OUT" "0 current"
+lv plain record "$P" 17.2 elsewhere.invalid
+expect "a host without a remote is refused" "$RC" 2
+project pushurl git@gitlab.com:g/p.git
+git -C "$P" remote set-url --add --push origin git@gitlab.com:g/p.git
+git -C "$P" remote set-url --add --push origin git@git14.example.invalid:g/p.git
+lv plain detect "$P"
+expect "a second push address of origin counts" "$RC $OUT" "4 safe"
+project both https://git.example.invalid/g/p.git
+git -C "$P" remote add old https://git14.example.invalid/g/p.git
+printf 'git.example.invalid 18.1.0\ngit14.example.invalid 14.9.1\n' >"$WORK/hosts"
+lv glab detect "$P"
+expect "glab knows both: safe" "$RC $OUT $(rec)" \
+    '0 safe {"version":"18.1.0","host":"git.example.invalid","others":{"git14.example.invalid":"14.9.1"}}'
+expect "glab was asked about these two only" "$(sed 's/.*--hostname //' "$WORK/glab.log" | sort -u | tr '\n' ' ')" \
+    "git.example.invalid git14.example.invalid "
+printf 'git.example.invalid 18.1.0\ngit14.example.invalid 16.10.2\n' >"$WORK/hosts"
+lv glab detect "$P"
+expect "after its upgrade: current" "$RC $OUT" "0 current"
+project same https://git.example.invalid/g/p.git
+git -C "$P" remote add ssh git@git.example.invalid:g/p.git
+git -C "$P" remote add fork git@git.example.invalid:me/p.git
+git -C "$P" remote add gh git@github.com:g/p.git
+echo "git.example.invalid 18.1.0" >"$WORK/hosts"
+lv glab detect "$P"
+expect "several remotes on one instance are one" "$RC $OUT $(rec)" '0 current {"version":"18.1.0","host":"git.example.invalid"}'
+project only https://git.example.invalid/g/p.git
+lv plain record "$P" none
+expect "the only instance cannot be \"none\"" "$RC $(rec)" "2 none"
 project moved https://new.example.invalid/g/p.git
 printf '{ "version": "17.1.0", "host": "git.example.invalid" }\n' >"$P/.cpf/gitlab.json"
 lv plain detect "$P"
@@ -389,8 +454,8 @@ move() { # <variant> <level>: prints status, and what was done
     case "$2" in current) src="$CURRENT/$rel" ;; *) src="$SAFE/$rel" ;; esac
     st="$(bash "$MF" status "$P" "$rel" "$src")"
     case "$st" in
-        missing | current | clean) bash "$MF" apply "$P" "$rel" "$src" >/dev/null ;;
-        unchanged) ;;
+        missing | current | clean | merged | unchanged) bash "$MF" apply "$P" "$rel" "$src" >/dev/null ;;
+        kept) ;;
         *) bash "$MF" keep "$P" "$rel" "$src" >/dev/null ;;
     esac
     echo "$st"
@@ -420,10 +485,11 @@ for v in default mise; do
     else
         fail "$v: edits lost, or the wrong version pending"
     fi
-    expect "$v: a second run has nothing to do" "$(move "$v" current)" unchanged
-    expect "$v: and back" "$(move "$v" safe)" modified
-    if cmp -s "$P/$f" "$WORK/edited" && cmp -s "$P/.cpf/pending/$f" "$SAFE/$f"; then
-        pass "$v: the safe version is pending instead"
+    expect "$v: a second run has nothing to ask" "$(move "$v" current)" kept
+    # The edited file was made from the safe version: nothing to merge.
+    expect "$v: and back" "$(move "$v" safe)" unchanged
+    if cmp -s "$P/$f" "$WORK/edited" && [[ ! -e "$P/.cpf/pending/$f" && ! -e "$P/.cpf/kept-files.txt" ]]; then
+        pass "$v: the pending copy of the other level is gone"
     else
         fail "$v: pending after moving back"
     fi
@@ -481,6 +547,15 @@ for f in "$BASE" "$MISE"; do
     expect "$n safe because the project says so: nothing" "$(note "$SAFE/$f" 18.0.1 '{ "level": "safe" }')" none
     expect "$n current, 18.5 with 18.1 recorded: nothing" "$(note "$CURRENT/$f" 18.5.0 '{ "version": "18.1.0" }')" none
     expect "$n current, 18.5 with 17.1 recorded: out of date" "$(note "$CURRENT/$f" 18.5.0 '{ "version": "17.1.0" }')" outdated
+    RB='{
+  "version": "18.1.0",
+  "host": "git.example.invalid",
+  "others": {
+    "git14.example.invalid": "14.10.5"
+  }
+}'
+    expect "$n safe because of a second instance, on the new one: nothing" "$(note "$SAFE/$f" 18.1.0 "$RB")" none
+    expect "$n, and on the old one: nothing" "$(note "$SAFE/$f" 14.10.5 "$RB")" none
     expect "$n: a version that is no number never fails the job" "$(note "$SAFE/$f" next "")" none
     expect "$n: no version at all never fails the job" "$(note "$SAFE/$f" "" "")" none
     expect "$n: a broken record never fails the job" "$(note "$SAFE/$f" 14.10.0 '{ "version": ')" none

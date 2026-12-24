@@ -467,6 +467,62 @@ for answer in defaults infer; do
 done
 
 echo ""
+echo "=== skip: no policy, and the rest of the upgrade completes ==="
+# SKILL.md upgrade steps 9 to 20 for a project that wants no policy, twice.
+FIX_S="$(make_fixture skip-all)"
+git init -q -b main "$FIX_S"
+printf 'dist/\n' >"$FIX_S/.prettierignore"
+printf '0.1.0-alpha.11\n' >"$FIX_S/.specforge-version"
+CPFD="$REPO_ROOT/.claude-plugin"
+for run in first second; do
+    bad=""
+    step() { # <label> <command...>
+        local label="$1" rc=0
+        shift
+        (cd "$FIX_S" && env -u CLAUDE_PROJECT_DIR -u CPF_POLICY_FILE "$@") >"$WORKDIR/step.log" 2>&1 </dev/null || rc=$?
+        [[ "$rc" -eq 0 ]] || bad+=" $label(rc $rc: $(tail -n 1 "$WORKDIR/step.log"))"
+    }
+    CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_S" >/dev/null 2>&1 || bad+=" migrate"
+    while IFS= read -r path; do
+        [[ -f "$CPFD/scaffold/common/$path" ]] || continue
+        step "9 $path" /bin/bash "$CPFD/lib/cpf-managed-file.sh" apply "$FIX_S" "$path" "$CPFD/scaffold/common/$path"
+    done < <(jq -r '.tiers.overwrite[]' "$CPFD/upgrade-tiers.json")
+    step "12 policy" /bin/bash "$CPFD/lib/cpf-policy-infer.sh" "$FIX_S" "$FIX_S/.cpf/policy.json" --upgrade
+    step "12 missing tools" /bin/bash "$CPFD/lib/cpf-missing-runner.sh" "$FIX_S"
+    step "13 diff" /bin/bash "$CPFD/lib/cpf-generate-configs.sh" --project-dir "$FIX_S" --diff
+    step "13 write" /bin/bash "$CPFD/lib/cpf-generate-configs.sh" --project-dir "$FIX_S"
+    grep -q 'as the project chose' "$WORKDIR/step.log" || bad+=" 13 says nothing"
+    step "13 coverage" /bin/bash "$CPFD/lib/cpf-coverage-report.sh" "$FIX_S"
+    step "17 hooks" /bin/bash .cpf/scripts/install-hooks.sh
+    step "19 kept" /bin/bash "$CPFD/lib/cpf-managed-file.sh" kept "$FIX_S" "$CPFD/scaffold"
+    step "20 pins" /bin/bash .cpf/runtime/pins.sh report
+    if [[ -z "$bad" ]]; then pass "skip, $run upgrade: every step ends with 0"; else fail "skip, $run upgrade:$bad"; fi
+    if [[ ! -e "$FIX_S/.cpf/policy.json" && ! -e "$FIX_S/.markdownlint-cli2.yaml" && "$(cat "$FIX_S/.prettierignore")" == "dist/" \
+        && -x "$FIX_S/.git/hooks/pre-commit" ]]; then
+        pass "skip, $run upgrade: no policy, own lint config as it was, hooks installed"
+    else
+        fail "skip, $run upgrade: $(find "$FIX_S" -maxdepth 2 -name '*.json' -o -maxdepth 2 -name '*.yaml')"
+    fi
+done
+# init is the way back: it does not know the flag.
+if (cd "$FIX_S" && /bin/bash "$CPFD/lib/cpf-policy-infer.sh" "$FIX_S" "$FIX_S/.cpf/policy.json") >/dev/null 2>&1 \
+    && [[ -f "$FIX_S/.cpf/policy.json" ]]; then
+    pass "init still creates one"
+else
+    fail "init creates none after a skip"
+fi
+FIX_N="$(make_fixture never-asked)"
+if /bin/bash "$CPFD/lib/cpf-policy-infer.sh" "$FIX_N" "$FIX_N/.cpf/policy.json" --upgrade >/dev/null 2>&1 \
+    && [[ -f "$FIX_N/.cpf/policy.json" ]]; then
+    pass "a project that never answered gets one from upgrade"
+else
+    fail "a project that never answered gets none"
+fi
+rc=0
+/bin/bash "$CPFD/lib/cpf-generate-configs.sh" --project-dir "$(make_fixture no-policy)" >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -eq 3 ]]; then pass "a policy that is missing for no reason is still an error"; else fail "missing policy: rc $rc"; fi
+
+echo ""
 echo "=== the plugin root variable, and a missing project directory ==="
 FIX_ROOT="$(make_fixture plugin-root)"
 for root in "$REPO_ROOT" "$REPO_ROOT/.claude-plugin" "$WORKDIR/none"; do

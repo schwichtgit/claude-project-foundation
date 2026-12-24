@@ -23,8 +23,11 @@
 #   cpf_policy_infer <project_dir> <output_path> [--defaults]
 #
 # Usage (CLI):
-#   cpf-policy-infer.sh <project_dir> <output_path> [--defaults]
+#   cpf-policy-infer.sh <project_dir> <output_path> [--defaults|--upgrade]
 #
+# --upgrade is upgrade's call for a missing policy: it creates none (exit 0)
+# when the project has decided against it, which is an alpha.12 migration
+# recorded in .specforge-migrations-applied without a policy.
 # --defaults ignores the project's lists and takes the bundled ones. An
 # existing <output_path> is never replaced.
 #
@@ -88,12 +91,17 @@ _cpf_infer_lines_to_json_array() {
 cpf_policy_infer() {
     local project_dir="${1:-}"
     local output_path="${2:-}" defaults=0
-    if [[ $# -lt 2 || $# -gt 3 || -z "$output_path" || "${3:---defaults}" != --defaults ]]; then
-        echo "Usage: cpf_policy_infer <project_dir> <output_path> [--defaults]" >&2
+    if [[ $# -lt 2 || $# -gt 3 || -z "$output_path" ]] \
+        || [[ "${3:---defaults}" != --defaults && "$3" != --upgrade ]]; then
+        echo "Usage: cpf_policy_infer <project_dir> <output_path> [--defaults|--upgrade]" >&2
         return 2
     fi
-    [[ $# -eq 3 ]] && defaults=1
+    [[ "${3:-}" == --defaults ]] && defaults=1
     cpf_require_project_dir cpf-policy-infer.sh "$project_dir" || return 2
+    if [[ "${3:-}" == --upgrade ]] && cpf_policy_declined "$project_dir"; then
+        echo "policy: none, as the project chose (skip); not created. To create it: /cpf:specforge init"
+        return 0
+    fi
     if [[ -e "$output_path" || -L "$output_path" ]]; then
         echo "ERROR: $output_path exists; it is never replaced" >&2
         return 5

@@ -74,6 +74,25 @@ else
     fail "false positive on a hook that does not run task"
 fi
 
+# Files that upgrade kept, as cpf-managed-file.sh records them.
+H="$(host kept none 'true')"
+SHA="$(printf '%064d' 0)"
+printf '%s  ci/a b.yml\n%s  .cpf/scripts/doctor.sh\n' "$SHA" "$SHA" >"$H/.cpf/kept-files.txt"
+OUT="$(doctor "$H")"
+if grep -q 'still on an older cpf version' <<<"$OUT" && grep -q '^ *ci/a b.yml$' <<<"$OUT" \
+    && grep -q '^ *.cpf/scripts/doctor.sh$' <<<"$OUT" && grep -q '/cpf:specforge upgrade offers' <<<"$OUT"; then
+    pass "kept files are listed"
+else
+    fail "kept files: $(grep -A6 Checks <<<"$OUT")"
+fi
+if [[ "$(doctor "$H" --output=json | jq -c '.checks.kept_files')" == '["ci/a b.yml",".cpf/scripts/doctor.sh"]' ]]; then
+    pass "and are in the JSON output"
+else
+    fail "kept files in JSON"
+fi
+rm "$H/.cpf/kept-files.txt"
+if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "no record, no warning"; else fail "kept files without a record"; fi
+
 echo
 echo "Results: $PASSED passed, $FAILED failed"
 [[ "$FAILED" -eq 0 ]]

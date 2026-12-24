@@ -270,9 +270,9 @@ pipeline {
 
         // ===================================================================
         // PROJECT-SPECIFIC STAGES -- add your stages below this marker.
-        // On /cpf:specforge upgrade the Jenkinsfile is reviewed as a diff:
-        // accepting replaces this file (re-add your stages), declining
-        // keeps it for a manual merge.
+        // /cpf:specforge upgrade never replaces an edited Jenkinsfile: it
+        // offers to merge cpf's changes into it, or keeps it and puts the
+        // new version in .cpf/pending/Jenkinsfile.
         // ===================================================================
 
         // -------------------------------------------------------------------
@@ -285,14 +285,44 @@ pipeline {
                 // checks it out. Without credentials for git in this step
                 // (or without network) the checkout's copy is used, and the
                 // range check fails when there is none.
+                // origin is the target repository, with one exception: for a
+                // pull request from a fork, Bitbucket Cloud clones the fork.
+                // Its target branch says nothing about the pull request, so
+                // the target repository is used: the "upstream" remote that
+                // the merge strategy adds, else the address in CHANGE_URL.
                 // Run both checks so every problem is reported, then fail.
                 sh '''
                     set +x
                     if [ -f .git/cpf-ci-env ]; then . .git/cpf-ci-env; fi
-                    GIT_TERMINAL_PROMPT=0 git fetch --quiet origin "+refs/heads/$CHANGE_TARGET:refs/remotes/origin/$CHANGE_TARGET" \
-                        || echo "Cannot fetch $CHANGE_TARGET: using the copy from the checkout"
+                    export GIT_TERMINAL_PROMPT=0
+                    from=origin
+                    if [ -n "${CHANGE_FORK:-}" ]; then
+                        url="$(git remote get-url origin | tr "[:upper:]" "[:lower:]")"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        # The owner, or owner/repository when the names differ.
+                        fork="$(echo "$CHANGE_FORK" | tr "[:upper:]" "[:lower:]")"
+                        case "$fork" in */*) ;; *) fork="$fork/${url##*/}" ;; esac
+                        case "$url" in
+                            */"$fork" | *:"$fork")
+                                if git remote get-url upstream >/dev/null 2>&1; then
+                                    from=upstream
+                                else
+                                    : "${CHANGE_URL:?names the target repository}"
+                                    from="${CHANGE_URL%%/pull-requests/*}.git"
+                                fi
+                                ;;
+                        esac
+                    fi
+                    base="refs/remotes/origin/$CHANGE_TARGET"
+                    if [ "$from" != origin ]; then
+                        base=refs/cpf/target
+                        git update-ref -d "$base"
+                    fi
+                    git fetch --quiet "$from" "+refs/heads/$CHANGE_TARGET:$base" \
+                        || echo "Cannot fetch $CHANGE_TARGET from $from: using the copy from the checkout, if there is one"
                     rc=0
-                    bash .cpf/runtime/commit-check.sh --range "origin/${CHANGE_TARGET}..HEAD" || rc=1
+                    bash .cpf/runtime/commit-check.sh --range "$base..HEAD" || rc=1
                     if [ -n "${CHANGE_TITLE:-}" ]; then
                         bash .cpf/runtime/commit-check.sh --title "$CHANGE_TITLE" || rc=1
                     fi

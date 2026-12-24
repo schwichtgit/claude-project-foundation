@@ -106,7 +106,7 @@ upgrade() {
         state="$(bash "$MF" status "$HOST" "$path" "$new")"
         echo "status $path $state" >>"$log"
         case "$state" in
-            missing | current | clean | unchanged) bash "$MF" apply "$HOST" "$path" "$new" >>"$log" ;;
+            missing | current | clean | merged | unchanged) bash "$MF" apply "$HOST" "$path" "$new" >>"$log" ;;
             modified | unknown | symlink | blocked) bash "$MF" keep "$HOST" "$path" "$new" >>"$log" ;;
         esac
     done < <(jq -r '.tiers.overwrite[]' "$TIERS")
@@ -177,10 +177,12 @@ fi
 missing_cache=0
 while IFS= read -r path; do
     [[ -f "$CPF/scaffold/common/$path" || -f "$CPF/scaffold/github/$path" ]] || continue
-    [[ -f "$HOST/.cpf/upstream-cache/$path" ]] || missing_cache=1
+    # A kept file is on record instead. It has no baseline when the version
+    # it was made from is unknown.
+    [[ -f "$HOST/.cpf/upstream-cache/$path" ]] || grep -qs "  $path\$" "$HOST/.cpf/kept-files.txt" || missing_cache=1
 done < <(jq -r '.tiers.overwrite[]' "$TIERS")
 if [[ "$missing_cache" -eq 0 ]]; then
-    pass "baseline cached for every managed file"
+    pass "baseline cached, or on record as kept, for every managed file"
 else
     fail "baseline missing for some managed files"
 fi

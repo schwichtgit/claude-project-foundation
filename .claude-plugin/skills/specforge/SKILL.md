@@ -213,8 +213,10 @@ copy when the project has no `.cpf/runtime/verify.sh`.
       `<src>` is `common`, or the platform directory in step 7 (for the
       GitLab CI base, the one its feature level names). This also
       seeds the upgrade baseline in `.cpf/upstream-cache/<path>`, so the
-      first upgrade can tell untouched files from edited ones. Copy every
-      other file with:
+      first upgrade can tell untouched files from edited ones. Install the
+      `Jenkinsfile` with the same command. The GitHub workflows with a
+      branch name in them have a command of their own (step 7). Copy
+      every other file with:
 
       ```bash
       mkdir -p "${CLAUDE_PROJECT_DIR}/<directory of path>"
@@ -236,6 +238,24 @@ copy when the project has no `.cpf/runtime/verify.sh`.
 7. **Scaffold projection (platform files):** Copy all files from
    `scaffold/<platform>/` in the same way, where `<platform>` is the
    selected CI platform, with the same plugin-cache-prefix skip filter.
+
+   **GitHub default branch:** the workflow templates start only for pushes
+   and pull requests to `main`. In a repository with another default branch
+   they never run, and nothing says so. Run:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" detect "${CLAUDE_PROJECT_DIR}"
+   ```
+
+   It prints the name and, on stderr, how it knows. Exit 4 means it is not
+   known: ask the user which branch pull requests go to. Then write
+   `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, and
+   `ci/github/workflows/commit-standards.yml` with that name instead of
+   copying them. An existing file is left alone:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" add "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
+   ```
 
    **GitLab base variant:** the GitLab scaffold has two CI bases and a
    project gets exactly one. Run:
@@ -280,12 +300,23 @@ copy when the project has no `.cpf/runtime/verify.sh`.
    - `safe`: `gitlab`
    - `current`: `gitlab-current`
 
-   Exit 4 means the version is not known: ask the user the question it
+   When the remotes name several GitLab instances, the level is `current`
+   only when each is known to be new enough: the project's one file goes to
+   all of them.
+
+   Exit 4 means a version is not known: ask the user the question it
    prints, with "I do not know" as a possible answer, then record the
    answer. This prints the level again:
 
    ```bash
    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-level.sh" record "${CLAUDE_PROJECT_DIR}" "<version|unknown>"
+   ```
+
+   With several instances, answer for each one it asks about, with its host.
+   `none` means that this remote is no GitLab:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-level.sh" record "${CLAUDE_PROJECT_DIR}" "<version|unknown|none>" "<host>"
    ```
 
    Without an answer, or after any other nonzero exit, use `safe`, record
@@ -306,6 +337,19 @@ copy when the project has no `.cpf/runtime/verify.sh`.
    `checks: image:` with node and go in `.gitlab-ci.yml`, or
    `on_missing_runner: "warn"` in `.cpf/policy.json`. Do not change any of
    them without asking.
+
+   **Python linters (every platform):** CI installs them only from a
+   `uv.lock` or the mise config. Run:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-python-tools.sh" "${CLAUDE_PROJECT_DIR}"
+   ```
+
+   Exit 1 means the project uses linters that CI cannot find: show the user
+   its output, which has the ways out. Recommend a `uv.lock`; until there is
+   one, `"on_missing_runner": "warn"`, since the new policy has `fail` and
+   the first pipeline would be red. Change that value only on the user's
+   yes.
 
 8. **Discover orchestrators and confirm policy:** The
    `.cpf/policy.json` from step 6 already names a likely orchestrator.
@@ -410,13 +454,40 @@ copy when the project has no `.cpf/runtime/verify.sh`.
 10. **Conflict resolution via diffs:** For each file that existed in the
     target project before init:
     - Never overwrite, and do not offer to: `.cpf/policy.json`,
-      `.prettierrc.json`, and the project's CI entry file
-      (`.github/workflows/ci.yml` or `.gitlab-ci.yml`). For an existing CI
-      file, show the lines that add the cpf checks and let the user decide:
-      the `base` job of the template on GitHub, the `include:` of the cpf
-      base on GitLab.
+      `.prettierrc.json`, and the project's CI file
+      (`.github/workflows/ci.yml`, `.gitlab-ci.yml`, or `Jenkinsfile`):
+      - GitHub: show the `base` job of the template, which adds the cpf
+        checks, and let the user decide. Then run the `check` command of
+        upgrade step 10 and relay what it finds.
+      - GitLab: use the helper below, not an `include:` line of your own.
+      - Jenkins: run `keep` (below) and show the user the Install, Lint and
+        Commit Standards stages to take over from
+        `.cpf/pending/Jenkinsfile`.
+    - **An existing `.gitlab-ci.yml`.** The include alone can make the whole
+      file invalid, or leave the cpf jobs out of merge requests: the
+      project's `stages:`, `workflow:` rules, job names, and images all
+      count. The helper examines them and shows the complete change. It
+      writes nothing:
+
+      ```bash
+      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" diff "${CLAUDE_PROJECT_DIR}" "<default|mise>"
+      ```
+
+      Show the user everything it found and the diff, and ask "Change
+      .gitlab-ci.yml like this? [y/N]". On yes:
+
+      ```bash
+      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" write "${CLAUDE_PROJECT_DIR}" "<default|mise>"
+      ```
+
+      Exit 1 means it cannot be done safely, and nothing was written: relay
+      each problem. The user solves them (a job of the same name must be
+      renamed by the project), then run `diff` again. Until the include is
+      there, no cpf check runs in CI: say so in the summary.
+
     - If the existing file is identical to the scaffold version, skip it
-      silently.
+      silently. For the workflows with a branch name (step 7), compare and
+      write with the `diff` and `write` commands of upgrade step 10b.
     - If the existing file differs, show the diff below and ask
       "Overwrite <file>? [y/n/d(iff)]". On `y`, overwrite. On `n`, skip.
       On `d`, show the diff again.
@@ -426,10 +497,10 @@ copy when the project has no `.cpf/runtime/verify.sh`.
       ```
 
     - Overwrite-tier files (see `upgrade-tiers.json`) go through the
-      helper so the projected version is cached at
-      `.cpf/upstream-cache/<path>`: `accept` on `y`, `keep` on `n` (`apply`
-      in step 6 refused them with exit 3 and changed nothing). Upgrade uses
-      that baseline to tell untouched files from locally edited ones.
+      helper: `accept` on `y`, `keep` on `n` (`apply` in step 6 refused
+      them with exit 3 and changed nothing). `keep` puts the cpf version in
+      `.cpf/pending/<path>` and records it in `.cpf/kept-files.txt`, so
+      that upgrade and doctor name the file until it is merged.
 
       ```bash
       bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" accept "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
@@ -481,8 +552,12 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     `commit-msg` call the checks runtime in `.cpf/runtime/`;
     `post-checkout`, `post-merge`, and `post-rewrite` keep each worktree
     on its pinned toolchain (`.cpf/runtime/pins.sh trigger`). A hook
-    another tool installed (git-lfs) is kept as `<hook>.cpf-chained` and
-    runs first. It also records `.cpf/runtime/` as the trusted runtime
+    another tool installed (git-lfs, pre-commit) is kept as
+    `<hook>.cpf-chained` and runs first. Where a hook manager owns the
+    hooks (husky, lefthook), the script changes nothing, prints the lines
+    to add to that manager's files, and exits 3 ("NOT ACTIVE"): show the
+    lines, add them only after a yes, and run it again with `--check`. It
+    also records `.cpf/runtime/` as the trusted runtime
     (`cpf-runtime-trusted` in the shared git dir): the automatic
     toolchain triggers (those three hooks and the session hook) run the
     runtime only when the checked-out copy matches, so a fetched branch
@@ -503,6 +578,13 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     and relay each finding's fix. Do not create or edit
     `package.json`, lockfiles, `.tool-versions`, or `uv.lock`
     yourself; the project chooses its pins.
+
+    A project with a node lockfile (npm, pnpm, yarn, or bun) must
+    declare the node linters its policy uses, `prettier` and
+    `markdownlint-cli2`, in `package.json`: CI installs what the
+    lockfile lists and nothing else, and fails without them. When
+    they are missing there, say so and give the command, for npm
+    `npm install -D prettier markdownlint-cli2`.
 
 15. **Version tracking:** Write the plugin version, which this
     prints, to `.specforge-version` at the project root. Write the selected
@@ -814,7 +896,18 @@ not require a host-projected copy.
    and provide the install commands from the output.
 4. If the script exits with code 0, confirm the
    environment is ready.
-5. When `.specforge-ci-platform` says `gitlab`, check the feature level of
+5. List the cpf files that are still on an older version because the
+   project has edited them. It also puts back a missing copy of the new
+   version in `.cpf/pending/`, which is not committed:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" kept "${CLAUDE_PROJECT_DIR}" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold"
+   ```
+
+   Relay every `kept:` line, and offer to merge the file (upgrade step 9:
+   `preview`, then `merge` or, after a merge by hand, `resolved`).
+
+6. When `.specforge-ci-platform` says `gitlab`, check the feature level of
    the CI base. This writes nothing:
 
    ```bash
@@ -856,8 +949,8 @@ plus the top-level `relocations` map).
   and the CI base files. A file is replaced without prompting only when it
   is unchanged since cpf projected it (its baseline is cached at
   `.cpf/upstream-cache/<path>`) or, without a baseline, matches a released
-  cpf version. A locally edited file is kept by default and the new version
-  is written to `.cpf/pending/<path>` for a manual merge (step 9).
+  cpf version. A locally edited file is merged or kept, as the user chooses;
+  kept, the new version is written to `.cpf/pending/<path>` (step 9).
 - **review** -- Commonly customized files. Changes are shown as `diff -u`
   output for the user to accept or reject per file (step 10).
 - **customizable** -- User-owned configuration files (e.g.,
@@ -907,7 +1000,8 @@ host).
    "Already at version X.Y.Z. Nothing to upgrade." and exit. With the
    platform `gitlab` (`.specforge-ci-platform`), first determine the feature
    level (step 9a) and handle the active CI base as in step 9: the GitLab
-   instance may have been upgraded since.
+   instance may have been upgraded since. On every platform, before you
+   exit, run the `kept` command of step 19 and relay its lines.
 4. **Print version transition:** Print "Upgrading from <old> to <new>."
 5. **Migration guide (INFRA-029):** Iterate the `migrations` map in
    `upgrade-tiers.json`. For each target-version key that is
@@ -934,6 +1028,9 @@ host).
    ```bash
    CPF_MIGRATE_ANSWER=<defaults|infer|skip> bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-migrate-alpha12.sh" --project-dir "${CLAUDE_PROJECT_DIR}"
    ```
+
+   `skip` holds for the whole upgrade and for later ones: no policy is
+   created in step 12, and step 13 generates nothing.
 
    The migration script handles its own idempotence (appends to
    `.specforge-migrations-applied` on success) and belt-and-suspenders
@@ -985,38 +1082,53 @@ host).
    Without a cached baseline, a file that matches any released cpf version
    (`lib/cpf-known-upstream.json`) reports `clean`. Act on the word it
    prints:
-   - `missing`, `current`, or `clean` (host still equals the version cpf
-     last projected, cached at `.cpf/upstream-cache/<path>`): apply
-     without prompting.
+   - `missing`, `current`, `clean` (not edited), `merged` (edited, and has
+     every change of the new version), or `unchanged` (edited, and cpf has
+     nothing new): apply without prompting. It never touches local edits.
 
      ```bash
      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" apply "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
      ```
 
-   - `unchanged` (edited locally, but upstream has not changed since the
-     cached baseline): nothing to do; do not prompt.
+   - `kept`: the user has already chosen to keep the file instead of this
+     version. Do not ask again; step 19 lists it.
    - `modified` (edited since cpf projected it), `unknown` (no cached
      baseline, e.g. a project set up before alpha.13, and the file
-     differs), or `symlink` (the project links to a file of its own): do
-     NOT overwrite. Show the diff and ask "<path> has local changes.
-     [keep/replace] (default keep)". On keep (or no answer), run `keep`:
-     the host file stays, the new version is written to
-     `.cpf/pending/<path>` for a manual merge. On replace, run `accept`; a
-     symlink becomes a regular file.
+     differs), or `symlink` (the project links to a file of its own): show
+     what is at stake. This writes nothing:
 
      ```bash
-     diff -u "${CLAUDE_PROJECT_DIR}/<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
+     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" preview "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
      ```
+
+     When it says `merge: possible`, ask "<path> has local changes.
+     [merge/keep/replace] (default keep)", else "[keep/replace] (default
+     keep)". Say that replace discards the project's own changes, and name
+     them. On merge:
+
+     ```bash
+     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" merge "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
+     ```
+
+     On keep (or no answer) the host file stays, and the new version goes
+     to `.cpf/pending/<path>`:
 
      ```bash
      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" keep "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
      ```
 
+     On replace; a symlink becomes a regular file:
+
      ```bash
      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" accept "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
      ```
 
-     List every kept file in the summary with its `.cpf/pending/` path.
+     When the user has merged a kept file by hand, or says that it is to
+     stay as it is, end the reminder:
+
+     ```bash
+     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" resolved "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
+     ```
 
    - `blocked` (a directory is in the way, or the path leads out of the
      project): write nothing. Relay the reason and list the file in the
@@ -1045,13 +1157,17 @@ host).
    Its output, exit codes, question, `record` command, and the `<src>` that
    follows from the level are those of init step 7. Use that `<src>` for the
    base in every command of step 9, also when only the level changes: an
-   unedited base is replaced, an edited one is kept and the new version goes
-   to `.cpf/pending/`. When it relies on a recorded version that `glab`
-   could not confirm, say which one, and that the user can name a newer one
-   (then run `record` with it); do not ask otherwise. When a kept base has
-   the line `# Feature level: current` and the level is `safe`, say that
-   GitLab rejects that file until the pending version is merged. List the
-   level, the reason, and an unanswered question in the summary.
+   unedited base is replaced, an edited one is merged or kept. When it
+   relies on a recorded version that `glab` could not confirm, say which
+   one, and that the user can name a newer one (then run `record` with
+   it); do not ask otherwise. When a kept base has the line
+   `# Feature level: current` and the level is `safe`, say that GitLab
+   rejects that file until the pending version is merged. List the level,
+   the reason, and an unanswered question in the summary.
+
+   **A `.gitlab-ci.yml` without the include** (a project that is only now
+   moving to GitLab, or never added it): offer the change as in init step
+   10, with its `cpf-gitlab-host.sh` commands.
 
    The other base is not installed, not treated as a new file in step 14,
    and not reported as deprecated. A project without a mise config stays
@@ -1080,6 +1196,27 @@ host).
    written nothing: stay on the current base, and relay its message, which
    gives the reason and the change to make by hand.
 
+   **Host jobs without an image.** Up to alpha.14 the default base set
+   `default: image:` for the whole pipeline; it no longer does, since GitLab
+   rejects a project file with an `image:` beside it. Unless the
+   project has just switched to the mise base, run this before step 9
+   replaces the default base (status `clean`, or `modified` and the user
+   wants it merged or replaced):
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" image-diff "${CLAUDE_PROJECT_DIR}"
+   ```
+
+   When it prints a diff, jobs of the project ran in that image and would
+   now run in the runner's default one: show the message and the diff, and
+   ask "Add the same default image to .gitlab-ci.yml? [Y/n]". On yes:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" image-write "${CLAUDE_PROJECT_DIR}"
+   ```
+
+   On no, or after exit 1, name those jobs in the summary.
+
 10. **Review tier:** For each file in the "review" list, handle upgrade
     review. The `Jenkinsfile` entry has a dedicated flow (step 10a);
     every other review-tier entry uses the generic flow (step 10b).
@@ -1090,55 +1227,58 @@ host).
     `.gitlab/...` files only for `gitlab`. Entries under
     `scaffold/common/` apply to every platform.
 
-    10a. **Jenkinsfile upstream-cache flow (ADR-008).** The baseline is
-    the previously shipped plugin copy cached at
-    `.cpf/upstream-cache/Jenkinsfile`, so the diff shows
-    upstream-vs-upstream and host-local edits (for example, uncommented
-    optional stages) stay invisible. Use the helper rather than inline
-    `diff`:
-    1. Run and capture the exit code and stdout:
+    For `github`, first find the default branch (`detect`, init step 7; on
+    exit 4 ask), then check the project's workflows. This writes nothing:
 
-       ```bash
-       bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-jenkinsfile-upgrade.sh" diff "${CLAUDE_PROJECT_DIR}/Jenkinsfile" "${CLAUDE_PROJECT_DIR}/.cpf/upstream-cache/Jenkinsfile" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/jenkins/Jenkinsfile"
-       ```
+    ```bash
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" check "${CLAUDE_PROJECT_DIR}" "<default branch>"
+    ```
 
-    2. Exit 0 (baseline and new are identical): skip silently.
-    3. Exit 1 (differences): show the captured diff and ask "Accept
-       upstream Jenkinsfile changes? [y/n]". Run `accept` or `decline`.
-       Both paths refresh the cache so the same diff will not reappear
-       next run.
+    Exit 1 means that a workflow never starts for that branch: pull
+    requests to it are not checked at all. Relay each line and offer to
+    change the branch name in that file; do not change it without a yes.
 
-       ```bash
-       bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-jenkinsfile-upgrade.sh" accept "${CLAUDE_PROJECT_DIR}/Jenkinsfile" "${CLAUDE_PROJECT_DIR}/.cpf/upstream-cache/Jenkinsfile" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/jenkins/Jenkinsfile"
-       ```
-
-       ```bash
-       bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-jenkinsfile-upgrade.sh" decline "${CLAUDE_PROJECT_DIR}/Jenkinsfile" "${CLAUDE_PROJECT_DIR}/.cpf/upstream-cache/Jenkinsfile" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/jenkins/Jenkinsfile"
-       ```
-
-    4. Exit 2 (fresh install -- neither cache nor host exists): only
-       when the platform is `jenkins` (step 10 already skips this flow
-       otherwise), run `first-run` without prompting, seeding both the
-       host copy and the cache:
-
-       ```bash
-       bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-jenkinsfile-upgrade.sh" first-run "${CLAUDE_PROJECT_DIR}/Jenkinsfile" "${CLAUDE_PROJECT_DIR}/.cpf/upstream-cache/Jenkinsfile" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/jenkins/Jenkinsfile"
-       ```
-
-    5. Any other exit code: stop the review tier with an error and
-       surface stderr from the helper.
+    10a. **Jenkinsfile (ADR-008).** It is handled like a file of step 9,
+    with `<path>` `Jenkinsfile` and `<src>` `jenkins`, because the project
+    adds its own stages to it. Two differences:
+    - `clean`: show `preview` and ask "Take the new Jenkinsfile? [y/n]"
+      first. On `y` run `apply`, on `n` run `keep`.
+    - `modified`, `unknown`, and `symlink`: offer `merge` when `preview`
+      says it is possible, else `keep`. Never offer replace: it would
+      delete the project's stages.
 
     10b. **Generic review flow.** For every other review-tier entry that
-    differs from the plugin version, show the diff (the `diff -u` command
-    of step 9) and ask "Accept this change? [y/n]". Skip files that are
-    identical.
+    differs from the plugin version, show the diff and ask "Accept this
+    change? [y/n]". Skip files that are identical. For the workflows with a
+    branch name (init step 7) compare and write with the default branch in
+    place, or the template's `main` would show up as a change every time:
+
+    ```bash
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" diff "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
+    ```
+
+    ```bash
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" write "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
+    ```
+
+    For the other files:
+
+    ```bash
+    diff -u "${CLAUDE_PROJECT_DIR}/<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
+    ```
 
 11. **Skip tier:** Do nothing for files in the "skip" list.
 12. **Customizable tier:** For each file in the "customizable" list,
     add it only if it is missing in the host project. If present, leave it
     untouched and do not offer a diff.
-    - `.cpf/policy.json`: seed it as in init step 6.1, which takes over
-      the project's own ignore lists.
+    - `.cpf/policy.json`: when it is missing, seed it from the project's
+      own ignore lists. The command creates nothing when the project has
+      answered `skip` (step 5, now or at an earlier upgrade), and says so:
+
+      ```bash
+      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-policy-infer.sh" "${CLAUDE_PROJECT_DIR}" "${CLAUDE_PROJECT_DIR}/.cpf/policy.json" --upgrade
+      ```
+
     - `.prettierrc.json`: copy it only when the `find` command of init
       step 6.2 prints `none`. A project with another prettier config, or
       one that uses prettier without a config, keeps its style.
@@ -1153,9 +1293,11 @@ host).
       ```
 
       Exit 0 means there is nothing to ask; relay its line. Exit 4 means it
-      needs an answer: show the user the list of missing tools it prints
-      and ask "Change on_missing_runner to fail? [Y/n]" (recommended: yes,
-      `fail`; no is `warn`). Then rerun with the answer. It changes only
+      needs an answer: show the user what it prints and ask "Change
+      on_missing_runner to fail? [fail/warn]" with the recommendation it
+      gives. That is `warn` when the project has Python linters that CI
+      cannot install; show the ways out too. Never say that nothing would
+      fail: this machine is not CI. Then rerun with the answer. It changes only
       that value, and records either answer, so that later upgrades do not
       ask again:
 
@@ -1166,9 +1308,9 @@ host).
       Without an answer from the user do not rerun it: the policy stays at
       `warn`. Say so in the summary, with the missing tools.
 
-13. **Generate platform configs from policy:** After the customizable
-    tier has guaranteed `.cpf/policy.json` is present on the host,
-    regenerate the policy-derived lint configs. The generator behaves as
+13. **Generate platform configs from policy:** Regenerate the
+    policy-derived lint configs. Without a policy because of `skip` it says
+    so, writes nothing, and exits 0: go on. Otherwise the generator behaves as
     in init step 9: it writes `.prettierignore`, `.markdownlint-cli2.yaml`,
     and `.cpf/shellcheck-excludes.txt` only for tools with a section in
     the policy's `hooks`, only when their entries change, and manages only
@@ -1219,8 +1361,8 @@ host).
 17. **Re-run install-hooks.sh** to copy the current
     `.cpf/scripts/hooks/` sources into `.git/hooks/` (it chains hooks
     other tools installed instead of overwriting them, and records the
-    upgraded `.cpf/runtime/` as trusted), then ask for the toolchain
-    state:
+    upgraded `.cpf/runtime/` as trusted; exit 3 with a hook manager means
+    the same as in init step 13), then ask for the toolchain state:
 
     ```bash
     cd "${CLAUDE_PROJECT_DIR}" && bash .cpf/scripts/install-hooks.sh
@@ -1243,12 +1385,20 @@ host).
     switched platforms.
 19. **Summary:** Say whether `on_missing_runner` is still `warn` (step 12)
     and, for GitLab, the feature level (step 9a). Print counts of
-    overwritten, reviewed
-    (accepted/rejected), skipped, new, and deprecated files, and list
-    overwrite-tier files kept because of local changes, each with its
-    `.cpf/pending/<path>` merge target, and every adopted legacy file
-    (for example `scripts/hooks/pre-commit`) as "no longer used by cpf;
-    remove after checking nothing else references it". If a kept file
+    overwritten, merged, reviewed
+    (accepted/rejected), skipped, new, and deprecated files, and every
+    adopted legacy file (for example `scripts/hooks/pre-commit`) as "no
+    longer used by cpf; remove after checking nothing else references it".
+    Then run this and relay every line, also for files kept at an earlier
+    upgrade:
+
+    ```bash
+    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" kept "${CLAUDE_PROJECT_DIR}" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold"
+    ```
+
+    It names each cpf file that is still on an older version and its merge
+    target. The record behind it, `.cpf/kept-files.txt`, belongs in the
+    project's repository. If a kept file
     is `pre-commit`, `commit-msg`, or a CI base file, say that it does
     not call the checks runtime (`.cpf/runtime/`) until the user merges
     the new version from `.cpf/pending/` and re-runs
@@ -1269,11 +1419,11 @@ host).
     ```
 
     With the default base, a `default: image:` or `image:` in the host
-    `.gitlab-ci.yml` no longer changes the image of the cpf jobs: if the
+    `.gitlab-ci.yml` does not change the image of the cpf jobs: if the
     project relied on that, the image goes in `checks: image:`.
     If the host `.gitlab-ci.yml` sets or references `NODE_VERSION`, say
-    the default base still defines it for host jobs, but it no longer
-    selects the image (pinned by digest). The mise base does not define
+    the default base still defines it for host jobs, but it does not
+    select an image (those are pinned by digest). The mise base does not define
     it; a host job there must set it itself.
     For GitHub, compare the host `ci.yml` (skip tier, never updated) with
     the template: when its `concurrency.group` ends in `github.ref`, say

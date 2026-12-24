@@ -167,6 +167,10 @@ jobs:
         run: bash scripts/test-gitlab-variant.sh
       - name: GitLab feature level test
         run: bash scripts/test-gitlab-level.sh
+      - name: Adding the GitLab CI base to an existing file
+        run: bash scripts/test-gitlab-host.sh
+      - name: Default branch in the GitHub workflows
+        run: bash scripts/test-default-branch.sh
       - name: Missing runner question test
         run: bash scripts/test-missing-runner.sh
 

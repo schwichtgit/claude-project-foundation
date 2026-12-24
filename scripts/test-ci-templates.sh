@@ -603,27 +603,140 @@ git -C "$ORIGIN" switch -q -c feat/queue main
 git -C "$ORIGIN" commit -q --allow-empty -m "feat: add a thing whose title uses all of the sixty-five columns (#1234)"
 git -C "$ORIGIN" merge -q --no-ff -m "Merge pull request #12 from a/feat-good" feat/good
 git -C "$ORIGIN" switch -q feat/good
+# GitLab. A fork's merge request pipeline runs in the fork: origin is the
+# fork there, and only the SHAs GitLab passes say what the merge request adds.
+FORK="$WORK/fork"
+git init -q -b main "$FORK"
+git -C "$FORK" fetch -q "$ORIGIN" main:refs/cpf/x
+git -C "$FORK" reset -q --hard refs/cpf/x
+# The parent moves on, with a commit that no longer meets the rules; the
+# fork's main stays behind.
+git -C "$ORIGIN" switch -q main
+git -C "$ORIGIN" commit -q --allow-empty -m "Legacy import, before the rules"
+git -C "$ORIGIN" switch -q feat/good
+PARENT_NEW="$(git -C "$ORIGIN" rev-parse main)"
+git -C "$FORK" fetch -q "$ORIGIN" main:from-new-main
+git -C "$FORK" switch -q from-new-main
+git -C "$FORK" commit -q --allow-empty -m "feat: from the parent's newest commit"
+git -C "$FORK" switch -q -c own-main main
+git -C "$FORK" commit -q --allow-empty -m "Awesome stuff WIP"
+git -C "$FORK" switch -q main
+git -C "$FORK" merge -q own-main
+# The parent, as in a merged results pipeline: GitLab's merge commit, with a
+# subject from the project's own template, on the target's newest commit.
+MERGED="$WORK/merged"
+git clone -q "file://$ORIGIN" "$MERGED"
+for b in good long; do
+    git -C "$MERGED" switch -q --detach origin/main
+    git -C "$MERGED" merge -q --no-ff -m "Integrate feat/$b (!7)" "origin/feat/$b"
+    git -C "$MERGED" branch "result-$b"
+done
+# A merge train that rebases: the train holds copies of the commits only.
+git -C "$ORIGIN" update-ref refs/merge-requests/7/head feat/good
+git -C "$ORIGIN" update-ref refs/merge-requests/8/head feat/long
+TRAIN="$WORK/train"
+git clone -q --single-branch --branch main "file://$ORIGIN" "$TRAIN"
+git -C "$TRAIN" commit -q --allow-empty -m "Another merge request of the train, squashed"
+gl_commits() { # <clone> <shell> [variables...]: RC, OUT
+    local dir="$1" shell="$2"
+    shift 2
+    RC=0
+    # shellcheck disable=SC2086  # a shell and its options
+    OUT="$(cd "$dir" && env CI_PROJECT_ID=1 CI_MERGE_REQUEST_PROJECT_ID=1 CI_MERGE_REQUEST_IID=7 \
+        CI_MERGE_REQUEST_PROJECT_URL="file://$ORIGIN-gone" \
+        CI_MERGE_REQUEST_TARGET_BRANCH_NAME=main CI_MERGE_REQUEST_TITLE="feat: x" \
+        "$@" $shell "$WORK/gl-commits.sh" 2>&1)" || RC=$?
+}
+gl_expect() { # <label> <pass|text of the failure>
+    if [[ "$2" == pass ]]; then
+        if [[ "$RC" -eq 0 ]]; then pass "$1"; else fail "$1: rc $RC, $OUT"; fi
+    elif [[ "$RC" -ne 0 ]] && grep -qF -- "$2" <<<"$OUT"; then
+        pass "$1"
+    else
+        fail "$1: rc $RC, $OUT"
+    fi
+}
+BASE_SHA="$(git -C "$ORIGIN" merge-base main feat/good)"
+GLSH=("bash -eo pipefail" "sh -e")
+command -v dash >/dev/null 2>&1 && GLSH+=("dash -e")
+command -v busybox >/dev/null 2>&1 && GLSH+=("busybox sh -e")
+BADC="conventional commit format"
 for g in "$GL" "$GL_MISE"; do
     n="${g##*/}"
     expect "$n: commit-standards clones the full history" "$(yget "$g" 'd["commit-standards"].variables.GIT_DEPTH')" "0"
     yget "$g" 'd["commit-standards"].script.flat().filter((s) => !s.startsWith("apk ")).join("\n")' >"$WORK/gl-commits.sh"
-    for b in long good; do
-        rm -rf "$WORK/clone"
-        # As GitLab does: the source branch only, no remote-tracking target.
-        git clone -q --single-branch --branch "feat/$b" "file://$ORIGIN" "$WORK/clone"
-        git -C "$WORK/clone" config --unset-all remote.origin.fetch
-        RC=0
-        OUT="$(cd "$WORK/clone" && CI_MERGE_REQUEST_TARGET_BRANCH_NAME=main CI_MERGE_REQUEST_TITLE="feat: x" \
-            bash -eo pipefail "$WORK/gl-commits.sh" 2>&1)" || RC=$?
-        if [[ "$b" == long ]]; then
-            if [[ "$RC" -ne 0 ]] && grep -q 'conventional commit format' <<<"$OUT"; then
-                pass "$n: the invalid first of 25 commits fails"
+    # The mise base has the same script: one shell is enough there.
+    [[ "$g" == "$GL" ]] || GLSH=("sh -e")
+    for s in "${GLSH[@]}"; do
+        for b in long good; do
+            rm -rf "$WORK/clone"
+            # The source branch only, no remote-tracking target.
+            git clone -q --single-branch --branch "feat/$b" "file://$ORIGIN" "$WORK/clone"
+            git -C "$WORK/clone" config --unset-all remote.origin.fetch
+            gl_commits "$WORK/clone" "$s" CI_MERGE_REQUEST_DIFF_BASE_SHA="$BASE_SHA"
+            if [[ "$b" == long ]]; then
+                gl_expect "$n ($s): the invalid first of 25 commits fails" "$BADC"
             else
-                fail "$n: 25 commits: rc $RC, $OUT"
+                gl_expect "$n ($s): a valid branch passes" pass
             fi
-        else
-            expect "$n: a valid branch passes" "$RC" 0
-        fi
+        done
+        # Forks: CI_PROJECT_ID is the fork, the parent cannot be read.
+        for b in main from-new-main; do
+            rm -rf "$WORK/clone"
+            git clone -q --branch "$b" "file://$FORK" "$WORK/clone"
+            [[ "$b" == main ]] && base="$BASE_SHA" || base="$PARENT_NEW"
+            gl_commits "$WORK/clone" "$s" CI_PROJECT_ID=2 CI_MERGE_REQUEST_DIFF_BASE_SHA="$base"
+            if [[ "$b" == main ]]; then
+                gl_expect "$n ($s): a merge request from a fork's own main is judged" "$BADC"
+            else
+                gl_expect "$n ($s): a fork with an old main: the parent's own commits are not judged" pass
+            fi
+        done
+        git -C "$WORK/clone" remote set-url origin "file://$WORK/gone"
+        git -C "$WORK/clone" update-ref -d refs/remotes/origin/main
+        gl_commits "$WORK/clone" "$s" CI_PROJECT_ID=2 CI_MERGE_REQUEST_DIFF_BASE_SHA="$PARENT_NEW"
+        gl_expect "$n ($s): a fork without the target branch needs none" pass
+        for b in good long; do
+            git -C "$MERGED" switch -q "result-$b"
+            gl_commits "$MERGED" "$s" CI_MERGE_REQUEST_DIFF_BASE_SHA="$BASE_SHA" \
+                CI_MERGE_REQUEST_SOURCE_BRANCH_SHA="$(git -C "$ORIGIN" rev-parse "feat/$b")"
+            if [[ "$b" == good ]]; then
+                gl_expect "$n ($s): merged results: GitLab's merge commit and the target's commits are not judged" pass
+            else
+                gl_expect "$n ($s): merged results: the author's commits are judged" "$BADC"
+            fi
+            git -C "$TRAIN" update-ref -d refs/cpf/head
+            iid=7
+            [[ "$b" == long ]] && iid=8
+            gl_commits "$TRAIN" "$s" CI_MERGE_REQUEST_IID="$iid" CI_MERGE_REQUEST_DIFF_BASE_SHA="$BASE_SHA" \
+                CI_MERGE_REQUEST_SOURCE_BRANCH_SHA="$(git -C "$ORIGIN" rev-parse "feat/$b")"
+            if [[ "$b" == good ]]; then
+                gl_expect "$n ($s): a train of rebased copies: the source branch is fetched and judged" pass
+            else
+                gl_expect "$n ($s): a train of rebased copies: an invalid source commit fails" "$BADC"
+            fi
+        done
+        git -C "$TRAIN" update-ref -d refs/cpf/head
+        gl_commits "$TRAIN" "$s" CI_MERGE_REQUEST_IID=99 CI_MERGE_REQUEST_DIFF_BASE_SHA="$BASE_SHA" \
+            CI_MERGE_REQUEST_SOURCE_BRANCH_SHA="$(git -C "$ORIGIN" rev-parse feat/queue)"
+        gl_expect "$n ($s): a source branch that cannot be fetched fails" "were not checked"
+        # No diff base: the target branch of the merge request's own project.
+        rm -rf "$WORK/clone"
+        git clone -q --single-branch --branch feat/long "file://$ORIGIN" "$WORK/clone"
+        gl_commits "$WORK/clone" "$s"
+        gl_expect "$n ($s): no diff base: compared with the target branch" "$BADC"
+        rm -rf "$WORK/clone"
+        git clone -q "file://$FORK" "$WORK/clone"
+        gl_commits "$WORK/clone" "$s" CI_PROJECT_ID=2
+        gl_expect "$n ($s): no diff base and an unreadable parent: fails" "were not checked"
+        ln -s "$ORIGIN" "$ORIGIN.git" 2>/dev/null || true
+        gl_commits "$WORK/clone" "$s" CI_PROJECT_ID=2 CI_MERGE_REQUEST_PROJECT_URL="file://$ORIGIN"
+        rm "$ORIGIN.git"
+        gl_expect "$n ($s): no diff base in a fork: compared with the parent, not with the fork" "$BADC"
+        rm -rf "$WORK/clone"
+        git clone -q --depth 3 --branch feat/long "file://$ORIGIN" "$WORK/clone"
+        gl_commits "$WORK/clone" "$s" CI_MERGE_REQUEST_DIFF_BASE_SHA="$BASE_SHA"
+        gl_expect "$n ($s): a shallow clone fails and names GIT_DEPTH" "GIT_DEPTH"
     done
 done
 jenkins_sh "commit-check.sh --range" >"$WORK/j-commits.sh"
@@ -645,6 +758,35 @@ rm -rf "$WORK/clone"
 git clone -q --single-branch --branch "feat/long" "file://$ORIGIN" "$WORK/clone"
 jenkins_commits main
 if [[ "$RC" -ne 0 ]]; then pass "Jenkins: the invalid first of 25 commits fails"; else fail "Jenkins: 25 commits pass"; fi
+# Bitbucket Cloud builds a fork's pull request in a clone of the fork.
+mkdir -p "$WORK/bb/team" "$WORK/bb/dev"
+git clone -q --bare "$ORIGIN" "$WORK/bb/team/app.git"
+git clone -q --bare "$FORK" "$WORK/bb/dev/app.git"
+bb() { # <fork name> <branch> [upstream]: RC, OUT
+    rm -rf "$WORK/clone"
+    git clone -q --branch "$2" "file://$WORK/bb/dev/app.git" "$WORK/clone"
+    [[ -z "${3:-}" ]] || git -C "$WORK/clone" remote add upstream "$3"
+    RC=0
+    OUT="$(cd "$WORK/clone" && CHANGE_FORK="$1" CHANGE_TARGET=main CHANGE_TITLE="feat: x" \
+        CHANGE_URL="file://$WORK/bb/team/app/pull-requests/5" sh -e "$WORK/j-commits.sh" 2>&1)" || RC=$?
+}
+for f in dev Dev dev/app; do
+    bb "$f" main
+    gl_expect "Jenkins: origin is the fork ($f): a pull request from its own main is judged" "$BADC"
+done
+bb dev from-new-main
+gl_expect "Jenkins: origin is the fork: the target's own commits are not judged" pass
+bb dev main "file://$WORK/bb/team/app.git"
+gl_expect "Jenkins: origin is the fork: the upstream remote of the merge strategy" "$BADC"
+mv "$WORK/bb/team" "$WORK/bb/private"
+bb dev main
+gl_expect "Jenkins: origin is the fork and the target cannot be read: fails" "Cannot fetch main"
+# GitHub and GitLab branch sources clone the target; the fork is only a name.
+rm -rf "$WORK/clone"
+git clone -q --branch feat/good "file://$ORIGIN" "$WORK/clone"
+RC=0
+OUT="$(cd "$WORK/clone" && CHANGE_FORK=dev CHANGE_TARGET=main CHANGE_TITLE="feat: x" sh -e "$WORK/j-commits.sh" 2>&1)" || RC=$?
+gl_expect "Jenkins: a fork's pull request in a clone of the target passes" pass
 COMMIT_STEP='.steps.find((s) => /^Validate commits/.test(s.name || ""))'
 for spec in "$GH/ci-base.yml commit-standards" "$OWN_CI commit-standards" "$GH_COMMITS validate"; do
     f="${spec% *}"

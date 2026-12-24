@@ -286,8 +286,8 @@ fi
 # --- 11b: review tier is limited to the chosen CI platform ---
 TOTAL=$((TOTAL + 1))
 if grep -q 'is skipped entirely. It is neither reviewed nor' "$SKILL_FILE" \
-    && grep -q "when the platform is \`jenkins\`" "$SKILL_FILE"; then
-  echo "PASS: SKILL.md limits review-tier files (and Jenkinsfile first-run) to the CI platform"
+    && grep -q "is reviewed only for \`jenkins\`" "$SKILL_FILE"; then
+  echo "PASS: SKILL.md limits review-tier files to the CI platform"
   PASSED=$((PASSED + 1))
 else
   echo "FAIL: SKILL.md does not limit review-tier files to the CI platform"
@@ -310,7 +310,8 @@ fi
 
 TOTAL=$((TOTAL + 1))
 if grep -q 'Overwrite tier (never discards local edits)' "$SKILL_FILE" \
-  && grep -q '\[keep/replace\] (default keep)' "$SKILL_FILE"; then
+  && grep -q '\[merge/keep/replace\] (default keep)' "$SKILL_FILE" \
+  && grep -q 'Never offer replace: it' "$SKILL_FILE"; then
   echo "PASS: upgrade overwrite tier keeps locally edited files by default"
   PASSED=$((PASSED + 1))
 else

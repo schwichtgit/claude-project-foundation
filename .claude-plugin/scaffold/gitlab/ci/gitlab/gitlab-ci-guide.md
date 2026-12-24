@@ -47,7 +47,11 @@ cancelled. Init and upgrade pick the level, in this order:
 5. The user. The version is on the Help page of the instance
    (`https://<host>/help`, signed in).
 
-Without an answer the level is `safe`. The version found is recorded:
+Without an answer the level is `safe`. A project that is pushed to several
+GitLab instances (every fetch and push address of its remotes counts) gets
+`current` only when each of them is known to be 16.10 or later: they all
+read the same file, and the older one would reject it. The version found is
+recorded:
 
 ```json
 {
@@ -56,9 +60,11 @@ Without an answer the level is `safe`. The version found is recorded:
 }
 ```
 
-Commit this file. `"version": "unknown"` means that somebody was asked and
-did not know. Upgrade keeps the file, and updates the version when `glab`
-reports a newer one.
+Further instances go under `"others"`, for example
+`"others": { "git14.example.com": "14.10.5" }`; `"none"` as the version
+says that a remote is no GitLab. Commit this file. `"version": "unknown"`
+means that somebody was asked and did not know. Upgrade keeps the file,
+and updates the version when `glab` reports a newer one.
 
 After an upgrade of GitLab itself, the `summary` job prints a note, and
 never fails for it, when the project could use the `current` level or the
@@ -76,6 +82,13 @@ and `summary`, `alpine:3.25.1@sha256:...` for `commit-standards` and
 `release`. cpf upgrades bump these pins. To run a job in another image,
 set that job's `image:` in `.gitlab-ci.yml`, for example
 `checks: image:`.
+
+The base sets no `default:` and no top-level `image:`, `services:`,
+`cache:`, or scripts: GitLab rejects a file in which both places name the
+same keyword, so yours can be in either. Jobs of your own that name no
+image run in your default image, or else in the runner's. (Up to alpha.14
+the default base set the node image for them; upgrade offers to put it into
+your `.gitlab-ci.yml`.)
 
 Your own `default:` settings do not break the cpf jobs: each names its
 `before_script`, `after_script`, and `interruptible`, and in the default
@@ -109,7 +122,7 @@ which the runtime needs, not PnP. Without a declared version, pnpm, yarn
 | Job                | Stage   | Runs on                   | Does                                                                                                                                                                |
 | ------------------ | ------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `checks`           | lint    | MRs, default branch, tags | Installs the node linters (unpinned `prettier@3 markdownlint-cli2` without any lockfile), then runs `bash .cpf/runtime/verify.sh --boundary ci` and `pins.sh check` |
-| `commit-standards` | lint    | MRs only                  | Clones the full history (`GIT_DEPTH: 0`), fetches the target branch, runs `commit-check.sh --range` over the MR commits and `--title` on the MR title               |
+| `commit-standards` | lint    | MRs only                  | Clones the full history (`GIT_DEPTH: 0`), runs `commit-check.sh --range` over the commits the MR adds and `--title` on the MR title                                 |
 | `summary`          | test    | MRs, default branch, tags | Terminal merge-gate job; `needs` the lint jobs (`optional: true`)                                                                                                   |
 | `release`          | release | tags matching `v*`        | Compares the tag with `.claude-plugin/plugin.json`; skips when no plugin manifest exists                                                                            |
 
@@ -118,8 +131,19 @@ When it leaves a clone that ends inside the MR's commits,
 `commit-standards` fails and says so instead of checking only some of
 them.
 
+The commits an MR adds are those from `CI_MERGE_REQUEST_DIFF_BASE_SHA` to
+the head of the source branch. That holds for forks too, whose pipelines
+run in the fork, and for merged results and merge train pipelines: GitLab's
+own merge commit and the commits of the target branch are not judged. When
+GitLab names no diff base, the job compares with the target branch of the
+MR's project, and fails when it cannot read it.
+
 The MR title is validated because GitLab uses it as the squash commit
-message. `release` only checks the version; it does not create a
+message. **GitLab starts no pipeline when only the title is edited**, so a
+title changed after a green pipeline is not checked again. After editing it,
+select "Run pipeline" in the Pipelines tab of the merge request.
+
+`release` only checks the version; it does not create a
 GitLab release.
 
 ### Languages
@@ -142,6 +166,36 @@ Debian-based image with node, npm, and go. Otherwise
 `fail` (new projects) fails the job, `warn` or `skip` lets it pass
 without the go checks.
 
+### Python tools without a uv.lock
+
+`checks` installs Python linters from a `uv.lock` or the mise config only.
+Requirements files, extras, Poetry, PDM and Pipenv are not installed, and
+the runtime takes no linter from `PATH`: with `fail` the job fails with
+"ruff not found", whatever a local `.venv` has. Commit a `uv.lock` that
+lists the linters (recommended), pin them with mise, or create the
+project's `.venv` in a job of your own. `checks` gets the artifacts of all
+earlier stages, so a job in `.pre` can hand it over. Use the image of
+`checks`, so that both have the same Python:
+
+```yaml
+python-tools:
+  stage: .pre
+  image: node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+  script:
+    - apt-get update -qq && apt-get install -y -qq python3-venv
+    - python3 -m venv .venv
+    - .venv/bin/pip install -r requirements-dev.txt
+  artifacts:
+    paths: [.venv]
+    expire_in: 1 day
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+```
+
+`.venv` must be in `.gitignore`.
+
 ## Project-Specific Jobs
 
 Add jobs to `.gitlab-ci.yml` below the `PROJECT-SPECIFIC JOBS` marker.
@@ -153,6 +207,7 @@ merge, and the pipeline stays on the old version until then.
 ```yaml
 unit-tests:
   stage: test
+  image: node:22-slim
   script:
     - npm ci
     - npm test
@@ -160,6 +215,17 @@ unit-tests:
     - if: $CI_MERGE_REQUEST_IID
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 ```
+
+The rules matter: a job without `rules:` does not run in merge request
+pipelines, and "Pipelines must succeed" looks at the merge request
+pipeline, so such a job blocks no merge.
+
+A `.gitlab-ci.yml` that existed before cpf needs more than the `include:`:
+its `stages:` must have `lint`, `test`, and `release` (in this order), its
+`workflow:` rules must let merge request pipelines and pipelines of the
+default branch run, and it must have no job named `checks`,
+`commit-standards`, `summary`, or `release`. Init and upgrade examine the
+file and show the complete change before they write it.
 
 A job defined in `.gitlab-ci.yml` with the same name as a base job is
 merged over it, key by key. Use this to extend a base job without
