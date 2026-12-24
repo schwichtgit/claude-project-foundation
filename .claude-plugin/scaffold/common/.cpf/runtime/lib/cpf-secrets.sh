@@ -17,8 +17,10 @@
 # names. Found: values with a digit or a symbol, and a single lower-case
 # word of 12 or more letters. Not found, by design: weaker passwords that
 # read like words ("required", "correct-horse"), a value that repeats the
-# name ("my-app-secret"), values without quotes, and names that are not in
-# the list below.
+# name among words and version numbers ("api-token-v2", but not
+# "token-9f8d7f6g5h4j3k2l"), values without quotes, and names that are not
+# in the list below. A name that goes on after the word (tokenizer,
+# secretName, tokenAddress) is not in it.
 #
 # Rules are about content, not about classes of files: a template, a test
 # or a document is scanned like any other file. Tests build fake secrets
@@ -42,13 +44,23 @@
 # Where a vendor publishes no length, the length is a lower bound.
 
 cpf_secret_forbidden_name() {
-    local path="$1" name
-    name="$(basename -- "$path" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-    if LC_ALL=C grep -qE '(^|/)(\.ssh|\.gnupg|\.aws|\.gcloud)/' <<<"$path"; then
-        echo "File in sensitive directory"
-        return 0
-    fi
-    case "$name" in
+    local path="$1" name restore="shopt -s nocasematch" rc=0
+    # No process here: pre-commit asks this for every staged file.
+    name="${path##*/}"
+    case "/$path" in
+        */.ssh/* | */.gnupg/* | */.aws/* | */.gcloud/*)
+            echo "File in sensitive directory"
+            return 0
+            ;;
+    esac
+    shopt -q nocasematch || restore="shopt -u nocasematch"
+    shopt -s nocasematch
+    _cpf_forbidden_kind "$name" || rc=1
+    $restore
+    return "$rc"
+}
+_cpf_forbidden_kind() {
+    case "$1" in
         # Committed templates: the name is fine, the content is scanned.
         *.example | *.sample | .env.template | .env.dist | .env.*.template | .env.*.dist)
             return 1
@@ -100,7 +112,21 @@ _cpf_secret_kind() {
             # The value repeats the name; "password1!" is still a password.
             name = tolower(substr(hit, 1, RSTART - 1))
             name = name ~ /^passw/ ? "passw" : name ~ /^token/ ? "token" : name ~ /^secret[^_a-z-]/ ? "secret" : "key"
-            if (index(low, name) && (v ~ /[._:\/-]/ || v !~ /[0-9!@#$%^&*?]$/)) return 0
+            if (index(low, name) && (v ~ /[._:\/-]/ || v !~ /[0-9!@#$%^&*?]$/)) return !rest_wordy(v, name ~ /^passw/ && low ~ /password/ ? "password" : name)
+            return 1
+        }
+        # Is what is left of v without the name wordy as well? Also
+        # AWSSecret, V1Volume, oauth2Access, "v2" and imdsv2session.
+        function rest_wordy(v, name,    i, n, w, p) {
+            n = split(v, w, /[]._|:\/,+ #(){}[-]+/)
+            for (i = 1; i <= n; i++) {
+                while ((p = index(tolower(w[i]), name)) > 0)
+                    w[i] = substr(w[i], 1, p - 1) substr(w[i], p + length(name))
+                if (w[i] ~ /^[a-z]+$/ && length(w[i]) >= 16) return 0
+                if (w[i] !~ /^([A-Za-z][0-9])?[a-z?]*[0-9]?([A-Z]*[A-Z][a-z?][a-z?]+)*([A-Z][a-z])?[A-Z?]*$/ \
+                    && w[i] !~ /^([A-Za-z]+[0-9][0-9]?|[a-z][a-z][a-z]+[0-9][a-z][a-z][a-z]+)$/ \
+                    && !(n > 1 && w[i] ~ /^[0-9][0-9]?[0-9]?$/)) return 0
+            }
             return 1
         }
         function format(s) {
@@ -144,20 +170,24 @@ cpf_secret_scan() {
     local key="[Kk][Ee][Yy]"
     local assign="([Pp][Aa][Ss][Ss][Ww]([Oo][Rr])?[Dd]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]([_-]?([Aa][Cc][Cc][Ee][Ss][Ss][_-]?)?${key})?"
     assign="${assign}|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]|[Ee][Nn][Cc][Rr][Yy][Pp][Tt][Ii][Oo][Nn]|[Ss][Ii][Gg][Nn][Ii][Nn][Gg])[_-]?${key})"
-    assign="$assign\\\\?[\"']?[[:space:]]*(:?[[:space:]]*[A-Za-z][A-Za-z0-9_.]*[?]?[[:space:]]*=|:=|=>|[=:])"
+    # The type needs a colon or a blank before it: in "tokenizer =" the name
+    # is another word.
+    local type="[A-Za-z][A-Za-z0-9_.]*[?]?[[:space:]]*="
+    assign="$assign\\\\?[\"']?([[:space:]]*:[[:space:]]*$type|[[:space:]]+$type|[[:space:]]*(:=|=>|[=:]))"
     assign="${assign}[[:space:]]*\\\\?[\"'][^[:space:]\"'\$<{\\\\][^[:space:]\"']{7,}[\"']"
 
     # NUL bytes go first, so that UTF-16 text reads as ASCII. Bytes above
     # 127 become "?": BSD and busybox grep stop at an invalid UTF-8 byte
     # and miss what follows it on the line. awk drops the lines without any
-    # word the rules start from: 30 times faster than the full expression.
+    # word the rules start from, and for a name those without a quoted value:
+    # 30 times faster than the full expression.
     local words='AKIA|ASIA|sk-|gh[pousr]_|github_pat_|gl[a-z]+-|xox|xapp-|xwfp-|-----BEGIN'
-    words="$words|[Pp][Aa][Ss][Ss][Ww]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|$key"
+    local names="[Pp][Aa][Ss][Ss][Ww]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|$key"
     hits="$(
         set +e +o pipefail
         trap - ERR
         LC_ALL=C tr -d '\000' | LC_ALL=C tr '\200-\377' '?' \
-            | LC_ALL=C awk "/$words/" | LC_ALL=C grep -oE -e "$formats|$assign"
+            | LC_ALL=C awk "/$words/ || (/$names/ && /[=:>][ \\t\\r\\f\\v]*\\\\?[\"']/)" | LC_ALL=C grep -oE -e "$formats|$assign"
         rcs=("${PIPESTATUS[@]}")
         [[ "${rcs[0]}${rcs[1]}${rcs[2]}" == 000 && "${rcs[3]}" -le 1 ]] || exit 2
         exit "${rcs[3]}"

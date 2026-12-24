@@ -181,6 +181,14 @@ sec_c "$C" symbols "$P = \"P@ssw0rd!\""
 sec_c "$C" words-and-digit "$P = 'correct-horse7battery'"
 sec_c "$C" random "$T = 'aBcDeFgHiJkL'"
 sec_c "$C" uuid "{\"client_$S\":\"a1b2c3d4-e5f6\"}"
+# The name in front of a random value does not make it a word.
+sec_c "$C" name-prefix "$K = \"key-3ax6xnjp29jd6fds4gc373sgvjxteol0\""
+sec_c "$C" name-live "$K = \"key_live_9f8d7f6g5h4j3k2l1m\""
+sec_c "$C" name-token "$T = \"$T-9f8d7f6g5h4j3k2l\""
+sec_c "$C" name-inside "$S = \"app-$S-9f8d7f6g5h4j3k2l\""
+sec_c "$C" name-digit "$P = \"Passw0rd-2024\""
+sec_c "$C" name-year "$P=\"myPassw_9981\""
+sec_c "$C" name-letters "$K = \"key-aBcDeFgHiJkLmNoP\""
 sec_c "GitHub token pattern" assigned "$T = \"ghp_$A36\""
 # Ordinary code: words, labels, message keys, URLs, paths, templates.
 sec_c none type-union "type $T = 'identifier' | 'number'"
@@ -204,6 +212,18 @@ sec_c none i18n2 "{\"$P\": \"Contrase\xc3\xb1a\"}"
 sec_c none ru "{\"$P\": \"\xd0\x9f\xd0\xb0\xd1\x80\xd0\xbe\xd0\xbb\xd1\x8c\"}"
 sec_c none var "$P: \"\${DB}aaaaaaaa\""
 sec_c none tmpl "$T: '{{ x.y.zzzzzz }}'"
+sec_c none name-version "$T = \"csrf-$T-v2\""
+sec_c none name-short "$K = \"api-key-oauth2\""
+sec_c none name-camel "${SU}_KEY = 'AWSSecretKey'"
+sec_c none name-acronym "$P = 'ADPassword'"
+sec_c none name-type "'$T': 'V1ServiceAccountTokenProjection'"
+# A longer name is another name; a type needs a colon or a blank before it.
+sec_c none tokenizer "${T}izer = \"cl100k_base\""
+sec_c none tokenizer2 "${T}izer = \"bert-base-v2\""
+sec_c none secret-name "${S}Name=\"db-creds-v2\""
+sec_c none token-id "<x ${T}Id=\"a1b2c3d4\"/>"
+sec_c none token-address "${T}Address = \"0xA0b86991c6218b36\""
+sec_c none secret-arn "${S}Arn = \"arn:aws:secretsmanager:eu-1:123456789012:x\""
 sec_c none plain "nothing"
 sec_c none empty ""
 sec_c "$C" second "{\"$P\": \"Passwort\", \"$T\": \"hunter2hunter2\"}"
@@ -216,6 +236,17 @@ check "write: gcloud-prod.json"        2 bash "$PF_HOOK" <<<"$(pf_write gcloud-p
 # shellcheck disable=SC2016  # expanded by the inner shell
 check "write: stderr closed still blocks" 2 bash -c 'bash "$1" 2>&- <<<"$2"' _ "$PF_HOOK" "$(pf_write .env 'A=1')"
 check "write: lock file"               2 bash "$PF_HOOK" <<<"$(pf_write web/yarn.lock 'x')"
+# Case does not hide a name, and no tool that fails does either.
+check "write: .ENV"                    2 bash "$PF_HOOK" <<<"$(pf_write .ENV 'A=1')"
+check "write: Server.PEM"              2 bash "$PF_HOOK" <<<"$(pf_write Server.PEM 'x')"
+PF_STUB="$PF_TMP/stub"
+mkdir -p "$PF_STUB"
+for tool in basename tr dirname grep awk sed cat; do
+    printf '#!/bin/sh\nexit 1\n' >"$PF_STUB/$tool"
+    chmod +x "$PF_STUB/$tool"
+    check "write: .env while $tool fails" 2 env PATH="$PF_STUB:$PATH" bash "$PF_HOOK" <<<"$(pf_write .env 'A=1')"
+    rm "$PF_STUB/$tool"
+done
 # A project whose runtime is older than the shared rules: the plugin's copy.
 OLD_PROJECT="$PF_TMP/old"
 mkdir -p "$OLD_PROJECT/.cpf/runtime"
@@ -464,6 +495,17 @@ check "fail-open bad JSON"                      0 bash -c "echo 'not-json' | bas
 check "input cut off in a PR command"           2 bash -c "printf '%s' '{\"tool_input\":{\"command\":\"$GHPR --title x' | bash $HOOKS/validate-pr.sh"
 check "input cannot be read"                    2 bash -c "bash $HOOKS/validate-pr.sh <&-"
 
+# A tool that fails is no "not a PR command".
+PR_STUB="$PR_TMP/stub"
+mkdir -p "$PR_STUB"
+for tool in grep sed tr cat; do
+    printf '#!/bin/sh\nexit 1\n' >"$PR_STUB/$tool"
+    chmod +x "$PR_STUB/$tool"
+    check "a bad PR while $tool fails" 2 env PATH="$PR_STUB:$PATH" bash "$HOOKS/validate-pr.sh" \
+        <<<'{"tool_input":{"command":"gh pr create --title \"Bad\" --body x"}}'
+    rm "$PR_STUB/$tool"
+done
+
 echo ""
 echo "=== post-edit.sh ==="
 check "valid path exit 0"             0 bash -c "echo '{\"tool_input\":{\"file_path\":\"test.xyz\"}}' | bash $HOOKS/post-edit.sh"
@@ -542,6 +584,76 @@ for f in "${LOCK_NAMES[@]}" app.yaml; do
         | CLAUDE_PROJECT_DIR="$LOCKS" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
 done
 check "post-edit formats app.yaml and no lockfile" 0 test "$(cat "$FMT_LOG")" = "$LOCKS/app.yaml"
+# A config above the repository does not count, as in the checks.
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$FMT_LOG"\n' >"$LOCKS/node_modules/.bin/prettier"
+printf '{"tabWidth":8}\n' >"$FMT/.prettierrc"
+args_for_app() {
+    : >"$FMT_LOG"
+    (cd "$LOCKS" && printf '{"tool_input":{"file_path":"%s"}}' "$LOCKS/app.yaml" \
+        | CLAUDE_PROJECT_DIR="$LOCKS" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
+    cat "$FMT_LOG"
+}
+check "config above the repository: defaults" 0 test "$(args_for_app)" = "--config /dev/null --write $LOCKS/app.yaml"
+printf '{"tabWidth":4}\n' >"$LOCKS/.prettierrc"
+check "config of the repository: used" 0 test "$(args_for_app)" = "--write $LOCKS/app.yaml"
+rm "$FMT/.prettierrc"
+
+# The formatters work on what the checks work on. This prettier reads
+# .prettierignore from its working directory, as the real one does.
+SCOPE="$FMT/scope"
+mkdir -p "$SCOPE/.cpf" "$SCOPE/src" "$SCOPE/docs" "$SCOPE/ign" "$SCOPE/node_modules/.bin" \
+    "$SCOPE/node_modules/p" "$FMT/outside" "$FMT/other"
+cat >"$FMT/bin/prettier" <<'EOF'
+#!/bin/bash
+file="${*: -1}"
+[[ ! -f .prettierignore ]] || ! grep -qxF -- "${file#"$PWD"/}" .prettierignore || exit 0
+printf '%s\n' "$file" >>"$FMT_LOG"
+EOF
+chmod +x "$FMT/bin/prettier"
+cp "$FMT/bin/gofmt" "$FMT/bin/shfmt"
+cp "$FMT/bin/prettier" "$SCOPE/node_modules/.bin/prettier"
+printf '%s\n' '{"hooks":{"prettier":{"include":["**/*.md","**/*.json"],"exclude":["docs/x.md"],"severity":"error"},
+    "shellcheck":{"include":["src/*.sh"],"severity":"error"}}}' >"$SCOPE/.cpf/policy.json"
+printf '{"devDependencies":{"prettier":"3"}}\n' >"$SCOPE/package.json"
+printf 'node_modules\nign/\n' >"$SCOPE/.gitignore"
+printf 'docs/b.md\n' >"$SCOPE/.prettierignore"
+SCOPE_NAMES=(docs/a.md docs/b.md docs/x.md ign/a.md src/a.ts src/a.sh other.sh node_modules/p/README.md)
+for f in "${SCOPE_NAMES[@]}"; do echo x >"$SCOPE/$f"; done
+ln -s docs/a.md "$SCOPE/link.md"
+git -C "$SCOPE" init -q -b feat
+git -C "$SCOPE" add -A
+git -C "$SCOPE" commit -q -m "chore: init"
+echo x | tee "$FMT/outside/o.md" "$FMT/outside/o.sh" >"$FMT/other/x.md"
+git -C "$FMT/other" init -q -b feat
+ln -s "$SCOPE" "$FMT/scope-link"
+# edited <dir> <CLAUDE_PROJECT_DIR> <file>: what post-edit formats
+edited() {
+    : >"$FMT_LOG"
+    (cd "$1" && printf '{"tool_input":{"file_path":"%s"}}' "$3" \
+        | CLAUDE_PROJECT_DIR="$2" PATH="$FMT/bin:$PATH" bash "$HOOKS_ABS/post-edit.sh") >/dev/null 2>&1
+}
+for dir in "$SCOPE" "$SCOPE/src"; do
+    for f in "${SCOPE_NAMES[@]}" link.md; do
+        case "$f" in docs/a.md | src/a.sh) want="$SCOPE/$f" ;; *) want="" ;; esac
+        edited "$dir" "$SCOPE" "$SCOPE/$f"
+        check "post-edit in ${dir##*/}/: $f is ${want:+not }left alone" 0 test "$(cat "$FMT_LOG")" = "$want"
+    done
+    for f in "${SCOPE_NAMES[@]:0:7}"; do echo y >>"$SCOPE/$f"; done
+    formatted "$dir" "$SCOPE"
+    check "Stop in ${dir##*/}/ formats what the policy selects" 0 \
+        test "$(sort "$FMT_LOG")" = "$SCOPE/docs/a.md"$'\n'"$SCOPE/src/a.sh"
+done
+for f in "$FMT/outside/o.md" "$FMT/outside/o.sh" "$FMT/other/x.md"; do
+    edited "$SCOPE" "$SCOPE" "$f"
+    check "post-edit leaves ${f#"$FMT"/} alone" 0 test ! -s "$FMT_LOG"
+done
+edited "$SCOPE" "$FMT/scope-link" "$SCOPE/docs/a.md"
+check "post-edit: the project is named by a symlink" 0 test "$(cat "$FMT_LOG")" = "$SCOPE/docs/a.md"
+edited "$SCOPE" "$SCOPE" "$FMT/scope-link/docs/a.md"
+check "post-edit: the file is named through a symlink" 0 test "$(cat "$FMT_LOG")" = "$SCOPE/docs/a.md"
+edited "$SCOPE/src" "$SCOPE" "../docs/a.md"
+check "post-edit: a relative path with .." 0 test "$(cat "$FMT_LOG")" = "$SCOPE/docs/a.md"
 
 echo ""
 echo "=== verify-quality.sh ==="

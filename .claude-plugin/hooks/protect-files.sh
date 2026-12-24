@@ -98,7 +98,7 @@ source "$RULES"
 if KIND="$(cpf_secret_forbidden_name "$FILE_PATH")"; then
     block "$KIND"
 fi
-case "$(basename -- "$FILE_PATH")" in
+case "${FILE_PATH##*/}" in
     package-lock.json | yarn.lock | pnpm-lock.yaml | Cargo.lock | poetry.lock)
         block "Lock file (auto-generated)"
         ;;

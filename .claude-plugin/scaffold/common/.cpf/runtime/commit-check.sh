@@ -40,7 +40,8 @@
 #              Identifiers, paths, URLs (CLAUDE_PROJECT_DIR,
 #              @anthropic-ai/sdk, enhanced-resolve) and code spans are not
 #              words, and neither is the package name in a dependency bump
-#              ("bump polished from 4.1 to 4.2"). A hyphenated adjective
+#              ("bump polished from 4.1 to 4.2", "bump gpt-tokenizer from
+#              2.1 to 2.2"). A hyphenated adjective
 #              ("robust-looking") passes for that reason. GPT next to
 #              partition, MBR, UEFI, GUID or timer is no brand. "Do I
 #              have" is a question, "refined types" a term.
@@ -54,8 +55,11 @@
 #   merges     a merge commit whose subject starts with "Merge " is not
 #              judged: git or the forge wrote it. That is a commit with two
 #              parents in --range, and a merge in progress (MERGE_HEAD) in
-#              --message-file. The words alone exempt nothing: an ordinary
+#              --message-file, or the merge commit at HEAD with the same
+#              subject (git commit --amend). The words alone exempt nothing: an ordinary
 #              commit, or a PR title, "Merge branch ..." fails everywhere.
+#              (One right after a merge that repeats its subject passes the
+#              hook, which cannot tell it from --amend; --range rejects it.)
 #   message    draft markers (WIP, TODO, ...) and body lines over 100
 #              chars warn
 #
@@ -170,6 +174,7 @@ _word_findings() {
         }
         function find_claude(line,    low, off, p, s, word) {
             gsub(/`[^`]*`/, "`x`", line)
+            line = drop_packages(line, 1)
             low = tolower(line)
             off = 0
             while ((p = index(substr(low, off + 1), "claude")) > 0) {
@@ -186,7 +191,11 @@ _word_findings() {
         # "bump a and b", "update dependency a to v2", "update a requirement
         # from ~=1 to ~=2".
         # strict: "bump robust handling" is no package, "bump robust" is.
-        function drop_packages(line, strict,    n, w, i, j, k, first, last, versioned, dep, bump, name, out) {
+        # GPT and Claude are also models with versions: "update GPT to 4.1"
+        # and "bump gpt-4 to gpt-4.1" are no packages. With "from 1.0 to 1.1",
+        # or in lower case and not the name of a model, they are.
+        function drop_packages(line, strict,    n, w, i, j, k, first, last, versioned, from, dep, bump, name, low, out) {
+            if (tolower(line) !~ /(bump|update|upgrade|downgrade|pin)s? /) return line
             n = split(line, w, " ")
             for (i = 1; i < n; i++) {
                 if (tolower(w[i]) !~ /^(bump|update|upgrade|downgrade|pin)s?$/) continue
@@ -208,16 +217,19 @@ _word_findings() {
                     if (tolower(w[k]) == "requirement") versioned = 1
                     k++
                 }
-                versioned = versioned || (k < n && tolower(w[k]) ~ /^(from|to)$/ && w[k + 1] ~ /[0-9]/)
+                from = versioned || (k < n && tolower(w[k]) == "from" && w[k + 1] ~ /[0-9]/)
+                versioned = from || (k < n && tolower(w[k]) == "to" && w[k + 1] ~ /[0-9]/)
                 if (strict) bump = bump && (k > n || tolower(w[k]) ~ /^(in|for|\(#.*)$/)
                 for (j = first; j <= last; j++) {
                     name = trim(w[j])
-                    if (tolower(name) ~ /^(chat)?gpt/) continue
+                    low = tolower(name)
+                    if (low ~ /^((chat)?gpt|claude)/ && !from \
+                        && (name != low || (!dep && low ~ /^gpt(-?[0-9][0-9.]*[a-z]*(-(mini|nano|turbo|pro|preview))*)?$/))) continue
                     if (versioned || ((dep || bump) && name == tolower(name))) w[j] = "x"
                 }
             }
-            out = ""
-            for (i = 1; i <= n; i++) out = out w[i] " "
+            out = w[1]
+            for (i = 2; i <= n; i++) out = out " " w[i]
             return out
         }
         function find_brand(line,    rest, out, low, names, count, i, off, p, s, len, word, lower) {
@@ -231,7 +243,7 @@ _word_findings() {
             gsub(/`[^`A-Z]*`/, "x", line)
             gsub(/`[^`]*[_().:\/=][^`]*`/, "x", line)
             gsub(/dependency-name: *[^ ]+/, "x", line)
-            if (length(line) < 20000) line = drop_packages(line, 0)
+            line = drop_packages(line, 0)
             low = tolower(line)
             if (low ~ /partition|(^|[^a-z])(mbr|guid|uefi|gdisk|sgdisk|parted|timers?)([^a-z]|$)/) {
                 rest = low; out = ""
@@ -294,7 +306,7 @@ _word_findings() {
             line = drop_links(line)
             gsub(/[a-z]+:\/\/[^ ]+/, "x", line)
             gsub(/dependency-name: *[^ ]+/, "x", line)
-            if (length(line) < 20000) line = drop_packages(line, 1)
+            line = drop_packages(line, 1)
             low = tolower(line)
             gsub(/refined types?/, "x", low)
             count = split("seamless|robust|powerful|elegant|streamlined|polished|enhanced|refined|beautified|improved efficiency", names, "|")
@@ -309,20 +321,35 @@ _word_findings() {
             }
             return 0
         }
+        # The loops above copy the rest of the line for each name in it: a
+        # long line is judged in pieces, cut after a word, not in a code span.
+        function pieces(line,    n, w, i, s, ticks) {
+            n = split(line, w, "[ ]")
+            for (i = 1; i <= n; i++) {
+                s = s (i > 1 ? " " : "") w[i]
+                if (index(w[i], "`")) ticks += gsub(/`/, "`", w[i])
+                if ((length(s) > 8000 && w[i] !~ /[Cc]laude$/) || (length(s) > 4000 && ticks % 2 == 0 && w[i] ~ /[.,;!?]$/)) {
+                    judge(s); s = ""; ticks = 0
+                }
+            }
+            judge(s)
+        }
         BEGIN { adjective = "seamless|robust|powerful|elegant|streamlined|polished|enhanced|refined|beautified|improved efficiency" }
-        {
-            if (tolower($0) ~ adjective && find_marketing($0)) print "marketing"
+        length($0) > 6000 { pieces($0); next }
+        { judge($0) }
+        function judge(line,    rest, out, s, low) {
+            if (tolower(line) ~ adjective && find_marketing(line)) print "marketing"
             # "Claude/Copilot" are two words, not a path.
-            rest = $0; out = ""
+            rest = line; out = ""
             while (match(rest, /(^|[ (])[A-Z][A-Za-z]*\/[A-Z][A-Za-z]*([ ,.;:)\/]|$)/)) {
                 s = RSTART + index(substr(rest, RSTART), "/") - 1
                 out = out substr(rest, 1, s - 1)
                 rest = " " substr(rest, s + 1)
             }
-            $0 = out rest
-            low = tolower($0)
-            if (low ~ /claude/ && find_claude($0)) print "claude"
-            if (find_brand($0)) print "brand"
+            line = out rest
+            low = tolower(line)
+            if (low ~ /claude/ && find_claude(line)) print "claude"
+            if (find_brand(line)) print "brand"
             if (low ~ /^[^a-z]*(co-?)?(generated|written|created|authored|made|built|produced|powered|assisted) ((entirely|automatically) )?(with|by|using|via) (the )?[^a-z]*((claude|codex|chatgpt|copilot|github copilot|openai|anthropic|gemini)([^a-z]|$)|(an? )?ai([^a-z\/_.-]|-[^f]|[.]([^a-z]|$)|$))/) print "generated"
         }' <<<"$1"
 }
@@ -496,9 +523,18 @@ case "$MODE" in
     --message-file)
         msg="$(_committed_message "$ARG")"
         # A merge in progress with git's own message ("Merge branch ...",
-        # from git merge or git pull). See "merges" in the rules.
-        if [[ "$msg" == "Merge "* && -f "$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true)" ]]; then
-            exit 0
+        # from git merge or git pull), or git commit --amend on a merge: a
+        # hook is not told, but HEAD is the merge then. See "merges" in the
+        # rules.
+        if [[ "$msg" == "Merge "* ]]; then
+            if [[ -f "$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true)" ]]; then
+                exit 0
+            fi
+            if git rev-parse -q --verify 'HEAD^2' >/dev/null 2>&1 \
+                && head_msg="$(git log --format='%B' -n 1 HEAD)" \
+                && [[ "${msg%%$'\n'*}" == "${head_msg%%$'\n'*}" ]]; then
+                exit 0
+            fi
         fi
         check_message "$msg"
         ;;

@@ -22,6 +22,8 @@ argument of bash -c, eval and similar is, because a shell runs it.
 
 A command that does not parse is written to body.0 as a whole.
 
+Not followed: an unclosed $( inside "${ }", which only bash 3.2 accepts.
+
 Standard library only; Python 3.6 or later.
 """
 
@@ -147,6 +149,10 @@ def ansi_c(text):
 
 
 class Parser:
+    # How a single quote inside "${ }" and $(( )) reads: see quote_inside.
+    dialect = "bash"
+    ambiguous = False
+
     def __init__(self, text, depth=0):
         if depth > MAX_DEPTH:
             raise Unparseable("nested too deeply")
@@ -245,13 +251,30 @@ class Parser:
                     return
         raise Unparseable("missing " + closer)
 
-    def read_parameter(self, quoted):
-        """Skip to after the } that ends a ${ already read.
+    def quote_inside(self, matters, pattern, ansi=False):
+        """After a ' (ansi: a $') inside "${ }" or $(( )).
 
-        Inside "${ }", bash reads ' as a quote, zsh as a plain character. It
-        is a quote around a single character ("${x#'"'}") and after an
-        operator that takes a pattern, but not in "${x:-it's}".
+        bash reads it as a quote up to the next one whatever the operator
+        ("${x:-it's}" is not closed there), zsh as a plain character
+        ("${x//'"'/}" is not), a POSIX shell as a quote in patterns only.
+        Where <matters>, characters that count in such an expansion, stand in
+        the quote, the command is read in each way: see main().
         """
+        text = self.text
+        end = text.find("'", self.pos)
+        if end >= 0 and not re.search(matters, text[self.pos:end]):
+            self.pos = end + 1
+            return
+        Parser.ambiguous = True
+        if self.dialect == "zsh" or (self.dialect == "posix" and not pattern):
+            return
+        m = re.compile(r"(?:[^'\\]|\\.)*'" if ansi else "[^']*'", re.S).match(text, self.pos)
+        if not m:
+            raise Unparseable("unterminated quote")
+        self.pos = m.end()
+
+    def read_parameter(self, quoted):
+        """Skip to after the } that ends a ${ already read."""
         text, start = self.text, self.pos
         while self.pos < len(text):
             m = PARAM_PLAIN_RE.match(text, self.pos)
@@ -259,9 +282,12 @@ class Parser:
                 self.pos = m.end()
                 continue
             c = text[self.pos]
-            pattern = bool(PATTERN_OP_RE.match(text, start, self.pos))
             if c == "$":
-                self.read_dollar(Word(), quoted and not pattern)
+                if quoted and self.peek(2) == "$'":
+                    self.pos += 2
+                    self.quote_inside(r'["$`}\\]', PATTERN_OP_RE.match(text, start, self.pos), True)
+                else:
+                    self.read_dollar(Word(), quoted)
                 continue
             if c == "`":
                 self.read_backtick(Word(), quoted)
@@ -273,15 +299,47 @@ class Parser:
                 self.pos += 1
             elif c == '"':
                 self.read_double(Word())
+            elif quoted:
+                self.quote_inside('["$`}]', PATTERN_OP_RE.match(text, start, self.pos))
             else:
                 e = text.find("'", self.pos)
-                if not quoted and e < 0:
+                if e < 0:
                     raise Unparseable("unterminated quote")
-                line_end = text.find("\n", self.pos)
-                same_line = e >= 0 and (line_end < 0 or e < line_end)
-                if not quoted or e == self.pos + 1 or (pattern and same_line):
-                    self.pos = e + 1
+                self.pos = e + 1
         raise Unparseable("missing }")
+
+    def read_arithmetic(self):
+        """Skip a (( )) at the current position; False if it is not one."""
+        text, start, level = self.text, self.pos, 2
+        self.pos += 2
+        try:
+            while self.pos < len(text):
+                c = text[self.pos]
+                if c == "$":
+                    self.read_dollar(Word(), True)
+                    continue
+                if c == "`":
+                    self.read_backtick(Word(), True)
+                    continue
+                self.pos += 1
+                if c == "\\":
+                    self.pos += 1
+                elif c == '"':
+                    self.read_double(Word())
+                elif c == "'":
+                    self.quote_inside('["$`()]', True)
+                elif c == "(":
+                    level += 1
+                elif c == ")":
+                    level -= 1
+                    if level == 0:
+                        return True
+                    if level == 1 and self.peek() != ")":
+                        break
+        except Unparseable:
+            pass
+        self.pos = start
+        return False
 
     def read_dollar(self, word, quoted):
         """An expansion; self.pos is at the $."""
@@ -289,13 +347,9 @@ class Parser:
         self.pos += 1
         c = self.peek()
         if c == "(":
-            if self.peek(2) == "((":
-                arith = re.compile(r"\(\((?:[^()]|\([^()]*\))*\)\)")
-                m = arith.match(text, self.pos)
-                if m:
-                    self.pos = m.end()
-                    word.parts.append(("unknown", "arithmetic"))
-                    return
+            if self.peek(2) == "((" and self.read_arithmetic():
+                word.parts.append(("unknown", "arithmetic"))
+                return
             self.pos += 1
             word.parts.append(("sub", self.nested_list()))
         elif c == "{":
@@ -551,14 +605,15 @@ class Parser:
                     cmd.words = []
                     self.skip_newlines()
                     continue
+                if self.peek(2) == "((" and len(cmd.words) == 1 and cmd.words[0].bare() == "for" \
+                        and self.read_arithmetic():
+                    # for ((a; b; c)); do ..., also without the ";".
+                    return cmd
                 if cmd.words or cmd.assigns or cmd.group is not None:
                     raise Unparseable("unexpected (")
-                if self.peek(2) == "((":
-                    m = re.compile(r"\(\((?:[^()\n]|\([^()\n]*\))*\)\)").match(text, self.pos)
-                    if m:
-                        self.pos = m.end()
-                        cmd.group = []
-                        continue
+                if self.peek(2) == "((" and self.read_arithmetic():
+                    cmd.group = []
+                    continue
                 self.pos += 1
                 cmd.group = self.nested_list()
                 continue
@@ -569,6 +624,9 @@ class Parser:
                 bare = self.next_bare()
                 if bare in SKIPPED_WORDS:
                     self.pos += len(bare)
+                    if bare == "time":
+                        m = re.compile(r"[ \t]+-p(?=[ \t])").match(text, self.pos)
+                        self.pos = m.end() if m else self.pos
                     continue
                 if bare == "{":
                     self.pos += 1
@@ -652,6 +710,21 @@ class Parser:
             if word.bare() == "]]":
                 return
 
+    def delimiter(self, start):
+        """The heredoc delimiter in the word from start on: the text without
+        its quotes. Nothing is expanded in it: <<"E$x" ends at E$x."""
+        def one(m):
+            s = m.group(0)
+            if s[0] == "\\":
+                return s[1:].replace("\n", "")
+            if s[0] == "'":
+                return s[1:-1]
+            if s[0] == "$":
+                return ansi_c(s[2:-1])
+            return re.sub(r'\\(["\\$`\n])', lambda e: e.group(1).strip("\n"), s[1:-1])
+        return re.sub(r"""\\.|\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*\"""",
+                      one, self.text[start:self.pos], flags=re.S)
+
     def read_redirect(self, cmd, fd):
         for op in ("<<<", "<<-", "&>>", "<<", "<&", "<>", ">>", ">&", ">|", "&>", "<", ">"):
             if self.text.startswith(op, self.pos):
@@ -663,7 +736,8 @@ class Parser:
         if self.pos == start:
             raise Unparseable("redirection without a target")
         if op in ("<<", "<<-"):
-            doc = Heredoc(word.raw(), word.quoted, op == "<<-")
+            quoted = word.quoted or "\\" in self.text[start:self.pos]
+            doc = Heredoc(self.delimiter(start), quoted, op == "<<-")
             self.pending.append(doc)
             word = doc.word
         cmd.redirects.append((op, fd, word))
@@ -1053,14 +1127,25 @@ def main():
         command = f.read()
     command = command.replace(OPEN, "").replace(CLOSE, "")
     sys.setrecursionlimit(5000)
-    shell = Shell()
-    try:
-        shell.run_text(command)
-        texts = shell.texts
-    except (Unparseable, RecursionError) as e:
-        shell.note("could not parse the gh pr command (%s); checking its whole text" % e)
+    # Each reading of the quotes that the shells read differently, if there
+    # are any: a text that reaches gh in one of them is checked.
+    texts, notes, error, parsed = [], [], None, False
+    for Parser.dialect in ("bash", "zsh", "posix"):
+        Parser.ambiguous = False
+        shell = Shell()
+        try:
+            shell.run_text(command)
+            texts += [t for t in shell.texts if t not in texts]
+            notes += [n for n in shell.notes if n not in notes]
+            parsed = True
+        except (Unparseable, RecursionError) as e:
+            error = error or e
+        if not Parser.ambiguous:
+            break
+    if not parsed:
+        notes = ["could not parse the gh pr command (%s); checking its whole text" % error]
         texts = [("body", command, "")]
-    for note in shell.notes:
+    for note in notes:
         print("cpf: %s (CI still checks the PR's commits and title)" % note, file=sys.stderr)
     for n, (kind, text, number) in enumerate(texts):
         with open(os.path.join(work, "%s.%d" % (kind, n)), "w", encoding="utf-8",

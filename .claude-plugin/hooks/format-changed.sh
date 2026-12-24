@@ -45,7 +45,7 @@ POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 # checkout. In a git worktree the session's shell can sit in a different
 # checkout than CLAUDE_PROJECT_DIR; mixing the two rewrites files in a
 # checkout the session never touched.
-PROJECT_ROOT="$(cpf_hook_project_root)"
+PROJECT_ROOT="$(cpf_hook_project_root "$PWD" session)"
 export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
 
 # ADR-006 fallback decisions.

@@ -18,8 +18,9 @@ set -euo pipefail
 #     backticks run.
 #   - Text handed to something that runs it is parsed as a command line:
 #     sh/bash/zsh/dash/ksh -c, eval, trap, ssh host "...", su -c, watch,
-#     git submodule foreach, a heredoc, here-string or echo/printf fed to
-#     a shell or to ssh.
+#     git submodule foreach, tmux new and send-keys, a heredoc, here-string
+#     or echo/printf fed to a shell or to ssh, also from ( ), { }, $( ) or
+#     <( ).
 #   - Wrappers are looked through: sudo doas env command exec nohup time
 #     nice timeout xargs find -exec, docker/podman/kubectl exec and run,
 #     mise exec, uv run, ... (tables at the end of the awk program).
@@ -32,7 +33,8 @@ set -euo pipefail
 #              ~/.*, /[a-z]*, ~/*(D)). {a,b} is expanded. A preceding
 #              literal `cd` counts, also for sh -c (cd / && rm -rf *).
 #   find       -exec rm {} and -delete from such a directory, when no test
-#              but -type f, -type d and depth narrows the choice.
+#              but -type f, -type d and depth narrows the choice; also as
+#              find ~ | xargs rm. A path that cannot be known ($DIR) passes.
 #   git push   -f, --force, a short cluster with f (-uf), +refspec,
 #              --mirror; deleting main, master, trunk or develop on the
 #              remote (--delete, -d, :main). Allowed: --force-with-lease,
@@ -54,6 +56,11 @@ set -euo pipefail
 #              source <(curl ...).
 #   fork bomb  a function that pipes itself into itself in the background.
 #
+# Quotes inside "${ }" and $(( )): bash reads ' there as a quote, zsh (the
+# shell of the Bash tool on macOS) as a plain character, bash as sh and dash
+# as a quote only in a pattern. Where that makes a difference the text is
+# read in each way, and a dangerous command in any complete reading blocks.
+#
 # Safety net: a parser that disagrees with the shell about where a quote or
 # a group ends does not see the commands after it. The one here is tested
 # against bash -n (scripts/test-validate-bash.sh, "Complete commands"). If it
@@ -64,19 +71,26 @@ set -euo pipefail
 # own, and a line that is itself unclosed once more with the quotes removed.
 # Only a dangerous command found that way blocks, and the message says so:
 # blocking every unclosed text would stop typos that do no harm.
+# A parser can also fall out of step and back in again, and end balanced. So
+# a line that starts inside "${ }" is judged as a command as well: that is
+# what such a parser shows, and commit messages, heredocs, grep patterns and
+# PR texts are not written there.
 #
 # Limits (not seen, by design):
 #   - deliberate obfuscation; abbreviated git options (--forc);
 #   - values of variables ($DIR/* with DIR empty) and what commands print
-#     (ls / | xargs rm), and the arguments of a script in find -exec sh -c;
+#     (ls / | xargs rm), except echo, printf, cat <<EOF, a find that lists
+#     a vital directory and ls in one; the arguments of a script in
+#     find -exec sh -c;
+#   - text that passes through a program that changes it (base64 -d | sh);
 #   - aliases, git aliases and git config;
 #   - scripts, including one written by a heredoc and run later;
 #   - code in other languages (python -c, node -e, a python heredoc), and
 #     curl piped into those, into pwsh, or into xargs sh -c;
-#   - wrappers missing from the tables (retry, npx, cross-env);
+#   - wrappers missing from the tables (retry, npx, cross-env, at, cron);
 #   - a heredoc or echo that feeds a group whose shell reads it;
-#   - what differs in zsh alone: short loops (for x (a b) cmd), or an
-#     apostrophe in "${x//it's/}" when another one follows on the line.
+#   - short loops of zsh (for x (a b) cmd), and an unclosed $( inside
+#     "${ }", which only bash 3.2 accepts.
 # A container is judged like the host.
 #
 # Failure policy:
@@ -209,13 +223,22 @@ fi
 # appending token by token to a long string is quadratic in most awks.
 scan_command() {
     LC_ALL=C awk '
-function hit(r) { if (PROBE) { HITS = HITS r "/"; return }; print "block " r SUFFIX; exit 0 }
+# AMBIG: a quote was met that the shells read differently, so what follows
+# counts only if this reading holds: see finish().
+function hit(r) {
+    if (PROBE) { HITS = HITS r "/"; return }
+    if (AMBIG) { if (HELD == "") { HELD = r SUFFIX; HELDL = ATLINE ? ATLINE : LN }; return }
+    print "block " r SUFFIX; exit 0
+}
 function remote() { hit("Pipe remote content to shell") }
 # AWAY: the text runs on another host or in a container, where a `cd` on
 # this side does not count.
 function enqueue(s, mode) { enqueue_at(s, mode, AWAY ? "" : CWD) }
 function enqueue_at(s, mode, cwd) {
-    if (!PROBE && s != "") { QT[++NQ] = s; QM[NQ] = mode; QC[NQ] = cwd }
+    if (PROBE || s == "" || ((s, mode, cwd) in QUEUED)) return
+    QUEUED[s, mode, cwd] = 1
+    QT[++NQ] = s; QM[NQ] = mode; QC[NQ] = cwd
+    QL[NQ] = !AMBIG ? 0 : ATLINE ? ATLINE : LN
 }
 # The text ended inside something that began on this line, or (bad) holds
 # something bash would reject: see "Safety net" in the header. ATLINE: the
@@ -259,10 +282,14 @@ function take_close(    j) {
     P = j + 1
     return 1
 }
-# Characters up to the next single quote on this line, or -1 without one.
-function to_quote(    j, n) {
-    for (j = P; j <= TN; j++) { if (T[j] == "\047") return n + 0; n += length(T[j]) }
-    return -1
+# Is there a closing single quote on this line, with nothing before it that
+# matches re, a token that matters where a quote is a plain character?
+function plain_quote(re,    j) {
+    for (j = P; j <= TN; j++) {
+        if (T[j] == "\047") return 1
+        if (T[j] ~ re) return 0
+    }
+    return 0
 }
 
 # --- words ------------------------------------------------------------
@@ -286,14 +313,16 @@ function single_quote(f,    t, at) {
     while ((t = tok()) != "\047") {
         if (t == "") { open_at(at); return }
         literal_start(f, t, "^[~$]"); ap(f, t)
-        if (t == "\n") plain_lines(f, "\047")
+        if (t == "\n") { inner_line(); plain_lines(f, "\047") }
     }
 }
 # Inside a quote, at the start of a line: take whole lines without any of
 # the characters that matter there (a shortcut for long quoted text).
 function plain_lines(f, re) {
-    while (LN < NL && L[LN] !~ re) { ap(f, L[LN] "\n"); LN++ }
+    while (LN < NL && L[LN] !~ re) { ap(f, L[LN] "\n"); LN++; inner_line() }
 }
+# A new line inside ${ } is judged as a command as well: see "Safety net".
+function inner_line() { if (INPAR && !ATLINE && !PROBE) INNER[LN] = 1 }
 function ansi_quote(f,    t, c, at) {
     at = LN; IW[f] = 1; QF[f] = 1
     while ((t = tok()) != "\047") {
@@ -321,7 +350,7 @@ function double_quote(f,    t, at) {
         else if (t == "`") backtick(f, 1)
         else {
             literal_start(f, t, "^~"); ap(f, t)
-            if (t == "\n") plain_lines(f, "[\"\\\\$`]")
+            if (t == "\n") { inner_line(); plain_lines(f, "[\"\\\\$`]") }
         }
     }
 }
@@ -348,11 +377,26 @@ function substitution(f,    cwd, next_h) {
     list(")", 0)
     CWD = cwd; HNEXT = next_h
     ap(f, printed())
+    own_heredocs(H0)
 }
+# Heredocs from number h on belong to a command inside a substitution: a
+# shell around it does not read them.
+function own_heredocs(h) { for (; h <= NH; h++) HOWN[h] = 1 }
 # What the list just parsed leaves in the word.
 function printed() {
-    if (OUTH) return body(OUTH)
-    return FETCHED ? "$(curl)" : WHERE != "" ? WHERE : "$()"
+    if (OUTH) return shell_body(OUTH)
+    return FETCHED ? "$(curl)" : WHERE != "" ? WHERE : OUTALL ? OUTTEXT : "$()"
+}
+# <( ), after the "(": the word is <(curl), or <(N) with what it prints in
+# PT[N].
+function process_input(    s) {
+    list(")", 0)
+    s = OUTH ? shell_body(OUTH) : OUTTEXT
+    own_heredocs(H0)
+    if (FETCHED) return "<(curl)"
+    if (s == "") return "<()"
+    PT[++NPT] = s
+    return "<(" NPT ")"
 }
 # ` `, after the first one. The shell takes the text up to the next
 # unescaped backtick, whatever quotes or comments are in it, removes one
@@ -395,7 +439,7 @@ function arith(    g, t, depth, line, pos, nh, next_h, opened) {
         if (t == "$") dollar(g, 1)
         else if (t == "`") backtick(g, 1)
         else if (t == "\"") double_quote(g)
-        else if (t == "\047") { if (to_quote() == 1) single_quote(g) }
+        else if (t == "\047") inner_quote(g, 1, 0, "[\"$`()]", 1)
         else if (t == "\\") escaped(g)
         else if (t == "(") depth++
         else if (t == ")") {
@@ -418,6 +462,7 @@ function brackets(    g, t, i, c, depth, at) {
         if (t == "$") dollar(g, 1)
         else if (t == "`") backtick(g, 1)
         else if (t == "\"") double_quote(g)
+        else if (t == "\047") inner_quote(g, 1, 0, "[][\"$`]", 1)
         else if (t == "\\") escaped(g)
         else if (t ~ /[][]/) for (i = 1; i <= length(t); i++) {
             c = substr(t, i, 1)
@@ -430,25 +475,19 @@ function brackets(    g, t, i, c, depth, at) {
     open_at(at)
 }
 # ${...}; ${HOME}, ${HOME:?} and the like become $HOME, ${PWD} $PWD.
-# Inside "${ }", bash reads \047 as a quote and zsh as a plain character.
-# Nobody means a quote in "${x:-it\047s}", and only a quote makes sense in
-# "${x//\047"\047/}": it is one after an operator that takes a pattern, or
-# around a single character.
-function parameter(f, quoted,    g, t, v, n, at, pattern) {
-    at = LN; g = new_frame(0)
+function parameter(f, quoted,    g, t, v, at) {
+    at = LN; g = new_frame(0); INPAR++
     while ((t = tok()) != "}") {
         if (t == "") { open_at(at); break }
-        if (quoted && !pattern && (t == "\047" || t == "$"))
-            pattern = (WS[g] WB[g]) ~ /^[!#]?([A-Za-z0-9_]+|[@*])(\[.*\])?[\/#%^,]/
         if (t == "\\") { t = tok(); ap(g, "\\" t) }
-        else if (t == "$") dollar(g, quoted && !(pattern || (peek() == "\047" && ansi_char())))
+        else if (t == "$" && peek() == "\047") { tok(); inner_quote(g, quoted, 1, "[\"$`}\\\\]", takes_pattern(g)) }
+        else if (t == "$") dollar(g, quoted)
         else if (t == "`") backtick(g, quoted)
         else if (t == "\"") double_quote(g)
-        else if (t == "\047") {
-            n = quoted ? to_quote() : 0
-            if (!quoted || n == 1 || (pattern && n >= 0)) single_quote(g); else ap(g, t)
-        } else ap(g, t)
+        else if (t == "\047") inner_quote(g, quoted, 0, "[\"$`}]", takes_pattern(g))
+        else { ap(g, t); if (t == "\n") inner_line() }
     }
+    INPAR--
     v = WS[g] WB[g]
     NF_--
     # ${ cmd; } and ${| cmd; } (bash 5.3, ksh, zsh) run a command.
@@ -457,12 +496,36 @@ function parameter(f, quoted,    g, t, v, n, at, pattern) {
     else if (v ~ /^PWD(:?[-=?].*|%%?\/)?$/) ap(f, "$PWD")
     else ap(f, "${" v "}")
 }
-# At the quote of $\047c\047 or $\047\\c\047, one character?
-function ansi_char(    n) { P++; n = to_quote(); P--; return n == 1 || n == 2 }
+# Is g, the start of a ${...}, one with an operator that takes a pattern?
+function takes_pattern(g) {
+    return (WS[g] WB[g]) ~ /^[!#]?([A-Za-z0-9_]+|[@*])(\[.*\])?[\/#%^,]/
+}
+# At a single quote (ansi: of $\047) inside "${ }" (quoted) or an arithmetic
+# expression, which the shells read differently:
+#   DIALECT 1  bash: a quote up to the next one, whatever the operator, so
+#              "${x:-it\047s}" is not closed there;
+#   DIALECT 2  zsh: a plain character, so "${x//\047"\047/}" is not;
+#   DIALECT 3  POSIX (bash as sh, dash): a quote only in a pattern.
+# matters: the tokens that make a difference inside the quote. Without one
+# of them the readings end in the same place, and there is no choice to make.
+# $( ) in the quote can run in all of them, except in some patterns.
+function inner_quote(g, quoted, ansi, matters, pattern,    h, s) {
+    if (quoted && !plain_quote(matters)) {
+        AMBIG = 1
+        if (DIALECT == 2 || (DIALECT == 3 && !pattern)) { ap(g, ansi ? "$\047" : "\047"); return }
+    }
+    if (!quoted) { if (ansi) ansi_quote(g); else single_quote(g); return }
+    h = new_frame(0)
+    if (ansi) ansi_quote(h); else single_quote(h)
+    s = WS[h] WB[h]
+    NF_--
+    ap(g, "\047" s "\047")
+    if (s ~ /`|\$[({[]/) enqueue_at(s, "text", "")
+}
 # Parentheses that belong to a word: a=(...), extglob @(a|b), a group in a
 # regular expression, a zsh glob qualifier, and =(cmd) in zsh.
 function parens(f,    g, t, depth, at) {
-    if (WS[f] WB[f] == "=" && !QF[f]) { list(")", 0); ap(f, "()"); return }
+    if (WS[f] WB[f] == "=" && !QF[f]) { list(")", 0); own_heredocs(H0); ap(f, "()"); return }
     at = LN; g = new_frame(0); depth = 1
     while (depth > 0) {
         t = tok()
@@ -474,7 +537,7 @@ function parens(f,    g, t, depth, at) {
         else if (t == "\"") double_quote(g)
         else if (t == "\047") single_quote(g)
         else if (t == "\\") escaped(g)
-        else if ((t == "<" || t == ">") && peek() == "(") { tok(); list(")", 0); IW[g] = 1 }
+        else if ((t == "<" || t == ">") && peek() == "(") { tok(); list(")", 0); own_heredocs(H0); IW[g] = 1 }
         else if (t == "#" && !IW[g]) P = TN + 1
         else if (t == " " || t == "\t" || t == "\n") clear_word(g)
         else ap(g, t)
@@ -515,6 +578,7 @@ function read_heredocs(term,    h, s, joined, found) {
                 if (s == HD[h]) { found = 1; break }
                 # $(cat <<EOF ... EOF): the ")" may follow the delimiter.
                 if (term == ")" && index(s, HD[h] ")") == 1) {
+                    CHANGED[++NCH] = LN; CHANGEDTO[NCH] = L[LN]
                     L[LN] = substr(s, length(HD[h]) + 1)
                     found = 2
                     break
@@ -536,8 +600,20 @@ function body(h,    i, s, b) {
     }
     return s b
 }
+# The body as a shell gets it that reads the heredoc: without quotes around
+# the delimiter, one level of backslashes is gone.
+function shell_body(h,    s) {
+    s = body(h)
+    if (HQ[h] || s !~ /\\/) return s
+    gsub(/\\\\/, "\001", s)
+    gsub(/\\\n/, "", s)
+    gsub(/\\[$]/, "$", s)
+    gsub(/\\`/, "`", s)
+    gsub(/\001/, "\\\\", s)
+    return s
+}
 function dispatch(h,    i) {
-    if (HRUN[h]) { enqueue_at(body(h), "sh", HC[h]); return }
+    if (HRUN[h]) { enqueue_at(shell_body(h), "sh", HC[h]); return }
     if (HQ[h]) return
     for (i = HB[h]; i <= HE[h]; i++)
         if (L[i] ~ /`|\$[({[]/) { enqueue_at(body(h), "text", ""); return }
@@ -550,13 +626,15 @@ function new_frame(piped,    f) {
     clear_word(f)
     N[f] = 0; RD[f] = ""; DB[f] = 0; RX[f] = 0; PAT[f] = 0; D[f] = 0
     LF[f] = 0; CNT[f] = 0; HO[f] = 0; PC[f] = ""; BF[f] = piped; WH[f] = ""
+    GT[f] = ""; GTN[f] = 0; SI[f] = 0
     reset_cmd(f); reset_pipe(f)
     return f
 }
-function reset_cmd(f) { N[f] = 0; RF[f] = 0; RO[f] = 0; HSF[f] = 0; HS[f] = ""; COP[f] = 0 }
+function reset_cmd(f) { N[f] = 0; RF[f] = 0; RO[f] = 0; HSF[f] = 0; HS[f] = ""; COP[f] = 0; SO[f] = 0; OS[f] = 0 }
 function reset_pipe(f) {
     PU[f] = ++UID; PH[f] = NH + 1
     PF[f] = BF[f]; SF[f] = 0; ET[f] = ""; OP[f] = 0; PC[f] = ""; BOMB[f] = 0
+    CO[f] = ""; PV[f] = 0
 }
 # Compound commands inside a frame, innermost last: D[f] is how many are
 # open, K the word that closes one ("do" and "for": a loop before its
@@ -567,6 +645,7 @@ function opens(f, closer,    d) {
     d = ++D[f]
     K[f, d] = closer; KL[f, d] = LN; KF[f, d] = 0
     KB[f, d] = BF[f]; KP[f, d] = PF[f]
+    KG[f, d] = GT[f]; KH[f, d] = NH + 1; GT[f] = ""
     if (PF[f]) BF[f] = 1
     OP[f] = 0
 }
@@ -574,6 +653,15 @@ function closes(f, closer,    d) {
     if (innermost(f) != closer) { bad(); return }
     d = D[f]--
     BF[f] = KB[f, d]; PF[f] = KP[f, d]; SF[f] = KF[f, d]
+    group_output(f, GT[f], KH[f, d])
+    GT[f] = KG[f, d]
+}
+# A group ended: what it printed (s, and the heredocs from number h on that
+# no command in it has read) goes to the next command of the pipeline.
+function group_output(f, s, h) {
+    ET[f] = CO[f] = s
+    if (h < PH[f]) PH[f] = h
+    for (; h <= NH; h++) if (!HOWN[h]) HU[h] = PU[f]
 }
 function reserved(f, w,    k) {
     OP[f] = 0
@@ -642,9 +730,20 @@ function endcmd(f,    h, d) {
         return
     }
     CNT[f]++
-    SHELL = 0; FETCH = 0; NAME = ""; TEXT = ""; AWAY = 0; WHERE = ""
+    SHELL = 0; FETCH = 0; NAME = ""; TEXT = ""; AWAY = 0; WHERE = ""; VOUT = 0
     cmd(f, 1, N[f], 1)
     WH[f] = WHERE
+    SI[f] = SI[f] || SHELL
+    if (NAME in FILTER) for (d = 2; d <= N[f]; d++) {
+        # cat <(...) | sh
+        if (index(A[f, d], "<(curl)") == 1) FETCH = 1
+        else if (A[f, d] ~ /^<\([0-9]+\)$/) TEXT = TEXT PT[substr(A[f, d], 3) + 0]
+    }
+    if (OS[f]) {
+        # ... > >(sh)
+        if (FETCH || PF[f]) remote()
+        enqueue(TEXT != "" ? TEXT : ET[f], "sh")
+    }
     if (SHELL) {
         if (PF[f] || RF[f]) remote()
         for (h = PH[f]; h <= NH; h++) if (HU[h] == PU[f] && !HOWN[h]) { HRUN[h] = 1; HC[h] = AWAY ? "" : CWD }
@@ -653,6 +752,14 @@ function endcmd(f,    h, d) {
     } else if (!(NAME in FILTER))
         # The heredoc is consumed here (python <<EOF | sh), not passed on.
         for (h = PH[f]; h <= NH; h++) if (HU[h] == PU[f]) HOWN[h] = 1
+    if (SO[f] && NAME != "tee") {
+        # Printed into a file, not into the pipe.
+        for (h = PH[f]; h <= NH; h++) if (HU[h] == PU[f] && !HRUN[h]) HOWN[h] = 1
+        TEXT = ET[f] = ""
+    }
+    CO[f] = TEXT != "" ? TEXT : (NAME in FILTER) ? ET[f] : ""
+    if (TEXT != "" && CO[f] == TEXT && PC[f] == "") GTN[f]++
+    PV[f] = VOUT
     if (FETCH) { PF[f] = 1; LF[f] = 1; if (D[f]) KF[f, D[f]] = 1 }
     if (TEXT != "") ET[f] = TEXT
     if (NAME == "cat" && N[f] == 1 && !RO[f] && NH >= PH[f] && HU[NH] == PU[f]) HO[f] = NH
@@ -667,13 +774,17 @@ function endpipe(f, background,    h) {
         HDONE[h] = 1
         if (HREAD[h]) dispatch(h)
     }
+    if (CO[f] != "" && (D[f] || NF_ > 1) && length(GT[f]) < 100000) GT[f] = GT[f] CO[f] "\n"
     reset_pipe(f)
 }
 # Parses up to term: ")" or the end of the text. Sets FETCHED (a curl or
 # wget ran in it), OUTH (the heredoc it prints, if it is just "cat <<EOF")
-# and WHERE ("$(top)" or "$(pwd)" if it only prints that directory).
-function list(term, piped,    f, t, p, cwd, at) {
-    at = LN; f = new_frame(piped)
+# WHERE ("$(top)" or "$(pwd)" if it only prints that directory), OUTTEXT
+# (what echo and printf in it print; OUTALL: and nothing else ran), STDINSH
+# (a shell in it reads stdin) and H0 (the number of its first heredoc).
+function list(term, piped,    f, t, p, cwd, at, h0, inpar) {
+    at = LN; h0 = NH + 1; f = new_frame(piped)
+    inpar = INPAR; INPAR = 0
     while ((t = tok()) != "") {
         if (!(t in SPEC)) { ap(f, t); continue }
         if (t == " " || t == "\t") { endword(f); continue }
@@ -719,16 +830,21 @@ function list(term, piped,    f, t, p, cwd, at) {
             endcmd(f); OP[f] = 1
         } else if (t == "&") {
             endword(f)
-            if (p == ">") { tok(); if (peek() == ">") tok(); RD[f] = ">" }
+            if (p == ">") { tok(); if (peek() == ">") tok(); RD[f] = ">"; SO[f] = 1 }
             else if (p == "&") { tok(); endpipe(f, 0); OP[f] = 1 }
             else endpipe(f, 1)
         } else if (t == ">") {
-            if (p == "(") { tok(); list(")", PF[f]); ap(f, ">()"); continue }
+            if (p == "(") {
+                tok(); list(")", PF[f]); own_heredocs(H0)
+                if (STDINSH) OS[f] = 1
+                ap(f, ">()"); continue
+            }
+            if (!IW[f] || QF[f] || WB[f] !~ /^([02-9]|[1-9][0-9]+|[{].*[}])$/) SO[f] = 1
             before_redirect(f)
             if (p == ">" || p == "|" || p == "&") tok()
             RD[f] = ">"
         } else if (t == "<") {
-            if (p == "(") { tok(); list(")", 0); ap(f, FETCHED ? "<(curl)" : "<()"); continue }
+            if (p == "(") { tok(); ap(f, process_input()); continue }
             before_redirect(f)
             RD[f] = "<"
             if (p == ">" || p == "&") tok()
@@ -761,6 +877,8 @@ function list(term, piped,    f, t, p, cwd, at) {
             list(")", p)
             CWD = cwd
             CNT[f]++; OP[f] = 0; SF[f] = FETCHED; WH[f] = ""
+            if (STDINSH) SI[f] = 1
+            group_output(f, OUTTEXT, H0)
         } else if (t == ")") {
             endword(f)
             if (PAT[f]) { PAT[f] = 0; N[f] = 0; continue }
@@ -777,6 +895,9 @@ function list(term, piped,    f, t, p, cwd, at) {
     FETCHED = LF[f]
     OUTH = (CNT[f] == 1 && HO[f] && HREAD[HO[f]]) ? HO[f] : 0
     WHERE = CNT[f] == 1 ? WH[f] : ""
+    OUTTEXT = GT[f]; sub(/\n+$/, "", OUTTEXT)
+    OUTALL = OUTTEXT != "" && GTN[f] == CNT[f]
+    STDINSH = SI[f]; H0 = h0; INPAR = inpar
     NF_--
 }
 
@@ -856,7 +977,24 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
             if (i > e) { if (b == "sudo" && OPTS ~ / (-[a-zA-Z]*[si]|--shell|--login) /) SHELL = 1; return }
             continue
         }
-        if (ty == "xargs") { cmd(f, skip(b, f, i + 1, e), e, 0); SHELL = 0; return }
+        if (ty == "xargs") {
+            NAME = ""
+            cmd(f, skip(b, f, i + 1, e), e, 0); SHELL = 0
+            if (PV[f] && (NAME in TYPE) && TYPE[NAME] == "rm") hit("Destructive rm command targeting root, home, or a system directory")
+            return
+        }
+        if (ty == "ls") {
+            for (j = i + 1; j <= e && A[f, j] ~ /^-/; j++) ;
+            VOUT = j > e && vital(CWD)
+            return
+        }
+        if (ty == "tmux") {
+            # new-session and the like run a command, send-keys types one.
+            i = skip(b, f, i + 1, e)
+            if (i > e || A[f, i] !~ /^(new(-session|-window|w)?|split-window|splitw|respawn-(pane|window)|send(-keys)?)$/) return
+            enqueue(join(f, skip("tmux new", f, i + 1, e), e), "sh")
+            return
+        }
         if (ty == "join") {
             # watch, parallel: the words are joined and run by a shell.
             i = skip(b, f, i + 1, e)
@@ -881,7 +1019,7 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
             if (j > e || !((b, A[f, j]) in RUNNER)) return
             k = RUNNER[b, A[f, j]]
             for (w = j + 1; w <= e; w++) if (A[f, w] == "--") break
-            if (b == "mise" && run_option(f, j + 1, w <= e ? w : e, "^(-c|--command)$")) return
+            if ((b == "mise" || b == "npm") && run_option(f, j + 1, w <= e ? w : e, "^(-c|--command|--call)$")) return
             if (w <= e) i = w + 1
             else if (k == "--") return
             else i = skip(b, f, j + 1, e) + k
@@ -931,6 +1069,7 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
         if (ty == "source") {
             i++
             if (index(A[f, i], "<(curl)") == 1 && i <= e) remote()
+            if (i <= e) run_input(A[f, i])
             if (i <= e && A[f, i] == "/dev/stdin") SHELL = 1
             return
         }
@@ -938,6 +1077,11 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
         if (ty == "trap") {
             if (i < e && A[f, i + 1] == "--") i++
             if (i < e && A[f, i + 1] !~ /^-/) enqueue(A[f, i + 1], "sh")
+            return
+        }
+        if (ty == "printf") {
+            if (A[f, i + 1] == "--") i++
+            if (i < e && A[f, i + 1] != "-v") TEXT = format_text(f, i + 1, e)
             return
         }
         if (ty == "echo") {
@@ -970,6 +1114,25 @@ function cmd(f, i, e, top,    x, b, ty, j, k, w) {
         return
     }
 }
+# What printf prints: words i+1..e in the format in word i, which is used
+# again while words are left.
+function format_text(f, i, e,    fmt, s, out, c, used) {
+    fmt = A[f, i]; gsub(/\\n/, "\n", fmt)
+    do {
+        used = 0; s = fmt
+        while (match(s, /%[-+ #0-9.*]*[A-Za-z%]/)) {
+            c = substr(s, RSTART + RLENGTH - 1, 1)
+            out = out substr(s, 1, RSTART - 1)
+            if (c == "%") out = out "%"
+            else if (i < e) { out = out A[f, ++i]; used = 1 }
+            s = substr(s, RSTART + RLENGTH)
+        }
+        out = out s
+    } while (i < e && used && length(out) < 100000)
+    return out
+}
+# Runs what <( ) prints, for the shell that got it as a file.
+function run_input(w) { if (w ~ /^<\([0-9]+\)$/) enqueue(PT[substr(w, 3) + 0], "sh") }
 # env -S "cmd args" rest: the string and the remaining words.
 function split_string(f, i, e,    j, s) {
     for (j = i - 1; j > 0; j--) {
@@ -1008,11 +1171,12 @@ function check_shell(f, i, e,    c, s, x) {
     if (c) { if (i <= e) { enqueue(A[f, i], "sh"); SHELL = reads_stdin(A[f, i]) }; return }
     if (s || i > e || A[f, i] == "-" || A[f, i] == "/dev/stdin") { SHELL = 1; return }
     if (index(A[f, i], "<(curl)") == 1) remote()
+    run_input(A[f, i])
 }
 # find START... TESTS -exec CMD {} or -delete. With no test that narrows
 # the choice, {} is everything below the start: judged like the start.
-function check_find(f, i, e,    j, k, w, x, s, first, last, all, found, lit) {
-    while (i <= e && A[f, i] ~ /^-([HLPEXdsx]+|O[0-9])$/) i++
+function check_find(f, i, e,    j, k, w, x, s, first, last, all, found, lit, acts) {
+    while (i <= e && A[f, i] ~ /^-([HLPEXdsx]+|O[0-9]|-)$/) i++
     first = i
     while (i <= e && A[f, i] !~ /^([-(!]|$)/) i++
     last = i - 1; all = 1
@@ -1031,15 +1195,22 @@ function check_find(f, i, e,    j, k, w, x, s, first, last, all, found, lit) {
                     A[f, w] = "{}"; AL[f, w] = lit
                 }
             }
-            j = k
+            j = k; acts = 1
         } else if (x == "-delete" && all) {
+            acts = 1
             for (s = first; s <= last || s == first; s++)
-                if (vital(bare(canon(last < first ? "." : A[f, s], AL[f, s] && last >= first))))
+                if (start_vital(f, s, last))
                     hit("Destructive find -delete targeting root, home, or a system directory")
         } else if (x == "-maxdepth" || x == "-mindepth" || (x == "-type" && A[f, j + 1] ~ /^[fd]$/)) j++
         else if (x ~ /^-i?(name|path)$/ && A[f, j + 1] ~ /^[*]+$/) j++
         else if (x !~ /^(-(mount|xdev|depth|d|print|print0|ls|follow|noleaf|a|and|delete)|[()])$/) all = 0
     }
+    # Printed names: for find ~ | xargs rm.
+    if (all && !acts) for (s = first; s <= last || s == first; s++) if (start_vital(f, s, last)) VOUT = 1
+}
+# Is start directory s of a find a vital one? Without any, it is ".".
+function start_vital(f, s, last) {
+    return s > last ? vital(bare(canon(".", 0))) : vital(bare(canon(A[f, s], AL[f, s])))
 }
 function check_mkfs(f, i, e,    x) {
     for (; i <= e; i++) {
@@ -1090,7 +1261,9 @@ function canon(v, lit,    c, n, i, out, k, u) {
     for (i = 1; i <= k; i++) out = out "/" c[i]
     return out == "" ? "/" : out
 }
+# An unknown path ("") is not a vital one.
 function vital(p) {
+    if (p == "") return 0
     return p == "/" || p in SYSTEM || index(HOME "/", p "/") == 1
 }
 # p without trailing parts that are only wildcards: *, .*, ??*, .[!.]*,
@@ -1132,7 +1305,7 @@ function check_rm(f, i, e,    p, k, opts) {
         BN = 0; braces(A[f, i])
         for (k = 1; k <= BN; k++) {
             p = canon(BR[k], AL[f, i])
-            if (p != "" && vital(bare(p))) hit("Destructive rm command targeting root, home, or a system directory")
+            if (vital(bare(p))) hit("Destructive rm command targeting root, home, or a system directory")
         }
     }
 }
@@ -1250,6 +1423,8 @@ BEGIN {
 
     types("wrap", "sudo doas env command builtin exec nohup time gtime nice ionice timeout gtimeout")
     types("wrap", "stdbuf setsid chroot caffeinate arch strace unbuffer chronic busybox")
+    types("wrap", "noglob nocorrect systemd-run screen")
+    types("tmux", "tmux"); types("ls", "ls gls")
     types("xargs", "xargs gxargs")
     types("join", "watch parallel")
     types("optc", "su runuser script flock nix-shell")
@@ -1261,7 +1436,7 @@ BEGIN {
     types("ssh", "ssh autossh")
     types("shell", "sh bash zsh dash ksh mksh ash fish csh tcsh $SHELL ${SHELL} $BASH")
     types("source", "source .")
-    types("eval", "eval"); types("trap", "trap"); types("echo", "echo printf")
+    types("eval", "eval"); types("trap", "trap"); types("echo", "echo"); types("printf", "printf")
     types("fetch", "curl wget"); types("pwd", "pwd")
     types("git", "git"); types("rm", "rm grm"); types("chmod", "chmod gchmod")
     types("cd", "cd pushd popd")
@@ -1286,6 +1461,10 @@ BEGIN {
     OA["ionice"] = " -c -n -p --class --classdata "
     OA["timeout"] = " -s -k --signal --kill-after "; OA["gtimeout"] = OA["timeout"]
     OA["stdbuf"] = " -i -o -e --input --output --error "
+    OA["systemd-run"] = " -p -u -H -M -E --property --unit --uid --gid --slice --working-directory --setenv --description --host --machine --nice --on-active --on-boot --on-calendar --service-type "
+    OA["screen"] = " -S -c -e -h -p -s -t -T "
+    OA["tmux"] = " -c -f -L -S -T "
+    OA["tmux new"] = " -c -e -F -f -l -n -p -s -t -x -y -N "
     OA["caffeinate"] = " -t -w "
     OA["strace"] = " -e -o -p -s -u -P "
     OA["xargs"] = " -I -n -L -P -s -E -d -a -J -R -S --max-args --max-procs --max-lines --max-chars --delimiter --arg-file "
@@ -1327,7 +1506,7 @@ function self_test(    s, n, i, want) {
     s = s "[[ a ]]&&unset PATH\n([[ a =~ (b|c) ]])\nunset PATH\nb=\"${a//\047\"\047/}\"\nunset PATH\n"
     s = s "b=`a # it\047s`;unset PATH\nfor ((;;)) do unset PATH; done\n"
     s = s "chmod u+x,a+rwx b\nrm -rf /tmp/../\na\n"
-    PROBE = 1; HITS = ""; OPENL = 0
+    PROBE = 1; HITS = ""; OPENL = 0; DIALECT = 1
     NL = split(s, L, "\n")
     parse("sh", "")
     for (i = 1; i <= 19; i++) want = want "PATH destruction/"
@@ -1335,13 +1514,14 @@ function self_test(    s, n, i, want) {
     n = (HITS == want && LN > NL && !OPENL)
     PROBE = 0; HITS = ""; NL = 0; NQ = 0
     split("", L); split("", FN)
+    AMBIG = 0; NCH = 0
     return n
 }
 # CR: a CRLF line end is a line end.
 { sub(/\r$/, ""); gsub(/\001/, ""); L[++NL] = $0 }
 function parse(mode, cwd) {
     LN = 1; LOADED = 0; TOFF = 0; LTOP = NL; NF_ = 0; HNEXT = NH + 1
-    CWD = cwd; ATLINE = 0; NOARITH = 0; AWAY = 0
+    CWD = cwd; ATLINE = 0; NOARITH = 0; AWAY = 0; INPAR = 0
     if (mode == "text") expansions(); else list("", 0)
 }
 END {
@@ -1357,18 +1537,51 @@ END {
     }
     print "ok"
 }
-function finish(mode, cwd) {
+# Judges the text in L. Quotes that the shells read differently (AMBIG, see
+# inner_quote) are read in each way, and a dangerous command in any reading
+# counts, but only what the shell with that reading would run: everything
+# if the text is closed in it, else the lines before the unclosed part.
+function finish(mode, cwd,    i, n, from, closed, held, maybe, first) {
     CRUDE = (mode == "crude")
     SUFFIX = (CRUDE || mode == "line") ? " (unclosed quote or group in the command, so each line was judged on its own)" : ""
-    OPENL = 0
-    parse(mode, cwd)
-    if (LN <= NL) { print "broken stopped at line " LN " of " NL; exit 0 }
-    if (OPENL && !CRUDE) rescan(mode, OPENL)
+    if (mode == "inner") SUFFIX = " (a line inside ${ }, judged on its own)"
+    split("", MARKED)
+    for (DIALECT = 1; DIALECT <= 3; DIALECT++) {
+        OPENL = 0; AMBIG = 0; HELD = ""; NCH = 0; first = NQ + 1
+        split("", INNER)
+        parse(mode, cwd)
+        if (LN <= NL) { print "broken stopped at line " LN " of " NL; exit 0 }
+        while (NCH) { L[CHANGED[NCH]] = CHANGEDTO[NCH]; NCH-- }
+        if (HELD != "" && (!OPENL || HELDL < OPENL)) { print "block " HELD; exit 0 }
+        if (OPENL) {
+            if (!from || OPENL < from) from = OPENL
+            if (HELD != "" && held == "") held = HELD
+            # What the unclosed part would run: set aside.
+            n = first - 1
+            for (i = first; i <= NQ; i++) {
+                if (QL[i] < OPENL) { QT[++n] = QT[i]; QM[n] = QM[i]; QC[n] = QC[i]; QL[n] = QL[i]; continue }
+                delete QUEUED[QT[i], QM[i], QC[i]]
+                MT[++maybe] = QT[i]; MM[maybe] = QM[i]; MC[maybe] = QC[i]
+            }
+            NQ = n
+        } else {
+            closed = 1
+            for (i in INNER) MARKED[i] = 1
+        }
+        if (!AMBIG) break
+    }
+    AMBIG = 0
+    if (!closed) {
+        if (held != "") { print "block " held; exit 0 }
+        for (i = 1; i <= maybe; i++) enqueue_at(MT[i], MM[i], MC[i])
+        if (!CRUDE) rescan(mode, from)
+    }
+    if (mode == "sh" || mode == "text") for (i in MARKED) enqueue_at(L[i], "inner", "")
 }
 # The safety net: see the header. Lines first as they are; a line that is
 # itself unclosed again without quotes, with every bracket as a separator.
 function rescan(mode, from,    i, s) {
-    if (mode == "line") {
+    if (mode == "line" || mode == "inner") {
         s = L[1]
         gsub(/\$\{HOME\}/, "$HOME", s)
         gsub(/["\047\\]/, "", s)

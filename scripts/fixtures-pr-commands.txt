@@ -329,3 +329,53 @@ x=${y:-{a}; gh pr create --title "fix: it" --body "x"
 x=`echo don't`; gh pr create --title "Bad" --body "x"
 === 0 good title after an apostrophe in backticks
 x=`echo don't`; gh pr create --title "fix: it" --body "x"
+=== 2 review 3: "'${x:-'none'}'" before a bad title
+echo "name='${x:-'none'}'"
+gh pr create --title "Bad" --body ok
+echo "{\"a\":1}"
+=== 2 review 3: "'${x%'}'" before a bad title
+echo "'${x%'}'"
+gh pr create --title "Bad" --body ok
+echo "}"
+=== 2 review 3: "${x:-it's}" before a bad title
+echo "${x:-it's}"
+gh pr create --title "Bad" --body ok
+echo "'}"
+=== 0 review 3: the same with a good title
+echo "name='${x:-'none'}' ${x:-it's}"
+gh pr create --title "feat: add x" --body ok
+echo "{\"a\":1}"
+=== 2 review 3: after a for (( )) loop
+for ((i=0;i<3;i++)); do sleep 1; done
+gh pr create --title "Bad" --body ok
+=== 0 review 3: a word in a for (( )) loop is no PR text
+for ((i=0;i<3;i++)); do echo "robust"; done
+gh pr create --title "feat: add x" --body ok
+=== 2 review 3: in a for (( )) loop
+for (( i = 0; i < 3; i++ )) do gh pr create --title "Bad" --body ok; done
+=== 2 review 3: after time { }
+time { echo a; }; time -p (echo a)
+gh pr create --title "Bad" --body ok
+=== 0 review 3: time -p and a word that is no PR text
+time -p (echo robust); time { echo robust; }
+gh pr create --title "feat: add x" --body ok
+=== 2 review 3: after a heredoc that ends at "E$x"
+cat <<"E$x"
+text
+E$x
+gh pr create --title "Bad" --body ok
+=== 0 review 3: a heredoc that ends at "E$x"
+cat <<"E$x" >notes
+robust
+E$x
+gh pr create --title "feat: add x" --body ok
+=== 0 review 3: heredoc delimiters with escapes
+cat <<\E\$ >notes; cat <<'a b' >notes
+robust
+E$
+robust
+a b
+gh pr create --title "feat: add x" --body ok
+=== 2 review 3: (( )) with a quote
+(( x == ')' )); echo $(( (1 + 2) * 3 ))
+gh pr create --title "Bad" --body ok

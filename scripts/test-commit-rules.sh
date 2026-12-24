@@ -111,6 +111,12 @@ check 0 "docs: mark finished steps with ✓"
 check 0 "chore(deps): bump enhanced-resolve from 5.17.0 to 5.18.0"
 check 0 "chore(deps): bump polished from 4.1.0 to 4.2.0"
 check 0 "fix: refined types in zod"
+check 0 "chore(deps): bump gpt-tokenizer from 2.1.0 to 2.2.0"
+check 0 "chore(deps): bump gpt-3-encoder from 1.1.3 to 1.1.4"
+check 0 "chore(deps): update dependency gpt-tokenizer to v3"
+check 0 "chore(deps): bump chatgpt from 5.0.0 to 5.1.0"
+check 0 "chore: bump claude from 1.0.0 to 1.1.0"
+check 0 "chore(deps): bump OpenAI from 2.0.0 to 2.1.0"
 
 echo ""
 echo "=== rejected everywhere ==="
@@ -131,6 +137,10 @@ check 1 "docs: by **Claude**"
 check 1 "docs: see [Claude](https://claude.ai)"
 check 1 "feat: switch to openai"
 check 1 "feat: use GPT-4 for summaries"
+check 1 "feat: update GPT-4 to GPT-4.1"
+check 1 "feat: bump gpt-4 to gpt-4.1"
+check 1 "feat: update Claude to version 5"
+check 1 "docs: update the ChatGPT guide"
 check 1 "feat drop the colon"
 check 1 "Merge branch 'x' into y"
 check 1 "Merge pull request #1 from a/b"
@@ -425,6 +435,27 @@ else
     pass "emoji are found when python3 does not run"
 fi
 
+# A long line full of names is judged in pieces: every part of it counts.
+# --text-file <expected exit> <label> <text>
+long_line() {
+    local rc=0 start="$SECONDS"
+    printf '%s\n' "$3" >"$WORKDIR/long"
+    bash "$REPO/.cpf/runtime/commit-check.sh" --text-file "$WORKDIR/long" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq "$1" && $((SECONDS - start)) -le 10 ]]; then
+        pass "$2"
+    else
+        fail "$2 (exit $rc, $((SECONDS - start)) s)"
+    fi
+}
+# shellcheck disable=SC2016  # Markdown code spans
+FILL="$(yes 'set openai_key and x-claude-y in `a claude b`, Claude Code and polished-x.' | head -n 4000 | tr '\n' ' ' || true)"
+long_line 0 "300 KB of names in one line pass" "$FILL"
+long_line 0 "760 KB of short names in one line pass in time" \
+    "$(yes 'a_gpt b_claude c_robust' | head -n 33000 | tr '\n' ' ' || true)"
+long_line 1 "a brand at the end of them is found" "$FILL ask ChatGPT"
+long_line 1 "a brand in the middle is found" "${FILL:0:150000} ask Claude now $FILL"
+long_line 1 "an adjective before them is found" "a robust thing $FILL"
+
 echo ""
 echo "=== the message git will store: hook and CI agree ==="
 CM="$WORKDIR/cm"
@@ -649,6 +680,28 @@ merge_case() {
 merge_case 0 "a merge with git's subject passes the hook and CI" --no-edit
 merge_case 0 "a merge with a conventional subject passes the hook and CI" -m "chore: sync with side"
 merge_case 1 "a merge with another subject fails in the hook and in CI" -m "Synced everything"
+# git commit --amend on a merge: the verdict of --range.
+amend_case() {
+    local want="$1" label="$2" hook=0 ci=0
+    shift 2
+    git -C "$MR" switch -q -C try "$MR_BASE"
+    (cd "$MR" && git merge -q --no-ff --no-verify --no-edit side2) >/dev/null 2>&1
+    (cd "$MR" && git commit -q --allow-empty --amend "$@") >/dev/null 2>&1 || hook=1
+    (cd "$MR" && git commit -q --allow-empty --amend --no-verify "$@") >/dev/null 2>&1
+    (cd "$MR" && bash .cpf/runtime/commit-check.sh --range "$MR_BASE..HEAD") >/dev/null 2>&1 || ci=1
+    if [[ "$hook $ci" == "$want $want" ]]; then pass "$label"; else fail "$label: hook $hook, CI $ci, expected $want"; fi
+}
+amend_case 0 "an amended merge passes the hook and CI" --no-edit
+amend_case 0 "an amended merge with a body passes the hook and CI" -m "Merge branch 'side2' into try" -m "I have resolved it"
+amend_case 1 "a merge amended to another subject fails in the hook and in CI" -m "Synced everything"
+# A commit after the merge is no merge, whatever HEAD is.
+git -C "$MR" switch -q -C try "$MR_BASE"
+(cd "$MR" && git merge -q --no-ff --no-verify --no-edit side2) >/dev/null 2>&1
+if (cd "$MR" && git commit -q --allow-empty -m "Merge my things") >/dev/null 2>&1; then
+    fail "a commit on top of a merge used its exemption"
+else
+    pass "a commit 'Merge ...' on top of a merge is still checked"
+fi
 rm -rf "$MR"
 
 echo ""

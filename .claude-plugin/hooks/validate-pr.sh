@@ -49,15 +49,29 @@ INPUT="$(cat)" || {
 }
 [[ "$INPUT" == *gh* && "$INPUT" == *pr* ]] || exit 0
 
+# has <extended regex> <text>. grep says "no" and "I do not work" with the
+# same exit code (a broken one can exit 1), so a "no" counts only when it
+# still finds what is there.
+has() {
+    if LC_ALL=C grep -qE -- "$1" <<<"$2"; then return 0; fi
+    if [[ "$(LC_ALL=C grep -E 'b+c$' <<<'abbc' || true)" != abbc ]]; then
+        echo "cpf: validate-pr: grep does not work; blocking" >&2 || true
+        exit 2
+    fi
+    return 1
+}
+
 # A cheap look at the raw JSON, so that the usual command costs nothing
 # more: quotes, backslashes and escaped newlines read as spaces, then gh,
 # pr and the verb, each followed by options.
 FLAT="$(LC_ALL=C sed -e 's/\\u[0-9a-fA-F]\{4\}/ /g' -e 's/\\[nrt]/ /g' <<<"$INPUT" \
     | LC_ALL=C tr '\n\042\047\134' '    ')"
 OPTS='(-[^ ]+ +([^ -][^ ]* +)?)*'
-if ! LC_ALL=C grep -qE "(^|[^[:alnum:]_-])gh +${OPTS}pr +${OPTS}(create|new|edit)([^[:alnum:]_-]|\$)" <<<"$FLAT"; then
-    exit 0
+if [[ -z "$FLAT" ]]; then
+    echo "cpf: validate-pr: the hook input could not be read; blocking" >&2 || true
+    exit 2
 fi
+has "(^|[^[:alnum:]_-])gh +${OPTS}pr +${OPTS}(create|new|edit)([^[:alnum:]_-]|\$)" "$FLAT" || exit 0
 
 HOOK_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=_runtime.sh
@@ -98,7 +112,7 @@ if [[ -z "$NOTE" && -s "$WORK/notes" ]]; then
     NOTE="$(LC_ALL=C sed 's/^cpf: //' "$WORK/notes")"
 fi
 
-PROJECT_ROOT="$(cpf_hook_project_root)"
+PROJECT_ROOT="$(cpf_hook_project_root "$PWD" session)"
 CHECK="$(cpf_runtime_dir "$PROJECT_ROOT")/commit-check.sh"
 if [[ ! -f "$CHECK" ]]; then
     echo "cpf: commit-check.sh not found at $CHECK; blocking" \

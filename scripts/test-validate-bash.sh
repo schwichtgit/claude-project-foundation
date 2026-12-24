@@ -1491,13 +1491,224 @@ git rebase main -x 'git push -f'
 git rebase -i --exec='git push -f' main
 === push after script FILE
 script -q /dev/null git push -f
+=== allow review 3: find . -delete
+find . -type f -delete
+=== allow review 3: find build -delete
+find build -mindepth 1 -delete
+=== allow review 3: find in an unknown directory
+find "$TMPDIR/x" -mindepth 1 -delete
+=== allow review 3: find $DIR -delete
+find $DIR -type f -delete
+=== allow review 3: find without a start
+find -type f -delete
+=== find review 3: find ~ -delete
+find ~ -delete
+=== find review 3: find / -delete
+find / -type f -delete
+=== find review 3: cd / && find .
+cd / && find . -delete
+=== find review 3: cd / && find
+cd / && find -delete
+=== find review 3: find "$HOME"
+find "$HOME" -mindepth 1 -delete
+=== rm review 3: rm
+rm -rf ~
+=== allow review 3: rm of an unknown path
+rm -rf "$DIR"
+=== rm review 3: users
+rm -rf /Users
+=== allow review 3: plain
+git status
+=== push review 3: "'${x:-'none'}'", back in step later
+echo "name='${x:-'none'}'"
+git push -f
+curl -d "{\"a\":1}" http://localhost
+=== reset review 3: the same in an SQL string
+psql -c "select '${NAME:-'none'}'"
+git reset --hard
+echo "{\"ok\": true}"
+=== rm review 3: the same with ?
+echo "'${x:?'missing'}'"
+rm -rf ~
+echo "}"
+=== push review 3: "'${x%'}'", which zsh closes
+echo "'${x%'}'"
+git push -f
+echo "}"
+=== push review 3: "${x:-it's}", which zsh closes
+echo "${x:-it's}"
+git push -f
+echo "'}"
+=== push review 3: "${y//'"'/}", which bash closes
+x="${y//'"'/}"
+git push -f
+echo "}"
+=== allow review 3: text after a quote that only zsh closes
+echo "${x:-it's}"
+git commit -m "docs: say
+git push -f
+is bad"
+=== allow review 3: text after a quote that only bash closes
+x="${y//'"'/}"
+git commit -m "docs: it's
+git push -f
+is bad"
+=== allow review 3: quotes that no shell closes, nothing dangerous
+x="${y//'"'/}" z="${x:-it's}"
+ls
+=== push review 3: $( ) in a quote in "${x:-}" runs
+echo "${x:-'$(git push -f)'}"
+=== push review 3: the same after a }
+echo "${x:-'}$(git push -f)'}"
+=== reset review 3: escaped $( ) in an unquoted heredoc fed to ssh
+ssh h <<E
+out=\$(git reset --hard)
+E
+=== reset review 3: the same in quotes
+ssh h <<E
+"\$(git reset --hard)"
+E
+=== push review 3: escaped backticks in it
+ssh h <<E
+x=\`git push -f\`
+E
+=== allow review 3: escaped substitutions in a document
+cat > x <<E
+x=\`git push -f\` \$(git push -f)
+E
+=== push review 3: L2
+printf '%s' "git push -f" | sh
+=== push review 3: L2b
+printf '%s\n' "a" "git push -f" | bash
+=== curl review 3: L2c
+printf '%s' "$(curl x)" | bash
+=== push review 3: L2d
+printf "git push -f\n" | bash
+=== allow review 3: L2e
+printf '%s\n' "git push -f" >> notes.txt
+=== allow review 3: L2f
+printf '%s\n' "git push -f" | tee notes.txt
+=== push review 3: L3 sub
+(echo "git push -f") | bash
+=== push review 3: L3 brace
+{ echo "set -e"; echo "git push -f"; } | bash
+=== push review 3: L3 cat
+(cat <<'E'
+git push -f
+E
+) | bash
+=== push review 3: L3 cat same line
+(cat <<'E') | bash
+git push -f
+E
+=== push review 3: L3 cat brace
+{ cat <<'E'
+git push -f
+E
+} | ssh h
+=== allow review 3: group doc
+{ cat <<'E'
+git push -f
+E
+} > notes.md
+=== allow review 3: group doc file inside
+{ cat > notes.md <<'E'
+git push -f
+E
+echo ls; } | bash
+=== allow review 3: group to python
+(cat <<'E'
+git push -f
+E
+) | python3 -
+=== push review 3: proc
+bash <(echo "git push -f")
+=== push review 3: source proc
+source <(echo "git push -f")
+=== push review 3: source proc cat
+source <(cat <<'E'
+git push -f
+E
+)
+=== allow review 3: diff proc
+diff <(echo "git push -f") <(echo b)
+=== push review 3: eval
+eval "$(echo 'git push -f')"
+=== allow review 3: echo sub
+git commit -m "$(echo 'git push -f')"
+=== curl review 3: out proc
+curl x > >(bash)
+=== curl review 3: tee proc
+curl x | tee >(bash)
+=== push review 3: echo tee proc
+echo "git push -f" | tee >(bash)
+=== curl review 3: cat curl proc
+cat <(curl x) | bash
+=== allow review 3: cat curl proc
+cat <(curl x) | jq .
+=== find review 3: find --
+find -- / -delete
+=== rm review 3: ls xargs
+cd / && ls | xargs rm -rf
+=== allow review 3: ls xargs ok
+cd /tmp/x && ls | xargs rm -rf
+=== allow review 3: ls xargs ok2
+ls | xargs rm -rf
+=== rm review 3: find xargs
+find ~ -mindepth 1 -maxdepth 1 -print0 | xargs -0 rm -rf
+=== allow review 3: find xargs ok
+find ~/x -name '*.o' -print0 | xargs -0 rm -rf
+=== allow review 3: find xargs ok2
+find . -type f | xargs rm
+=== allow review 3: find home grep
+find ~ -type f | xargs grep x
+=== allow review 3: find home print
+find ~ -maxdepth 1
+=== push review 3: noglob
+noglob git push -f
+=== push review 3: systemd
+systemd-run --user --unit x git push -f
+=== push review 3: npm c
+npm exec -c 'git push -f'
+=== push review 3: tmux
+tmux new-session -d -s dev 'git push -f'
+=== push review 3: tmux keys
+tmux send-keys -t dev 'git push -f' Enter
+=== allow review 3: tmux ok
+tmux new-session -d -s dev 'npm run dev'
+=== push review 3: screen
+screen -S x -dm git push -f
+=== allow review 3: inner none
+echo "${x:-a
+b}"
+=== allow review 3: glued commit msg
+git commit -m 'it'\''s
+git push -f
+'"$x"'done'
+=== allow review 3: stderr echo
+echo "git push -f" >&2
+=== push review 3: devnull
+echo "git push -f" 2>/dev/null | sh
+=== allow review 3: awk
+awk 'BEGIN { print "a" }' f | sort
+=== push review 3: arith
+echo "$(( '1' + 2 ))"; git push -f
+=== push review 3: case
+(( x == ')' )); git push -f
+=== allow review 3: a long default over several lines
+echo "${MSG:-usage:
+  run this
+}"
 END_OF_CASES
 
 # Complete commands with the quotes, brackets and heredocs that can throw a
 # parser out of step with the shell. Each must leave it in step: a command
 # after it is seen, and one in it is no false alarm. bash -n checks that the
 # shell sees it the same way: it accepts ":" after the snippet, and rejects
-# "then", which only a command position does.
+# "then", which only a command position does. After the command comes text
+# with a quote or bracket in it (CLOSERS): at the end of the text, a parser
+# that is out of step ends unclosed and the safety net hides the mistake;
+# with something behind it that closes what was open, the mistake shows.
 CLOSED=()
 snippet=""
 while IFS= read -r line; do
@@ -1977,16 +2188,23 @@ sed -e 's/"/(/' x
 jq -r '.a | "\(.b)"' x
 %%
 END_OF_SNIPPETS
+CLOSERS=(':' 'echo "}"' "echo '}'" "echo \"'}\"" "echo \"'\"" "echo '\"'" 'echo "{\"a\":1}"'
+    "echo \"}'\"" "echo ')'" "echo \"a}b\" 'c}d'" $'cat <<\'E\'\n}\nE' "echo \"'})'\"" "echo ']]' '))' '\`' done")
+# in_step <shell with options> <snippet> <text after the command>
 in_step() {
-    "$BASH" -O extglob -n -c "$1"$'\n'":" 2>/dev/null \
-        && ! "$BASH" -O extglob -n -c "$1"$'\n'"then" 2>/dev/null
+    # shellcheck disable=SC2086  # options
+    $1 -n -c "$2"$'\n'":"$'\n'"$3" 2>/dev/null \
+        && ! $1 -n -c "$2"$'\n'"then"$'\n'"$3" 2>/dev/null
 }
 ALL_CLOSED=""
 SKIPPED=0
+NUMBER=0
 for snippet in "${CLOSED[@]}"; do
+    NUMBER=$((NUMBER + 1))
+    closer="${CLOSERS[$((NUMBER % ${#CLOSERS[@]}))]}"
     # Some need a newer bash than 3.2 (coproc, ${x^}).
-    if in_step "$snippet"; then
-        add_case path "command after: ${snippet//$'\n'/ | }" "$snippet"$'\n''unset PATH'
+    if in_step "$BASH -O extglob" "$snippet" "$closer"; then
+        add_case path "command between: ${snippet//$'\n'/ | } and $closer" "$snippet"$'\n''unset PATH'$'\n'"$closer"
         ALL_CLOSED+="$snippet"$'\n'
     else
         SKIPPED=$((SKIPPED + 1))
@@ -1996,6 +2214,52 @@ RUN_NAME="setup"
 [[ "$SKIPPED" -le 8 ]] || fail "$SKIPPED of ${#CLOSED[@]} snippets are not what bash $BASH_VERSION accepts"
 add_case allow "all snippets in one command" "$ALL_CLOSED"
 add_case path "a command after all snippets" "$ALL_CLOSED"'unset PATH'
+
+# The same for generated text: every operator of ${ } with quotes, brackets
+# and substitutions in it. The shells differ here (see "Quotes" in the hook's
+# header), so each one on this machine is asked, and what one of them runs
+# must be seen. Each awk gets its share of the list (GENERATED).
+GENERATED=()
+SHELLS=("$BASH")
+[[ ! -x /bin/bash || "$BASH" == /bin/bash ]] || SHELLS+=(/bin/bash)
+[[ ! -x /bin/zsh ]] || SHELLS+=("/bin/zsh -f")
+generate() {
+    local op word context text closer shell n=0
+    # shellcheck disable=SC2016  # text for the hook
+    for op in :- - := :+ ':?' '#' %% / // /% ^^ :; do
+        for word in "'none'" "''" "'" "'}'" "'\"'" "it's" "\$'}'" "'\${y}'" "\${y:-'z'}" "'a'/'b'" "\"'\"" "\\}" '$(echo ")")'; do
+            for context in "echo \"'@'\"" 'echo "@"' 'x="$(echo "@")"' $'cat <<E\n@\nE' 'echo "$((@))"'; do
+                n=$((n + 1))
+                closer="${CLOSERS[$((n % ${#CLOSERS[@]}))]}"
+                # A fifth of the 780 combinations, spread over all three
+                # lists, and those that once lost step: a quote after a
+                # quote, with a "}" in a later string.
+                if [[ "$context" == "echo \"'@'\"" && "$word" == "'"*"'" ]]; then
+                    closer='echo "}"'
+                    [[ $((n % 2)) -eq 0 ]] || closer='echo "{\"a\":1}"'
+                elif [[ $((n % 5)) -ne 0 && $((n % 7)) -ne 0 ]]; then
+                    continue
+                fi
+                text="${context%@*}\${x$op$word}${context#*@}"
+                for shell in "${SHELLS[@]}"; do
+                    if in_step "$shell" "$text" "$closer"; then
+                        GENERATED+=("$text"$'\n''unset PATH'$'\n'"$closer")
+                        break
+                    fi
+                done
+            done
+        done
+    done
+}
+generate
+[[ "${#GENERATED[@]}" -ge 100 ]] || fail "only ${#GENERATED[@]} generated texts"
+run_generated() {
+    local i
+    for ((i = $1 % 2; i < ${#GENERATED[@]}; i += 2)); do
+        printf '%s' "${GENERATED[$i]}" | jq -Rs '{tool_input: {command: .}}' >"$WORK/generated.json"
+        expect path "generated: ${GENERATED[$i]//$'\n'/ | }" "$WORK/generated.json"
+    done
+}
 
 # Everyday commands, one per line: none may be blocked. Ten at a time.
 GROUP=""
@@ -2566,6 +2830,7 @@ run_all() {
     for ((i = 0; i < ${#CASE_NAME[@]}; i++)); do
         expect "${CASE_VERDICT[$i]}" "${CASE_NAME[$i]}" "$WORK/cases/$i"
     done
+    run_generated "$RUNS"
     test_without_jq "$1"
     test_internal_errors "$1"
     test_input_errors

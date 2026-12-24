@@ -8,7 +8,8 @@
 #   cpf_runtime_version_note <project_root>
 #                                    one stderr line when the project's
 #                                    runtime differs from the plugin's
-#   cpf_hook_project_root [dir]      prints the checkout a hook works on
+#   cpf_hook_project_root [dir] [session]
+#                                    prints the project a hook works on
 #   cpf_runtime_file <project_root> <relative path>
 #                                    a runtime file, from the bundled copy
 #                                    when the project's runtime lacks it
@@ -18,67 +19,24 @@
 _CPF_HOOK_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 CPF_BUNDLED_RUNTIME="$_CPF_HOOK_DIR/../scaffold/common/.cpf/runtime"
 
-# The checkout a hook works on: the git toplevel of <dir> (default: the
-# hook's working directory, which is the session's shell directory).
-# CLAUDE_PROJECT_DIR names the checkout the session started in; when the
-# shell is in another worktree of the same repository, that worktree is
-# the one with the changes, so it wins. A directory in an unrelated
-# repository, or outside any repository, falls back to CLAUDE_PROJECT_DIR.
-#
-# CLAUDE_PROJECT_DIR can also be a directory below the toplevel with its
-# own .cpf (a project inside a monorepo). It is the project then, for a
-# <dir> inside it; in another worktree, the same directory there is.
+# The project a hook works on, for a <dir> (default: the hook's working
+# directory, which is the session's shell directory). The rule is
+# cpf_find_project in the checks runtime, always the plugin's copy: a
+# project's own can be older. Pass "session" for what the session works on,
+# nothing for the project that holds a file. When the shell is in another
+# worktree of the same repository, that worktree is the one with the
+# changes, so it wins over CLAUDE_PROJECT_DIR.
 # Callers export the result as CLAUDE_PROJECT_DIR so the policy loader,
 # formatter dispatch and runtime all resolve the same checkout.
 cpf_hook_project_root() {
-    local dir="${1:-$PWD}" top project common_top common_project
-    local top_p project_p project_top dir_p sub=""
-    top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
-    project="${CLAUDE_PROJECT_DIR:-}"
-    if [[ -z "$project" ]]; then
-        printf '%s\n' "${top:-$dir}"
-        return 0
-    fi
-    if [[ -n "$top" ]]; then
-        # Same checkout: keep CLAUDE_PROJECT_DIR's spelling. git prints the
-        # physical path; a project reached through a symlink must keep
-        # matching edited file paths and root-relative exclude globs.
-        top_p="$(cd -P "$top" && pwd -P)"
-        project_p="$(cd -P "$project" 2>/dev/null && pwd -P || true)"
-        if [[ "$project_p" == "$top_p" ]]; then
-            printf '%s\n' "$project"
-            return 0
-        fi
-        # The project's place in its own checkout, when it has a .cpf of
-        # its own. Compared by toplevel, not by path alone: a worktree
-        # under <project>/.claude/worktrees/ is inside the project's path
-        # but is another checkout.
-        if [[ -n "$project_p" && -d "$project_p/.cpf" ]]; then
-            project_top="$(git -C "$project_p" rev-parse --show-toplevel 2>/dev/null || true)"
-            [[ -n "$project_top" ]] && project_top="$(cd -P "$project_top" && pwd -P)"
-            if [[ -n "$project_top" && "$project_p" == "$project_top"/* ]]; then
-                sub="${project_p#"$project_top"/}"
-            fi
-        fi
-        if [[ -n "$sub" ]]; then
-            dir_p="$(cd -P "$dir" 2>/dev/null && pwd -P || true)"
-            if [[ -d "$top_p/$sub/.cpf" && "$dir_p/" == "$top_p/$sub"/* ]]; then
-                if [[ "$project_top" == "$top_p" ]]; then
-                    printf '%s\n' "$project"
-                    return 0
-                fi
-            else
-                sub=""
-            fi
-        fi
-        common_top="$(cd "$top" && cd -P "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P || true)"
-        common_project="$(cd "$project" 2>/dev/null && cd -P "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P || true)"
-        if [[ -n "$common_top" && "$common_top" == "$common_project" ]]; then
-            printf '%s\n' "$top${sub:+/$sub}"
-            return 0
-        fi
-    fi
-    printf '%s\n' "$project"
+    # Without the rule, the session's project: the guards still have to run.
+    (
+        # shellcheck source=../scaffold/common/.cpf/runtime/lib/cpf-tools.sh
+        # shellcheck disable=SC1091
+        source "$CPF_BUNDLED_RUNTIME/lib/cpf-tools.sh" 2>/dev/null \
+            && declare -F cpf_find_project >/dev/null \
+            && cpf_find_project "${1:-$PWD}" "${2:-}"
+    ) || printf '%s\n' "${CLAUDE_PROJECT_DIR:-${1:-$PWD}}"
 }
 
 cpf_runtime_dir() {

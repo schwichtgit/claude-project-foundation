@@ -5,7 +5,8 @@ set -uo pipefail
 # the formatter rc so the severity contract can map it to a hook exit code.
 
 # PostToolUse hook for Write/Edit. Auto-formats the edited file using the
-# shared formatter dispatch.
+# shared formatter dispatch, if it is a file of the project that the checks
+# cover: see _formatter-dispatch.sh.
 #
 # INFRA-019:
 #   - Sources cpf-policy.sh so the dispatch consults per-tool exclude lists
@@ -41,7 +42,7 @@ POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 
 # Policy, excludes and tool pins come from the checkout that holds the
 # edited file, which in a git worktree is not CLAUDE_PROJECT_DIR.
-CLAUDE_PROJECT_DIR="$(cpf_hook_project_root "$(dirname "$FILE_PATH")")"
+CLAUDE_PROJECT_DIR="$(cpf_hook_project_root "$(dirname -- "$FILE_PATH")")"
 export CLAUDE_PROJECT_DIR
 
 # REMOVE AT v0.2.0
