@@ -4,7 +4,7 @@
     "18cf9154b53b2ff297b0c7a9be0c68bc87431359c4a304298e3be174a891138f"
   ],
   ".cpf/runtime/VERSION": [
-    "bd36e67d71d49126eb71aa7a1d083a48506c52b7dc930432dd5162bb63591c5f",
+    "872d49c01ce78c37947916f74bfda71d11c07401c7f9d882ddcb90b41e0dc24e",
     "f42aa323cd0630932d71ff1fefc517cf2364238dbdbe1c7d49970abcc5582fe1"
   ],
   ".cpf/runtime/commit-check.sh": [
@@ -35,11 +35,11 @@
     "bda4c5f40dedd93291390b238b64a5a6dc06813b998714f4941e4e1f222cfd7c"
   ],
   ".cpf/runtime/lib/cpf-tools.sh": [
-    "c9f427246a2bfe6584bf003aaefe414f3264fd2bfb8f07975bbb9523450e7c45",
+    "ae2877cc75fa266dda8c8e2766106e1e20f44a893a1fe66bd6fcd0d01a585d98",
     "e0f7f229d78b4c009c7f80296caafef60c0191864c3d651ed178f03571e2624c"
   ],
   ".cpf/runtime/lib/cpf-trigger.sh": [
-    "f27ae5ae67ae2076d849b7cd52ea2d94d15a5663815c68399eec5faf567ef19d"
+    "fa68b5426de64129bace2de5fe0b1c7ef4825933a475ca1ee18488822fbfd818"
   ],
   ".cpf/runtime/pins.sh": [
     "eb69a74b73ee20f0f6b3aa3fcc41072fef8347a64f7c99d6866649398afffb83"
