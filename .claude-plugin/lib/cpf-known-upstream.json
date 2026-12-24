@@ -19,7 +19,7 @@
     "734018758501391806821d8ff721add0ce831c40eedb17320408dae0a20a81ae"
   ],
   ".cpf/runtime/lib/cpf-secrets.sh": [
-    "e20a629d6dae1a9a83d926870b35e211106c6138fa58e4270044108f696a4e49"
+    "116a17513d3e26a757c36a27bf95a93b8bd907cd67fba0bd757ebe018cd039ac"
   ],
   ".cpf/runtime/lib/cpf-shellcheck-fragment.sh": [
     "1c5b4d0d379335730fce001f220aaaffca0fcd3e129aec370a57e7d19025c0e7"
@@ -29,28 +29,31 @@
     "e5c17449dd430459475c748c6d668af159fa4ca0b353f056ba06a0b46ccd0836"
   ],
   ".cpf/runtime/lib/cpf-toolchain-cli.sh": [
-    "b2f5f179d837312cfbb61e4d47a87f17603900f3271b0cd79000f48d40dd73d4"
+    "80df52a754a0c2d670b4df3b8da0b9fc5314c268423b0e29e33ef7dc7458c72e"
   ],
   ".cpf/runtime/lib/cpf-toolchain.sh": [
-    "d057300b60206e6879ba4e6adc3686fc755f1a1b69fcf6d815e06bb5ddda5c4f"
+    "bda4c5f40dedd93291390b238b64a5a6dc06813b998714f4941e4e1f222cfd7c"
   ],
   ".cpf/runtime/lib/cpf-tools.sh": [
-    "a5066ef3f85701f69f8050ff3037c7d53b678399007035b3539457a8dd3064b5",
+    "c9f427246a2bfe6584bf003aaefe414f3264fd2bfb8f07975bbb9523450e7c45",
     "e0f7f229d78b4c009c7f80296caafef60c0191864c3d651ed178f03571e2624c"
   ],
+  ".cpf/runtime/lib/cpf-trigger.sh": [
+    "f27ae5ae67ae2076d849b7cd52ea2d94d15a5663815c68399eec5faf567ef19d"
+  ],
   ".cpf/runtime/pins.sh": [
-    "ce4b19fe144984f1edc594334d3c91959df77789e75a306187499aefc8a6db9b"
+    "eb69a74b73ee20f0f6b3aa3fcc41072fef8347a64f7c99d6866649398afffb83"
   ],
   ".cpf/runtime/report.sh": [
     "924b128f6de026f9a79f6b2b9570a97b22c1ad8b300e89261ddfad16e516f09a"
   ],
   ".cpf/runtime/verify.sh": [
-    "2966cb605a0dbcf10c86d1f218f7ea36c7716727452f8b1a74b1c35660ba73d6",
+    "31e54856d161b1236a3413f513f021ad0a0ce82b4d7a928b27276f1e029ea1e4",
     "e440534dcc7fcc8ed4b981dfcf59cb5fd46f9ca3ca83fd062cf292e72a102937"
   ],
   ".cpf/scripts/doctor.sh": [
+    "3adeda403fded39a279e0a032c2e2bc08a17776ee7327e83928549503380bd2c",
     "4068507cdac7440c8364ad930e68bc6452cfbdcabdc654212de9cd4df011a3b5",
-    "5386c768ceead2890b4668ac1ec945da861dc5c76f508a4e1becc0bb1cffeeb5",
     "7b80a75aef69112ed09491cf14c2f3055212ff0a39c07ca927e4c49678db3b80",
     "c3f4c869a866cc6fbc76bdbcdc81618d7eda6e5859ef7a36f72fc283a574f5fd"
   ],
@@ -60,13 +63,13 @@
     "810e1c758bb32941f504219550f8264749497f74b8c20f9ba26b0640ca160e14"
   ],
   ".cpf/scripts/hooks/post-checkout": [
-    "5d3bca0c6d28532c0ea0787a2f384bff3e0479267ad16a88a9b68868a1788bb8"
+    "79f7264c8e4e5f1cc33d6c0079b0088f4101e3b15988583bbe53e238b0fe6d7f"
   ],
   ".cpf/scripts/hooks/post-merge": [
-    "f959aaab98c858f44e201d0be247f4963d10f6c87fa825bdf7a6bd5599a2d8f5"
+    "f126dec7946878095e437a8b74d2dcddf4e0cad9a8151dc0502849e504670da2"
   ],
   ".cpf/scripts/hooks/post-rewrite": [
-    "eedda3e026248817c8d981cf73bc24d8d75c19d57fe442b0c36c576dc95bd220"
+    "5a5932e184bd069b64091ab4978c8ac547baa81848c35145088f8fedeac4ef15"
   ],
   ".cpf/scripts/hooks/pre-commit": [
     "2eec4149c17c0f0aef944e3b50c6884013a98a70d6a986e507e7aff9cd1985f6",
@@ -77,8 +80,8 @@
     "d806e6f20377b4762b650b8d46d93ee3d1f36f2761f3bbc2ac4095e9f251175c"
   ],
   ".cpf/scripts/install-hooks.sh": [
-    "38cb29eb2146eb6b083d7986c0252da2177cc89c3cdd816ca7c2beb7bcea4a70",
     "6b91a22c186c90100069a35fcd88789f3cbdb2ba3aecbc9a8717694f9940a183",
+    "9dcd795df7f3ec35d90199a278f9d5c3d0fa777befc4571620bd3daae37b65bb",
     "ecd3094ee905a037b09047b8a831e1fc9105453c07686385ca3e2e6c37f21026"
   ],
   ".github/workflows/ci-base.yml": [
