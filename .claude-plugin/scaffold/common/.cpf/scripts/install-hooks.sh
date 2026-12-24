@@ -30,7 +30,8 @@ unset CDPATH
 #   hooks that look at their  the same: under another name they would do
 #   own name ($0)             something else, or nothing
 #   core.hooksPath in the     the project's own, committed files: missing ones
-#   work tree                 are installed, others are not touched
+#   work tree                 are installed, others are not touched (what an
+#                             earlier version chained there stays chained)
 #   core.hooksPath outside    not touched: other repositories use them too
 #   the repository
 # The printed lines run .cpf/scripts/hooks/ of the checked-out branch, as the
@@ -46,11 +47,13 @@ unset CDPATH
 # dir: cpf-runtime-trusted, for a project below the top of the repository
 # cpf-runtime-trusted@<path> ("/" as %2F). The automatic toolchain triggers
 # run a runtime only when the checked-out copy matches, and the installed
-# hooks serve the projects recorded there.
+# hooks serve the projects recorded there. Next to it goes a copy of
+# lib/cpf-trigger.sh, which decides whether they may run at all.
 #
 # The project: cpf_find_project in .cpf/runtime/lib/cpf-tools.sh.
 # Exit status: 0 the hooks are in place, 1 an error (or a problem, with
-# --check), 2 usage, 3 lines have to be added by hand (printed).
+# --check), 2 usage, 3 hooks do not run yet: lines have to be added by hand,
+# or husky has not written its files (printed).
 
 MODE=install
 case "${1:-}" in
@@ -62,26 +65,6 @@ case "${1:-}" in
         exit 2
         ;;
 esac
-
-# The trusted-runtime record: "<git hash-object> <path>" per file under
-# .cpf/runtime/, sorted by path. Inline here on purpose: this file is a
-# copy in the hooks dir (or the plugin's own file), never the checked-out
-# branch's, so the check runs no code the branch ships.
-_cpf_runtime_record() { # <project root>
-    local root="$1" f h i=0 out="" hashes files=()
-    [[ -d "$root/.cpf/runtime" ]] || return 1
-    while IFS= read -r f; do
-        [[ -n "$f" ]] && files+=("$f")
-    done < <(cd "$root" && find -H .cpf/runtime -type f 2>/dev/null | LC_ALL=C sort)
-    [[ "${#files[@]}" -gt 0 ]] || return 1
-    hashes="$(cd "$root" && git hash-object --no-filters -- "${files[@]}" 2>/dev/null)" || return 1
-    while IFS= read -r h; do
-        [[ -n "$h" ]] || continue
-        out+="$h ${files[$i]}"$'\n'
-        i=$((i + 1))
-    done <<<"$hashes"
-    printf '%s' "$out"
-}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOKS_DIR="$SCRIPT_DIR/hooks"
@@ -106,8 +89,15 @@ COMMON="$(cd -P "$COMMON" && pwd -P)"
 # Running this script is the explicit act (after init, upgrade, or a clone)
 # that vets the runtime.
 trust_runtime() {
-    local record file="$COMMON/cpf-runtime-trusted" name=""
-    if ! record="$(_cpf_runtime_record "$PROJECT_ROOT")"; then
+    local record file="$COMMON/cpf-runtime-trusted" name="" lib="$SCRIPT_DIR/../runtime/lib/cpf-trigger.sh"
+    if [[ -f "$lib" ]]; then
+        # shellcheck source=../runtime/lib/cpf-trigger.sh
+        # shellcheck disable=SC1091
+        source "$lib"
+        cp "$lib" "$COMMON/cpf-trigger.sh.tmp"
+        mv -f "$COMMON/cpf-trigger.sh.tmp" "$COMMON/cpf-trigger.sh"
+    fi
+    if ! declare -F cpf_runtime_record >/dev/null || ! record="$(cpf_runtime_record "$PROJECT_ROOT")"; then
         echo "  Runtime trust: no .cpf/runtime/ here; nothing recorded."
         return 0
     fi
@@ -172,14 +162,28 @@ is_cpf_hook() {
     return 1
 }
 
-# Return 0 when one of the files runs this project's cpf <hook>.
+# Return 0 when one of the files runs this project's cpf <hook>: its path,
+# not the end of a longer one (another project's).
 calls_cpf() { # <hook> <file...>
-    local hook="$1" f
+    local path="$SUB.cpf/scripts/hooks/$1" f text p rest before
+    local start='(^|[^]A-Za-z0-9_./@%+,:~\-]|\$[A-Za-z_][A-Za-z0-9_]*/|[})]/)$'
     shift
     for f in "$@"; do
         [[ -f "$f" ]] || continue
-        grep -vE '^[[:space:]]*(#|//)' "$f" 2>/dev/null \
-            | grep -F -e "$SUB.cpf/scripts/hooks/$hook" -e "$(printf '%q' "$SUB").cpf/scripts/hooks/$hook" >/dev/null && return 0
+        text="$(grep -vE '^[[:space:]]*(#|//)' "$f" 2>/dev/null)" || continue
+        for p in "$path" "$(printf '%q' "$path")"; do
+            rest="$text"
+            while [[ "$rest" == *"$p"* ]]; do
+                before="${rest%%"$p"*}"
+                rest="${rest#*"$p"}"
+                # "./", "$dir/", "$(...)/../" and the top of the repository
+                # lead to this project; any other directory does not.
+                while [[ "$before" == *./ ]]; do before="${before%./}"; before="${before%.}"; done
+                before="${before%"$TOP/"}"
+                [[ "$before" =~ $start && "$before" != *\\[[:space:]] ]] || continue
+                return 0
+            done
+        done
     done
     return 1
 }
@@ -254,7 +258,7 @@ hook_state() {
     if [[ "$is_cpf" -eq 1 ]]; then
         [[ -e "$chained" ]] || { [[ -x "$dst" ]] || STATE=install; return 0; }
         kind="$(kind_of "$chained")"
-        if [[ "$PLACE" == husky || "$PLACE" == tree ]] || calls_cpf "$hook" "$chained"; then
+        if [[ "$PLACE" == husky ]] || calls_cpf "$hook" "$chained"; then
             STATE=restore
         else
             case "$kind" in
@@ -335,6 +339,7 @@ install_copy() { # <hook> <destination>
 }
 
 LINES=()
+NOT_RUN=0
 for hook in "${HOOKS[@]}"; do
     dst="$GIT_HOOKS_DIR/$hook"
     chained="$dst.cpf-chained"
@@ -362,6 +367,7 @@ for hook in "${HOOKS[@]}"; do
         LINES+=("$OWNER $hook")
         continue
     elif [[ "$STATE" == manager ]]; then
+        NOT_RUN=1
         echo "  Not run: $hook (husky has not written ${GIT_HOOKS_DIR#"$TOP"/}/ here; run: npm run prepare, or the project's husky command)"
         continue
     fi
@@ -413,7 +419,10 @@ if [[ -d "$PROJECT_ROOT/.claude/hooks" ]]; then
     echo "  Claude Code hooks made executable."
 fi
 
-if [[ "${#LINES[@]}" -eq 0 ]]; then
+if [[ "$NOT_RUN" -eq 1 ]]; then
+    echo "NOT ACTIVE: git runs no hook named \"Not run\" above in this checkout until husky has written its files."
+    [[ "${#LINES[@]}" -gt 0 ]] || exit 3
+elif [[ "${#LINES[@]}" -eq 0 ]]; then
     echo "Done."
     exit 0
 fi

@@ -29,6 +29,7 @@
       ".cpf/runtime/lib/cpf-mise.sh",
       ".cpf/runtime/lib/cpf-toolchain.sh",
       ".cpf/runtime/lib/cpf-toolchain-cli.sh",
+      ".cpf/runtime/lib/cpf-trigger.sh",
       ".cpf/runtime/commit-check.sh",
       ".cpf/runtime/pins.sh",
       ".cpf/runtime/report.sh",

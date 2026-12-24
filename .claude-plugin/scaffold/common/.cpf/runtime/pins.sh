@@ -14,11 +14,12 @@
 #   pins.sh status [--json]   stamp compare in milliseconds: 0 current,
 #                             1 stale (prints what changed and the
 #                             command), 3 a sync is running
-#   pins.sh ensure [--background] [--auto]
+#   pins.sh ensure [--background]
 #                             sync when stale (lock, sync steps, the full
-#                             check below, stamp, known-good set)
+#                             check below, stamp)
 #   pins.sh wait [--max <s>]  wait for a running sync
-#   pins.sh trigger <event>   for the git and session hooks; exits 0
+#   pins.sh trigger <event>   for lib/cpf-trigger.sh (git and session
+#                             hooks); exits 0
 # Exit 2 is a usage error only.
 #
 # Findings have a kind:
@@ -96,7 +97,7 @@ case "$MODE" in
     report | check) ;;
     status | ensure | wait | trigger | _sync) ;;
     *)
-        echo "usage: pins.sh report [--json] | check | status [--json] | ensure [--background] [--auto] | wait [--max <s>] | trigger <event> [args]" >&2
+        echo "usage: pins.sh report [--json] | check | status [--json] | ensure [--background] | wait [--max <s>] | trigger <event> [args]" >&2
         exit 2
         ;;
 esac
@@ -113,25 +114,6 @@ case "$MODE" in
 esac
 [[ -z "${CLAUDE_PROJECT_DIR:-}" ]] || export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
 export CPF_PROJECT_ROOT="$PROJECT_ROOT"
-
-# Nobody asked for an automatic run, and the checkout may be an unreviewed
-# branch: no program comes from it. Relative PATH entries (./node_modules/
-# .bin, .) and those inside it go.
-PROJECT_EXEC=1
-if [[ "$MODE" == trigger || "$MODE" == _sync || " $* " == *" --auto "* || -n "${CPF_PINS_AUTO:-}" ]]; then
-    _path=""
-    cpf_project_suffix "$PROJECT_ROOT"
-    _top="$PROJECT_ROOT"
-    [[ -z "$CPF_PROJECT_SUB" ]] || _top="$CPF_GIT_TOP"
-    IFS=:
-    for _p in $PATH; do
-        [[ "$_p" == /* && "$_p/" != "$PROJECT_ROOT"/* && "$_p/" != "$_top"/* ]] || continue
-        _path="${_path:+$_path:}$_p"
-    done
-    unset IFS
-    export PATH="$_path"
-    [[ -z "${CPF_PINS_AUTO:-}" ]] || PROJECT_EXEC=0
-fi
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "pins.sh: jq not found" >&2
@@ -190,22 +172,8 @@ add_finding() { # <kind> <subject> <message> <fix>
     FINDINGS+="$1$SEP$2$SEP$3$SEP$4"$'\n'
 }
 
-# May this command run? Not in the pin check of an automatic sync
-# (PROJECT_EXEC=0) when it is the checkout's copy (node_modules, .venv) or
-# uv, which runs that copy.
-may_run() {
-    [[ "$PROJECT_EXEC" -eq 0 ]] || return 0
-    [[ "$1" != uv ]] || return 1
-    local a
-    for a in "$@"; do
-        [[ "$a" != "$PROJECT_ROOT"/* ]] || return 1
-    done
-    return 0
-}
-
-# First X.Y.Z in a command's --version output; empty when it may not run.
+# First X.Y.Z in a command's --version output.
 run_version() {
-    may_run "$@" || return 0
     "$@" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true
 }
 
@@ -334,9 +302,7 @@ check_shellcheck() {
         else
             expected="$pyv"
         fi
-        if ! may_run "${CPF_TOOL_CMD[@]}"; then
-            add_tool shellcheck pinned "$CPF_TOOL_SOURCE" "$expected" "not run"
-        elif [[ "$running" == "$expected" ]]; then
+        if [[ "$running" == "$expected" ]]; then
             add_tool shellcheck pinned "$CPF_TOOL_SOURCE" "$expected" "$running"
         else
             add_tool shellcheck broken "$CPF_TOOL_SOURCE" "$expected" "${running:-unknown}"
@@ -369,7 +335,7 @@ check_shellcheck() {
         fi
         return 0
     fi
-    local fix="add \"shellcheck 0.11.0\" to .tool-versions (installed from the upstream release, checksum-verified), or add shellcheck-py==0.11.0.1 to the project's uv dependencies"
+    local fix="add \"shellcheck 0.12.0\" to .tool-versions (installed from the upstream release, checksum-verified), or add shellcheck-py==0.12.0.1 to the project's uv dependencies"
     if [[ "$CPF_TOOL_SOURCE" == none ]]; then
         # Without a policy section shellcheck still checks **/*.sh.
         in_scope shellcheck '**/*.sh' || return 0

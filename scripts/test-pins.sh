@@ -686,20 +686,6 @@ else
     fail "CRLF .tool-versions: $(field "$H" '.tools[0]')"
 fi
 
-# --- The pin check of an automatic sync (CPF_PINS_AUTO) runs no program of
-# the checkout; the same report asked for by a person does.
-H="$(new_host autorun)"
-mkdir -p "$H/node_modules/.bin"
-printf '#!/bin/sh\necho ran >>"%s"\necho 9.9.9\n' "$MARK" >"$H/node_modules/.bin/prettier"
-chmod +x "$H/node_modules/.bin/prettier"
-rm -f "$MARK"
-CPF_PINS_AUTO=1 pins "$H" report --json >/dev/null 2>&1
-if [[ ! -e "$MARK" ]] && pins "$H" report --json >/dev/null 2>&1 && [[ -e "$MARK" ]]; then
-    pass "CPF_PINS_AUTO: node_modules/.bin is not run"
-else
-    fail "CPF_PINS_AUTO: marker $([[ -e "$MARK" ]] && echo written || echo absent)"
-fi
-
 # --- CDPATH: cd then prints the directory into $(cd ... && pwd).
 H="$(new_host cdpath)"
 echo "shellcheck 0.11.0" >"$H/.tool-versions"

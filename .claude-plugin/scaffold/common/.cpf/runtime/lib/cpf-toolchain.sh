@@ -42,27 +42,22 @@
 #           node_modules/.package-lock.json (content hash)
 #   pnpm    package.json, pnpm-lock.yaml, pnpm-workspace.yaml, .pnpmfile.cjs,
 #           .npmrc; markers node_modules/.modules.yaml and .pnpm/lock.yaml
-#   yarn    package.json, yarn.lock, .yarnrc, .yarnrc.yml; marker
-#           node_modules/.yarn-integrity (1) or .yarn/install-state.gz (2+)
+#   yarn    package.json, yarn.lock, .yarnrc, .yarnrc.yml; markers
+#           node_modules/.yarn-integrity (1), or .yarn/install-state.gz, the
+#           mtime of node_modules and .pnp.cjs (2+)
 #   bun     package.json, bun.lock(b), bunfig.toml, .npmrc; marker the
 #           node_modules directory's mtime
 #   uv      uv.lock, pyproject.toml (also of workspace members and local
 #           sources), .python-version(s), uv.toml; marker .venv/pyvenv.cfg
 #           (content hash plus mtime and size)
-# The pin files no step installs but the pin check acts on (.tool-versions,
-# .cpf/shellcheck-checksums) are in every stamp and fingerprint with a step
-# ("pins|src:..."): a change alone re-stamps, but it is new content for an
-# automatic sync.
-#
 # One repository can hold several projects (cpf_find_project in
 # cpf-tools.sh). Each has its own stamp, lock and log: for a project below
 # the top of the repository the names below continue with its path
-# ("cpf-toolchain@services%2Fapi.stamp"), and the path is part of its key
-# and fingerprint.
+# ("cpf-toolchain@services%2Fapi.stamp"), and the path is part of its key.
 #
 # Stamp: $(git rev-parse --git-dir)/cpf-toolchain.stamp, per worktree, JSON:
 #   {"schema": 2, "key": "<entries on one line>", "runtime_version": "...",
-#    "written_at": "<UTC>", "adopted": false, "fingerprint": "<hash>",
+#    "written_at": "<UTC>", "adopted": false, "commit": "<HEAD>",
 #    "steps": ["npm", ...], "entries": ["npm|src:package-lock.json=<hash>",
 #    "npm|mark:node_modules/.package-lock.json=<hash>", "steps=npm", ...]}
 # status: the cheap key (one `git hash-object` over the inputs and markers,
@@ -91,22 +86,13 @@
 #           the mise gate)
 #   custom  none: a changed input is stale
 # Passing re-stamps. With no stamp yet the same checks adopt an install
-# made another way ("adopted": true). In trigger mode (git hooks, session
-# hooks) the uv and mise checks, which run those tools on the checkout's
-# config, are deferred: the caller decides first whether an automatic sync
-# is allowed at all (cpf-toolchain-cli.sh), and only then calls them.
+# made another way ("adopted": true).
 #
-# Known content: $(git rev-parse --git-common-dir)/cpf-toolchain-known,
-# shared by every worktree: "<fingerprint>" or "<fingerprint> <commit>"
-# lines. The fingerprint hashes the step inputs, the steps, node.root and
-# sync_command (not the markers or the runtime version). An explicit
-# `pins.sh ensure` that synced adds "<fingerprint> <HEAD>": the commit is
-# vetted, its install ran because the user asked. An adoption or re-stamp
-# from an explicit run (verify.sh, pins.sh status) adds the fingerprint
-# alone: that content is installed here, but at no known commit. An explicit
-# ensure also adds "<fingerprint> +noscripts" when no installed npm package
-# needs an install script (yarn 1, pnpm and bun do not say so in their
-# lockfiles). Nothing a trigger runs writes this file.
+# Synced commits: $(git rev-parse --git-common-dir)/cpf-toolchain-synced,
+# shared by every worktree: the HEAD of each sync that ran to its end, one per
+# line. An automatic sync trusts these commits and their ancestors
+# (lib/cpf-trigger.sh, which decides whether a trigger may sync at all). An
+# adoption or a re-stamp is no sync: it adds nothing.
 #
 # Lock: $(git rev-parse --git-dir)/cpf-toolchain.lock, a directory:
 #   pid          the pins.sh process that holds it
@@ -128,14 +114,11 @@ CPF_TC_SYNC_CMD=""
 CPF_TC_ON_SWITCH=false
 CPF_TC_STEPS=()
 CPF_TC_ENTRIES=""
-CPF_TC_FP_TEXT=""
-CPF_TC_FINGERPRINT=""
+CPF_TC_PINS=""
 CPF_TC_CHANGED=""
 CPF_TC_REASON=""
-CPF_TC_KNOWN=0
 CPF_TC_LOCK_PID=""
 CPF_TC_STALE_STEPS=""
-CPF_TC_DEFERRED=0
 
 # Resolve the checkout, its git dirs, and the policy's toolchain settings.
 # Returns 1 outside a git checkout.
@@ -231,7 +214,7 @@ _cpf_tc_steps() {
         return 0
     fi
     # mise stays optional: no config, no step. The step follows the
-    # config alone, so the stamp and the fingerprint do not depend on
+    # config alone, so the stamp does not depend on
     # whether this PATH has mise; without mise the step is skipped at
     # sync time with one warning.
     if cpf_mise_config >/dev/null; then
@@ -349,13 +332,10 @@ cpf_toolchain_step_cmd() {
     esac
 }
 
-# Project mise configs beyond mise.toml/.mise.toml that exist (mise reads
-# them all; measured with mise 2026.12 `mise config ls`).
 # Local and per-environment mise configs that exist (mise.local.toml,
 # mise.<env>.toml, config.local.toml, conf.d/*.local.toml), and .miserc.toml,
 # which selects the environments. Not pin sources (lib/cpf-mise.sh), but
-# mise applies them: hashed so a change is noticed, and counted as able to
-# run code for automatic syncs.
+# mise applies them: hashed so a change is noticed.
 _cpf_tc_mise_overrides() {
     local f r="$CPF_TC_ROOT"
     for f in "$r"/mise.*.toml "$r"/.mise.*.toml "$r"/.config/mise.*.toml \
@@ -410,7 +390,6 @@ _cpf_tc_step_sources() {
             printf '%s\n' uv.lock pyproject.toml .python-version .python-versions uv.toml
             _cpf_tc_uv_members
             ;;
-        pins) printf '%s\n' .tool-versions .cpf/shellcheck-checksums ;;
         custom)
             _cpf_tc_step_sources mise
             _cpf_tc_step_sources npm
@@ -504,7 +483,8 @@ _cpf_tc_step_markers() {
         pnpm) printf '%s\n' "${lp}node_modules/.modules.yaml" "${lp}node_modules/.pnpm/lock.yaml" ;;
         yarn)
             if _cpf_tc_yarn_berry; then
-                printf '%s\n' "${lp}.yarn/install-state.gz"
+                # The record outlives what it is about.
+                printf '%s\n' "${lp}.yarn/install-state.gz" "${lp}node_modules/" "${lp}.pnp.cjs"
             else
                 printf '%s\n' "${lp}node_modules/.yarn-integrity"
             fi
@@ -516,11 +496,11 @@ _cpf_tc_step_markers() {
     esac
 }
 
-# Compute CPF_TC_ENTRIES (the stamp key) and CPF_TC_FP_TEXT (what the
-# fingerprint hashes). One git hash-object over every file that exists.
+# Compute CPF_TC_ENTRIES (the stamp key) and CPF_TC_PINS (its part that is
+# not about the installed state). One git hash-object over every file that exists.
 _cpf_tc_state() {
     local files=() tags=() f s hashes="" h i=0 version steps missing="" seen
-    for s in "${CPF_TC_STEPS[@]:-}" pins; do
+    for s in "${CPF_TC_STEPS[@]:-}"; do
         [[ -n "$s" ]] || continue
         seen=$'\n'
         while IFS= read -r f; do
@@ -552,13 +532,13 @@ _cpf_tc_state() {
         hashes="$(cd "$CPF_TC_ROOT" && git hash-object --no-filters -- "${files[@]}" 2>/dev/null)" || return 1
     fi
     CPF_TC_ENTRIES=""
-    CPF_TC_FP_TEXT=""
+    CPF_TC_PINS=""
     while IFS= read -r h; do
         [[ -n "$h" ]] || continue
         f="${files[$i]}"
         if [[ "${tags[$i]}" == *"|src" ]]; then
             CPF_TC_ENTRIES+="${tags[$i]}:$f=$h"$'\n'
-            CPF_TC_FP_TEXT+="${tags[$i]}:$f=$h"$'\n'
+            CPF_TC_PINS+="${tags[$i]}:$f=$h"$'\n'
         else
             # A recreated venv can have the same pyvenv.cfg: add mtime and
             # size (GNU stat, else BSD stat; content only without stat).
@@ -575,27 +555,20 @@ _cpf_tc_state() {
     version=unknown
     [[ -f "$CPF_RUNTIME_DIR/VERSION" ]] && version="$(<"$CPF_RUNTIME_DIR/VERSION")"
     CPF_TC_ENTRIES+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'"runtime=$version"$'\n'
-    CPF_TC_FP_TEXT+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'
+    CPF_TC_PINS+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'
     if [[ -n "$CPF_TC_SUB" ]]; then
         CPF_TC_ENTRIES+="project=$CPF_TC_SUFFIX"$'\n'
-        CPF_TC_FP_TEXT+="project=$CPF_TC_SUFFIX"$'\n'
+        CPF_TC_PINS+="project=$CPF_TC_SUFFIX"$'\n'
     fi
     # sync_command can be several lines; hash it, never list it raw.
     if [[ -n "$CPF_TC_SYNC_CMD" ]]; then
         h="$(git hash-object --stdin <<<"$CPF_TC_SYNC_CMD" 2>/dev/null)" || return 1
         CPF_TC_ENTRIES+="sync-command=$h"$'\n'
-        CPF_TC_FP_TEXT+="sync-command=$h"$'\n'
+        CPF_TC_PINS+="sync-command=$h"$'\n'
     fi
     return 0
 }
 
-# Fingerprint of the content a sync would run on (computed on demand).
-cpf_toolchain_fingerprint() {
-    CPF_TC_FINGERPRINT="$(git hash-object --stdin <<<"$CPF_TC_FP_TEXT" 2>/dev/null)" || CPF_TC_FINGERPRINT=""
-    [[ -n "$CPF_TC_FINGERPRINT" ]]
-}
-
-cpf_toolchain_known_file() { printf '%s/cpf-toolchain-known\n' "$CPF_TC_COMMON_DIR"; }
 cpf_toolchain_stamp_file() { printf '%s/cpf-toolchain%s.stamp\n' "$CPF_TC_GIT_DIR" "$CPF_TC_SUFFIX"; }
 cpf_toolchain_lock_dir() { printf '%s/cpf-toolchain%s.lock\n' "$CPF_TC_GIT_DIR" "$CPF_TC_SUFFIX"; }
 cpf_toolchain_log_file() { printf '%s/cpf-toolchain%s.log\n' "$CPF_TC_GIT_DIR" "$CPF_TC_SUFFIX"; }
@@ -603,13 +576,14 @@ cpf_toolchain_log_file() { printf '%s/cpf-toolchain%s.log\n' "$CPF_TC_GIT_DIR" "
 # The command a user or Claude runs to sync: the project's runtime path
 # when it is the one running, else this runtime's absolute path. Run from
 # another directory it would find another project, or no file: then with a cd.
+# CPF_TC_FROM: where the user's shell is, when a hook runs this.
 cpf_toolchain_command() {
     local p="$CPF_RUNTIME_DIR/pins.sh" cmd
     if [[ -f "$CPF_TC_ROOT/.cpf/runtime/pins.sh" && "$CPF_TC_ROOT/.cpf/runtime/pins.sh" -ef "$p" ]]; then
         p=".cpf/runtime/pins.sh"
     fi
     cmd="bash $p ${1:-ensure}"
-    if [[ ! . -ef "$CPF_TC_ROOT" ]]; then
+    if [[ ! "${CPF_TC_FROM:-.}" -ef "$CPF_TC_ROOT" ]]; then
         cmd="(cd $(printf '%q' "$CPF_TC_ROOT") && $cmd)"
     fi
     printf '%s\n' "$cmd"
@@ -694,39 +668,18 @@ cpf_toolchain_locked() {
     return 1
 }
 
-# Is this fingerprint in the known-good set? (The second field is a commit,
-# or "+noscripts", which alone does not make it known.)
-_cpf_tc_is_known() {
-    local known
-    known="$(cpf_toolchain_known_file)"
-    CPF_TC_KNOWN=0
-    cpf_toolchain_fingerprint || return 0
-    if [[ -f "$known" ]] && grep -qE "^$CPF_TC_FINGERPRINT( [0-9a-f]|\$)" "$known"; then
-        CPF_TC_KNOWN=1
-    fi
-    return 0
-}
-
-# Add the fingerprint to the known-good set: "<fp> <commit>" for an
-# explicit sync at <commit>, "<fp>" otherwise.
-cpf_toolchain_add_known() {
-    local commit="${1:-}" known line
-    known="$(cpf_toolchain_known_file)"
-    cpf_toolchain_fingerprint || return 0
-    line="$CPF_TC_FINGERPRINT${commit:+ $commit}"
-    if [[ -f "$known" ]]; then
-        grep -qxF -- "$line" "$known" && return 0
-        if [[ -z "$commit" ]] && grep -qE "^$CPF_TC_FINGERPRINT( [0-9a-f]|\$)" "$known"; then
-            return 0
-        fi
-    fi
-    printf '%s\n' "$line" >>"$known"
+# Record <commit> as synced (see "Synced commits").
+cpf_toolchain_add_synced() { # <commit>
+    local file="$CPF_TC_COMMON_DIR/cpf-toolchain-synced"
+    [[ -n "$1" ]] || return 0
+    # Also when it was recorded before: the last ones count.
+    [[ -f "$file" && "$(tail -n 1 "$file")" == "$1" ]] || printf '%s\n' "$1" >>"$file"
 }
 
 # Mise tools the config declares but has not installed, comma-joined.
 # verify.sh has already asked (its mise gate set CPF_MISE_MISSING). Sets
 # _CPF_TC_MISE_UNKNOWN when the answer is unknown (listing failed, config
-# not trusted). Only on explicit paths: a trigger never asks mise first.
+# not trusted).
 _cpf_tc_mise_missing() {
     _CPF_TC_MISE_UNKNOWN=""
     command -v mise >/dev/null 2>&1 || return 0
@@ -757,13 +710,12 @@ cpf_toolchain_write_stamp() {
     local adopted="${1:-false}" stamp version
     stamp="$(cpf_toolchain_stamp_file)"
     version="$(cat "$CPF_RUNTIME_DIR/VERSION" 2>/dev/null || echo unknown)"
-    cpf_toolchain_fingerprint || true
     jq -n --arg version "$version" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
-        --argjson adopted "$adopted" --arg fp "$CPF_TC_FINGERPRINT" \
+        --argjson adopted "$adopted" --arg commit "$(git -C "$CPF_TC_ROOT" rev-parse -q --verify HEAD 2>/dev/null || true)" \
         --arg steps "${CPF_TC_STEPS[*]:-}" --arg entries "$CPF_TC_ENTRIES" \
         --arg key "$(_cpf_tc_key)" \
         '{schema: 2, key: $key, runtime_version: $version, written_at: $at, adopted: $adopted,
-          fingerprint: $fp,
+          commit: $commit,
           steps: ($steps | split(" ") | map(select(length > 0))),
           entries: ($entries | split("\n") | map(select(length > 0)))}' \
         >"$stamp.tmp" 2>/dev/null && mv -f "$stamp.tmp" "$stamp"
@@ -782,16 +734,19 @@ _cpf_tc_manifests() { # <prefix>
 }
 
 # What those manifests ask for: "<directory> US <package> US <range>" lines,
-# sorted. With <peers>, the peer dependencies too.
+# sorted. With <peers>, the peer dependencies too, as lines of their own. A
+# package in several sections: optional wins, then dependencies (yarn 2+: dev).
 _cpf_tc_declared() { # <prefix> [peers]
-    local f files=()
+    local f files=() berry=""
     while IFS= read -r f; do files+=("$f"); done < <(_cpf_tc_manifests "$1")
+    [[ "$CPF_TC_NODE_PM" != yarn ]] || ! _cpf_tc_yarn_berry || berry=1
     (
         set -o pipefail
-        cd "$CPF_TC_ROOT/$1" && jq -r --arg peers "${2:-}" '
+        cd "$CPF_TC_ROOT/$1" && jq -r --arg peers "${2:-}" --arg berry "$berry" '
             (input_filename | rtrimstr("package.json") | rtrimstr("/")) as $d
-            | (if $peers == "" then {} else .peerDependencies // {} end)
-              + (.dependencies // {}) + (.devDependencies // {}) + (.optionalDependencies // {})
+            | (if $berry == "" then (.devDependencies // {}) + (.dependencies // {})
+               else (.dependencies // {}) + (.devDependencies // {}) end) + (.optionalDependencies // {}),
+              (if $peers == "" then {} else .peerDependencies // {} end)
             | to_entries[] | "\(if $d == "" then "." else $d end)\u001f\(.key)\u001f\(.value)"' \
             "${files[@]}" 2>/dev/null | LC_ALL=C sort -u
     )
@@ -815,7 +770,8 @@ _cpf_tc_npm_installed() {
     local rc=0 f files=()
     while IFS= read -r f; do files+=("$f"); done < <(_cpf_tc_manifests "$np")
     (cd "$d" && jq -e -n --slurpfile lock "${d}package-lock.json" --slurpfile hid "$hid" '
-        def deps(o): {d: (o.dependencies // {}), dd: (o.devDependencies // {}),
+        # npm drops a dependency that is an optional one too from the lock.
+        def deps(o): {d: ((o.dependencies // {}) | with_entries(select(.key as $k | (o.optionalDependencies // {}) | has($k) | not))), dd: (o.devDependencies // {}),
                       od: (o.optionalDependencies // {}), pd: (o.peerDependencies // {})};
         def same(a; b; f): (a[f] == null or b[f] == null or a[f] == b[f]);
         ($lock[0].packages // {}) as $L | ($hid[0].packages // {}) as $H |
@@ -1109,29 +1065,23 @@ _cpf_tc_marker_installed() {
     else
         wanted="$(_cpf_tc_bun_json "$lock" | jq -r '
             .workspaces // {} | to_entries[] | (if .key == "" then "." else .key end) as $d | .value
-            | (.peerDependencies // {}) + (.dependencies // {}) + (.devDependencies // {}) + (.optionalDependencies // {})
+            | (.peerDependencies // {}) + (.devDependencies // {}) + (.dependencies // {}) + (.optionalDependencies // {})
             | to_entries[] | "\($d)\u001f\(.key)\u001f\(.value)"' 2>/dev/null)" || return 1
         _cpf_tc_manifests_match "$lp" "$wanted"
     fi
 }
 
-# One step's installed state. Returns 0 installed, 1 not, 2 deferred (a
-# trigger: the check would run the tool on the checkout's config).
+# One step's installed state. Returns 0 installed, 1 not.
 _cpf_tc_step_installed() {
-    local step="$1" mode="$2"
-    case "$step" in
+    case "$1" in
         npm) _cpf_tc_npm_installed ;;
         pnpm) _cpf_tc_pnpm_installed ;;
         yarn)
             if _cpf_tc_yarn_berry; then _cpf_tc_marker_installed yarn; else _cpf_tc_yarn1_installed; fi
             ;;
         bun) _cpf_tc_marker_installed bun ;;
-        uv)
-            [[ "$mode" == trigger ]] && return 2
-            _cpf_tc_uv_installed
-            ;;
+        uv) _cpf_tc_uv_installed ;;
         mise)
-            [[ "$mode" == trigger ]] && return 2
             # mise is optional: without it there is nothing to check.
             command -v mise >/dev/null 2>&1 || return 0
             _cpf_tc_mise_missing
@@ -1163,13 +1113,13 @@ _cpf_tc_changed_names() { # <old> <new>
     local line name changed=""
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
-        [[ $'\n'"$1" == *$'\n'"$line"$'\n'* ]] && continue
+        [[ $'\n'"$1"$'\n' == *$'\n'"$line"$'\n'* ]] && continue
         name="${line%%=*}"
         changed+="${name#*:}"$'\n'
     done <<<"$2"
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
-        [[ $'\n'"$2" == *$'\n'"$line"$'\n'* ]] && continue
+        [[ $'\n'"$2"$'\n' == *$'\n'"$line"$'\n'* ]] && continue
         name="${line%%=*}"
         changed+="${name#*:}"$'\n'
     done <<<"$1"
@@ -1177,24 +1127,13 @@ _cpf_tc_changed_names() { # <old> <new>
 }
 
 # Compare the installed state with the stamp.
-#   cpf_toolchain_status [explicit|auto|trigger]
-#     explicit  verify.sh, pins.sh status/ensure/wait: every check; a
-#               passing re-stamp adds the fingerprint to the known set
-#     auto      an automatic sync already allowed: every check, no known-set
-#               write
-#     trigger   a git or session hook before that decision: checks that run
-#               uv or mise are deferred (counted stale), no known-set write
 # Returns 0 current (or nothing to sync), 1 stale, 3 sync in progress.
 # Sets CPF_TC_REASON (one phrase), CPF_TC_CHANGED (names, ", "-joined),
-# CPF_TC_STALE_STEPS, CPF_TC_DEFERRED (1 when a check was deferred), and
-# CPF_TC_KNOWN (set when stale). Re-stamps after a passing accurate check.
+# CPF_TC_STALE_STEPS. Re-stamps after a passing accurate check.
 cpf_toolchain_status() {
-    local mode="${1:-explicit}"
     CPF_TC_REASON=""
     CPF_TC_CHANGED=""
-    CPF_TC_KNOWN=0
     CPF_TC_STALE_STEPS=""
-    CPF_TC_DEFERRED=0
     cpf_toolchain_init || return 0
     # A sync that holds the lock, unless it is this process (the child
     # deciding again under its own lock).
@@ -1204,7 +1143,7 @@ cpf_toolchain_status() {
     fi
     [[ "${#CPF_TC_STEPS[@]}" -gt 0 ]] || return 0
     _cpf_tc_state || return 0
-    local stamp text="" key old="" have_stamp=0 s step_old step_new rc
+    local stamp text="" key old="" have_stamp=0 s step_old step_new
     local has_mise=0 changed_steps="" stale_steps="" names="" reasons=""
     for s in "${CPF_TC_STEPS[@]}"; do
         [[ "$s" == mise ]] && has_mise=1
@@ -1216,13 +1155,12 @@ cpf_toolchain_status() {
         key="$(_cpf_tc_key)"
         if [[ "$text" == *"\"key\": \"$key\""* ]]; then
             # Current by the cheap key. mise installs are not in the key:
-            # an explicit run asks mise (verify.sh has the answer already).
-            if [[ "$has_mise" -eq 1 && "$mode" != trigger ]] && command -v mise >/dev/null 2>&1; then
+            # ask mise (verify.sh has the answer already).
+            if [[ "$has_mise" -eq 1 ]] && command -v mise >/dev/null 2>&1; then
                 _cpf_tc_mise_missing
                 if [[ -n "$_CPF_TC_MISE_MISSING_LIST" ]]; then
                     CPF_TC_REASON="mise tools not installed: $_CPF_TC_MISE_MISSING_LIST"
                     CPF_TC_STALE_STEPS="mise"
-                    _cpf_tc_is_known
                     return 1
                 fi
             fi
@@ -1243,28 +1181,17 @@ cpf_toolchain_status() {
                 names+="$(_cpf_tc_changed_names "$step_old" "$step_new")"$'\n'
             fi
         done
-        if [[ "$has_mise" -eq 1 && "$mode" != trigger && " $changed_steps " != *" mise "* ]]; then
-            # Unchanged inputs, but mise installs may still be missing
-            # (asked on explicit runs only).
+        if [[ "$has_mise" -eq 1 && " $changed_steps " != *" mise "* ]]; then
+            # Unchanged inputs, but mise installs may still be missing.
             changed_steps+="mise "
         fi
     fi
     for s in $changed_steps; do
-        rc=0
-        _cpf_tc_step_installed "$s" "$mode" || rc=$?
-        case "$rc" in
-            0) ;;
-            2)
-                CPF_TC_DEFERRED=1
-                stale_steps+="$s "
-                ;;
-            *)
-                stale_steps+="$s "
-                if [[ "$s" == mise && -n "${_CPF_TC_MISE_MISSING_LIST:-}" ]]; then
-                    reasons+="${reasons:+; }mise tools not installed: $_CPF_TC_MISE_MISSING_LIST"
-                fi
-                ;;
-        esac
+        _cpf_tc_step_installed "$s" && continue
+        stale_steps+="$s "
+        if [[ "$s" == mise && -n "${_CPF_TC_MISE_MISSING_LIST:-}" ]]; then
+            reasons+="${reasons:+; }mise tools not installed: $_CPF_TC_MISE_MISSING_LIST"
+        fi
     done
     if [[ -z "$stale_steps" ]]; then
         local adopted=false
@@ -1274,9 +1201,6 @@ cpf_toolchain_status() {
             adopted=true
         fi
         cpf_toolchain_write_stamp "$adopted" || true
-        if [[ "$mode" == explicit ]]; then
-            cpf_toolchain_add_known || true
-        fi
         return 0
     fi
     CPF_TC_STALE_STEPS="${stale_steps% }"
@@ -1290,7 +1214,6 @@ cpf_toolchain_status() {
     else
         CPF_TC_REASON="$CPF_TC_STALE_STEPS not installed as pinned"
     fi
-    _cpf_tc_is_known
     return 1
 }
 
