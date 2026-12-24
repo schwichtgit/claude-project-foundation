@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every project-level mise config location counts (`mise.toml`,
+  `.mise.toml`, `mise/`, `.mise/`, `.config/mise/`, and their `conf.d`
+  directories), and ruff, black, mypy and pytest come from mise when
+  declared there.
+- pnpm, yarn and bun lockfiles count as pins for the node linters. Yarn
+  Plug'n'Play needs `nodeLinker: node-modules`.
+- `pins.sh` reports more unpinned tools in a project's CI: linter actions
+  that bundle their own copy, setup actions without a version, and
+  unversioned npm installs.
+- `.cpf/runtime/lib/cpf-secrets.sh`: one set of secret rules for the
+  pre-commit and `protect-files` hooks. New: JSON keys
+  (`"password": "..."`), current AWS, GitHub, GitLab, Slack, OpenAI and
+  Anthropic token formats, and PEM and PGP private keys.
+- Pinned toolchain per worktree and branch. cpf checks in milliseconds
+  whether the installed tools match the project's pins; Stop and commit
+  fail with the one command to run when they do not.
+  - `.cpf/runtime/pins.sh status|ensure|wait`. `ensure` runs what applies
+    of `mise install`, `npm ci`, `pnpm`, `yarn` or `bun` with a frozen
+    lockfile, and `uv sync --frozen`, or `toolchain.sync_command` from
+    `.cpf/policy.json`.
+  - A new worktree syncs by itself (git post-checkout, SessionStart and
+    SubagentStart hooks), in the background inside Claude Code. A branch
+    switch, pull or rebase that changes the pins is reported;
+    `toolchain.sync_on_switch` makes it sync.
+  - Automatic syncs never run unreviewed code: only pin content that was
+    installed here before, and only when the install cannot run code from
+    the checkout or the commit is on the default branch or was synced by
+    hand. The hooks run a project's `.cpf/runtime/` only when it matches
+    the copy `install-hooks.sh` recorded.
 - Optional mise support. When the project root has `mise.toml` or
   `.mise.toml`, the tools it pins run as the mise copy in every check at
   every boundary (agent, git, ci) and in the formatter hooks; a declared
@@ -74,13 +103,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A mise config that mise refuses (untrusted, invalid, or a failing
+  command) fails at every boundary; tools used to come from `PATH`
+  instead. So does a pinned tool that `mise.local.toml` or an environment
+  variable moves to another version.
+- With the `task` orchestrator, a failing `task test` or a missing `task`
+  binary fails the gate. `test_failures: "warn"` opts out of the former.
+- CI runs ESLint, ruff, black, gofmt, go vet and the YAML check over all
+  tracked files, as the commit hook does for staged ones. Existing findings
+  will fail. Narrow them with an `eslint`, `ruff`, `black`, `go` or `yaml`
+  section in the policy.
+- Stop lints the files that differ from HEAD (ESLint, ruff, black, gofmt,
+  go vet, YAML) with every orchestrator, so it no longer passes what the
+  commit or CI rejects.
+- The built-in walk names nested projects whose tests it does not run, and
+  fails per `on_missing_runner`. Use the `task` or `custom` orchestrator to
+  include them. So does a Python project that has tests but no pytest;
+  projects with only a `requirements.txt` run pytest from their `.venv`.
+- `golangci-lint` runs only where the project configures it
+  (`.golangci.*` or mise), and fails per `on_missing_runner` when it is
+  configured but missing. Otherwise `go vet` runs.
+- Lockfiles written by npm, pnpm, yarn and bun are no longer
+  format-checked, formatted, or parsed as YAML, unless a policy include
+  names them.
+- CI installs the node linters with the project's own package manager
+  (npm, pnpm, yarn or bun) from its lockfile, without lifecycle scripts. A
+  pnpm, yarn or bun project must declare the linters; Yarn 2 or later
+  needs `packageManager` or `yarnPath`.
+- With a `uv.lock`, the GitHub, Jenkins and default GitLab templates run
+  `uv sync --frozen`. A project whose dependencies do not build in CI
+  fails there.
+- The GitHub and Jenkins templates install the tools of a mise config when
+  the project has one.
+- The GitHub templates pin every action by commit and run on
+  `ubuntu-24.04`, with node from the project's version file. checkout and
+  setup-node move from v6 to v7, attest-build-provenance from v2 to v4:
+  check that self-hosted runners and GitHub Enterprise Server support them.
+  In the release workflow only the release job can write.
+- ESLint and formatter findings are errors at every boundary. ESLint runs
+  only where the project has a config for it.
+- Commit rules reject `Claude's`, `**Claude**` and "Generated with ..."
+  lines, stars and flag emoji; a plain check mark is allowed. New PR titles
+  may have 65 characters, which leaves room for "(#N)".
+- `cpf-policy.sh validate` rejects unknown top-level keys and wrong types,
+  and accepts `test_failures`.
+- On main, commits with only deletions or renames are blocked too.
+- A linter that `.cpf/policy.json` turns on, with files to check but no
+  installed copy, fails at Stop and commit as it already did in CI. Before,
+  those files went unchecked with a warning. Install and pin the tool, or
+  remove the hook from the policy. An installed but unpinned copy still
+  only warns.
+- `hooks.verify-quality.on_missing_runner` accepts `fail`, the default when
+  the key is absent and the value in new projects. Existing projects keep
+  the `warn` in their policy; change it to have unresolved Python tools
+  fail.
 - The GitLab base pins every image by tag and digest instead of
   `node:22-slim` and `alpine:latest`. `NODE_VERSION` stays as a variable
   for host jobs but no longer selects the image.
-- `validate-bash` evaluates each simple command on its own (a later
-  `tail -f` is no longer read as a force push). It blocks `-f`,
-  `--force`, short clusters containing `f`, and `+refspec` pushes, and
-  allows `--force-with-lease` and `--force-if-includes`.
+- `validate-bash` parses the command instead of matching text in it.
+  - It no longer blocks text that only mentions a command (commit
+    messages, heredocs, grep patterns, PR bodies), `curl ... | shasum`,
+    `docker run --rm /`, `git clean -ndf`, or `dd` to an image file.
+  - It now catches quoted and `${HOME}` targets of `rm`, targets after
+    the first, `curl` piped to `sudo bash`, `zsh` or `/bin/bash`,
+    `bash -c "$(curl ...)"`, whole-tree `git checkout HEAD .` and
+    `git restore --worktree .`, `git checkout -f`,
+    `git switch --discard-changes`, `mkfs -t`, and `dd` or redirects to
+    raw disks.
+  - Force pushes: `-f`, `--force`, short clusters containing `f`, and
+    `+refspec` are blocked; `--force-with-lease` and
+    `--force-if-includes` are allowed. `--mirror` and remote deletion of
+    main, master, trunk or develop are blocked too.
+  - A missing or broken `jq` no longer turns the guard off.
+  - It is a safety net against accidents, not a sandbox; the limits are
+    in the file header.
 - `protect-files` blocks secret-file names (`.env`, keys, certificates,
   credential files, `.ssh`/`.gnupg`/`.aws`/`.gcloud`) and scans the
   content of every write for secret material. Names that only contain a
@@ -88,9 +184,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `token_bucket.py`) are no longer blocked. `.env.example`,
   `.env.sample`, `.env.template`, `.env.dist` are allowed; their content
   is still scanned.
-- The guard hooks allow when their input cannot be read and block on an
-  internal error once it has been read; before, `trap 'exit 0' ERR`
-  allowed on any error.
+- The guard hooks (`validate-bash`, `validate-pr`, `protect-files`) block
+  when their input is cut off, cannot be read, or names a command or file
+  that cannot be read to its end, and on any internal error; before,
+  `trap 'exit 0' ERR` allowed on any error. Input that names neither is
+  still allowed.
 - The formatter hooks run the project's installed prettier
   (`node_modules/.bin`), never `npx`, which can download the newest
   version.
@@ -128,6 +226,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The pre-commit secret scan skipped files with a space or a non-ASCII
+  character in their name, and renamed files. It covers them now, and a
+  file it cannot read blocks the commit.
 - Guard checks missed matches near the start of large inputs. Under
   `set -o pipefail`, `echo "$x" | grep -q PAT` exits on the first match,
   `echo` then dies of SIGPIPE, and the check reads "no match"
@@ -149,11 +250,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `validate-pr` stopped reading the PR title or body at the first quote
-  of either kind, so text after an apostrophe was never checked, and it
-  ignored `--title=`, `-t`, `-b`, `--body-file`/`-F` and heredoc bodies.
-  It now parses the command with shlex and checks all of them; a command
-  it cannot parse is checked whole.
+- `commit-check.sh --range` passed when git could not read the range, and
+  GitLab's shallow clone held only the last 20 commits of a merge request.
+  An unreadable or incomplete range fails now, and the GitLab bases
+  fetch the full history. `--text-file` fails on a file it cannot read.
+- The GitLab `host-ci` conversion wrote broken YAML for some layouts. It
+  now handles them or refuses the file and says why.
+- Tool output with special characters could break the GitHub job summary or
+  the JUnit report.
+- Hooks waited forever when they were started with stdin closed.
+- On macOS with the system bash (3.2), committing a correctly formatted
+  file always failed.
+- Commits are checked as staged: unstaged edits and untracked files no
+  longer change the result, and renamed or deleted-on-disk files are
+  checked.
+- A broken `.cpf/policy.json`, a git error, or an internal error passed
+  with nothing checked. Each fails now and says why.
+- A failing tool whose output was not valid UTF-8 let the Stop gate pass.
+- `validate-pr` checks multi-line `gh pr create` commands, all title and
+  body flags (`-t`, `-b`, `--body-file`, `=` forms, heredocs), `gh pr new`
+  and `gh pr edit`, and text after an apostrophe. It ignores text that
+  only mentions these commands.
+- Commit rules accept `feat!:`, git's Revert subjects, leading blank lines,
+  `git commit -v`, and dependency bumps of packages with an AI vendor's
+  name. `fixup!`, `squash!` and `amend!` pass locally and fail in CI.
+- False failures: a Go file at the root of a nested module, ESLint 9 in a
+  monorepo, multi-document YAML and GitLab `!reference` tags, symlinked
+  Markdown files, and very large repositories.
+- The formatter hooks looped on a relative path, skipped non-ASCII file
+  names, and ignored the `.cpf` of a project inside a monorepo.
+- A `jq` or `python3` that exists but does not run no longer switches a
+  hook off silently.
+- `git merge` and `git pull` with git's own message ("Merge branch ...")
+  were rejected by the commit-msg hook, although CI accepts them. They
+  pass now, only while a merge is in progress. In the other direction, a
+  commit with any body line starting with "Merge " escaped every rule in
+  CI's `--range` check; only the subject counts now.
+- A fresh `/cpf:specforge init` wrote a `.cpf/policy.json` that failed the
+  project's own prettier gate. The orchestrator choice is now set with
+  `lib/cpf-set-orchestrator.sh`, which keeps the file's layout.
+- A project set up at alpha.12 or later was shown the alpha.12 migration
+  guide on its first upgrade. The migration is recorded instead.
+- `doctor.sh` mangled a project path containing `&` on bash 5.2 or later.
 - The pre-commit credential rule missed single-quoted values and any
   value containing an "s" on macOS (BSD grep reads `\s` inside brackets
   literally). It uses POSIX classes now and skips variable references
@@ -161,19 +299,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run bare from a terminal, `doctor.sh` could not find
   `doctor-registry.json`. It asks `claude plugin list --json` which cpf
   install is enabled for the project.
-- Staged YAML that cannot be checked (no python with PyYAML) is reported
-  once instead of skipped silently.
 - The required `summary` job in the GitHub CI template passed when a
   check job was cancelled or timed out: it runs under `always()` and
-  failed only on `failure`. It now fails on any result but `success` or
-  `skipped`. Upgrade brings this to `ci-base.yml` (overwrite tier).
+  failed only on `failure`. It now fails on any result but `success`.
+  Upgrade brings this to `ci-base.yml` (overwrite tier).
 - GitHub CI runs for the same PR could overlap (PR `edited` events re-run
   CI on the same commit), and the last to finish set the status. The
   scaffold `ci.yml` now has a concurrency group that cancels superseded
-  PR runs and never cancels default-branch pushes. `ci.yml` is project
-  owned (skip tier): existing projects add the `concurrency` block by
-  hand. GitLab lint jobs are `interruptible`, so auto-cancel can stop
-  redundant MR pipelines; the release job is not.
+  PR runs; every other run has a group of its own, since GitHub cancels a
+  waiting run in a shared group. `ci.yml` is project owned (skip tier):
+  existing projects set the group by hand to
+  `ci-${{ github.event.pull_request.number || github.run_id }}`.
+  GitLab lint jobs are `interruptible`, so auto-cancel can stop redundant
+  MR pipelines; the release job is not.
 - Go checks in the built-in verify walk never failed the run. `go vet`
   and `go test` ran in a subshell, so a failure printed FAIL but the
   count was lost and `verify.sh` passed. They now run in the parent
@@ -235,6 +373,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- After upgrading, Stop and commit can be blocked where they passed
+  before: failing tests, a configured but missing linter, or tools that do
+  not match the lockfile. Each message names the fix.
+- `install-hooks.sh` keeps hooks other tools installed (git-lfs) and runs
+  them first; it no longer overwrites them.
+- Projects that came from alpha.10 may still have the old copies
+  `scripts/hooks/`, `scripts/install-hooks.sh` and `scripts/doctor.sh`.
+  cpf no longer uses them, and shellcheck 0.12 reports the old
+  `doctor.sh`. Every upgrade now names them; delete them unless something
+  of yours still calls them.
 - Rerun `.cpf/scripts/install-hooks.sh` after upgrading: the copies in
   `.git/hooks` keep the old secret scan until they are reinstalled.
 - Projects that kept a local here-string fix for the secret scan, or a

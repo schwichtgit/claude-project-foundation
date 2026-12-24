@@ -71,15 +71,16 @@ What runs:
 
 - **Static linters:** prettier, markdownlint, and shellcheck, scoped
   by `.cpf/policy.json`.
-- **Staged files:** per-file lint (eslint, ruff, gofmt/go vet, YAML).
+- **Language lint:** eslint, ruff, gofmt/go vet, YAML; files that differ
+  from `HEAD` at Stop, staged files on commit, all tracked files in CI.
 - **Agent project checks:** the policy's orchestrator: a built-in walk
   per language, `task lint` / `task test`, or a custom command.
 - **Commit rules:** conventional commits; no emoji, AI-isms, or
   Co-Authored-By trailers.
 
 Tools come from the project's pins (`package-lock.json`, `.venv` or
-`uv.lock`, `.tool-versions`). CI fails if a linter the policy needs is
-missing.
+`uv.lock`, `.tool-versions`). A linter that has files to check but is not
+installed fails at every boundary, naming the ways out.
 
 Other hooks block destructive shell commands and edits to sensitive
 files, format files on save, and point out a pending upgrade.
