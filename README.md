@@ -101,6 +101,7 @@ files, format files on save, and point out a pending upgrade.
 | `.prettierignore`, `.markdownlint-cli2.yaml`, `.cpf/shellcheck-excludes.txt` | generated | from the policy (markdownlint: only `ignores:`)                |
 | `.cpf/overrides/<path>`                                                      | project   | replaces a plugin-provided template or prompt                  |
 | `.cpf/upstream-cache/`, `.cpf/pending/`                                      | cpf       | upgrade baselines; upstream versions of files you edited       |
+| `.cpf/kept-files.txt`                                                        | cpf       | files you kept instead of a new version; commit it             |
 
 Put project-specific CI jobs in the host file (`ci.yml`,
 `.gitlab-ci.yml`, or the Jenkinsfile below its project marker), not in
@@ -115,11 +116,11 @@ claude plugin update cpf@specforge   # then, on a branch:
 
 Each project keeps running the runtime it committed until it upgrades.
 Upgrade replaces cpf-owned files only if they are unchanged, or match a
-released version. It keeps files you edited and writes the new version
-to `.cpf/pending/<path>`: merge by hand, re-run
-`.cpf/scripts/install-hooks.sh` if a hook changed, then delete
-`.cpf/pending/`. [CHANGELOG.md](CHANGELOG.md) lists behavior changes
-per release.
+released version. For a file you edited it offers a merge, or keeps yours
+and writes the new version to `.cpf/pending/<path>`; every later upgrade
+lists that file until it is merged. Re-run
+`.cpf/scripts/install-hooks.sh` if a hook changed.
+[CHANGELOG.md](CHANGELOG.md) lists behavior changes per release.
 
 ## Troubleshooting
 

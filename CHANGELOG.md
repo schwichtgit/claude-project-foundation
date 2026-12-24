@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`"password": "..."`), current AWS, GitHub, GitLab, Slack, OpenAI and
   Anthropic token formats, PEM and PGP private keys, and more names
   (`SECRET_KEY`, `apiKey`, `passwd`, typed declarations). The credential
-  rule judges the value: words, labels, message keys, URLs and paths pass.
+  rule judges the value: words, labels, message keys, URLs and paths pass,
+  and so do other names such as `tokenizer` or `secretName`.
 - Pinned toolchain per worktree and branch. cpf checks in milliseconds
   whether the installed tools match the project's pins; Stop and commit
   fail with the one command to run when they do not.
@@ -39,10 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     those that hold linters. Pin files that change during a sync leave the
     toolchain stale. A stopped `ensure` stops its install, and a lock left
     by a dead process never blocks.
-  - Automatic syncs never run unreviewed code: only pin content that was
-    installed here before, and only when the install cannot run code from
-    the checkout or the commit is on the default branch or was synced by
-    hand. The hooks run a project's `.cpf/runtime/` only when it matches
+  - Automatic syncs of a commit nobody has vetted run only when nothing in
+    the checkout is known to be able to run code, and then without install
+    scripts, builds or hooks. Yarn 2 or later and projects with a `prepare`
+    script need `pins.sh ensure`; pnpm, yarn 1 and bun projects need it
+    once. The hooks run a project's `.cpf/runtime/` only when it matches
     the copy `install-hooks.sh` recorded.
 - Optional mise support. When the project root has `mise.toml` or
   `.mise.toml`, the tools it pins run as the mise copy in every check at
@@ -134,6 +136,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them, never from `PATH`. Services with only a `requirements.txt`, and
   projects whose linter is installed in a parent project, are linted at
   commit and CI too, so new findings can appear.
+- Linter configuration above the repository and in the user's home does not
+  count, for checks and formatters alike, since CI does not have it. Files
+  that were checked with such a config can show new findings.
+- ESLint and TypeScript can be pinned with mise, and TypeScript follows
+  `on_missing_runner`.
 - mypy, pytest and cargo run in the service's directory, so its own
   configuration applies. ESLint configs in a directory without a
   `package.json` are used.
@@ -151,8 +158,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names them.
 - CI installs the node linters with the project's own package manager
   (npm, pnpm, yarn or bun) from its lockfile, without lifecycle scripts. A
-  pnpm, yarn or bun project must declare the linters; Yarn 2 or later
-  needs `packageManager` or `yarnPath`.
+  project with a lockfile must declare `prettier` and `markdownlint-cli2`;
+  Yarn 2 or later needs `packageManager` or `yarnPath`.
+- The default GitLab base no longer sets `default: image:`, which clashed
+  with a top-level `image:` in the project's file. Upgrade offers to put
+  the image into that file when jobs of the project relied on it.
+- A file you keep during an upgrade is listed by every upgrade and by doctor
+  until it is merged. The record is `.cpf/kept-files.txt`.
 - GitLab: cpf picks the CI base by the version of the project's GitLab.
   - 16.10 or later gets the `current` level, where a newer push also
     cancels the running checks of a merge request. Every other version from
@@ -190,7 +202,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hooks.verify-quality.on_missing_runner` accepts `fail`, the default when
   the key is absent and the value in new projects. alpha.14 wrote `warn`
   into every policy: upgrade shows which tools are missing and offers to
-  change it. Without an answer it stays.
+  change it. Without an answer it stays. It recommends `warn` when CI cannot
+  install the project's Python linters, because they are declared without
+  `uv.lock` or mise.
 - The GitLab base pins every image by tag and digest instead of
   `node:22-slim` and `alpine:latest`. `NODE_VERSION` stays as a variable
   for host jobs but no longer selects the image.
@@ -212,7 +226,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A download piped into a shell inside `( )`, `{ }`, `if` or a loop,
     `cd / && sh -c '...'`, `find` deleting from a system directory or home,
     brace and wildcard forms of `rm` targets, and `git rebase --exec` are
-    caught.
+    caught. So are commands that reach a shell through a printf format, a
+    group, `<( )`, `>( )`, an escaped heredoc, tmux, screen, systemd-run or
+    `npm exec -c`.
+  - Quotes inside `"${...}"` are read as bash, zsh and POSIX shells each do.
   - A command that ends inside an open quote or group is judged line by
     line.
   - It is a safety net against accidents, not a sandbox; the limits are
@@ -231,7 +248,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still allowed.
 - The formatter hooks run the project's installed prettier
   (`node_modules/.bin`), never `npx`, which can download the newest
-  version.
+  version. They run from the project root and format only files that the
+  policy's include and exclude select: with the default policy no longer
+  `.ts`, `.js`, `.css` or `.html`. Ignored files, symlinks,
+  `node_modules/` and files outside the project are left alone.
 - `verify.sh` reports an unpinned linter as a warning at every boundary
   instead of a note. Warnings never block a stop, a commit, or CI.
 - A declared pin that is not honored is a broken pin, distinct from no
@@ -311,6 +331,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop ran the tests of git-ignored directories, `vendor/` and fixtures.
 - Broken YAML listed in `.prettierignore` passed without PyYAML.
 - A background process that a test left running held the gate.
+- `install-hooks.sh` switched off the hooks of husky, and husky removed
+  cpf's. It leaves the hooks of husky and lefthook alone now, prints the
+  lines to add, and exits 3 until they are there. `--check` reports missing
+  hooks; doctor and the session start show it.
+- A project below the top of the repository stayed "stale" for good and
+  could not commit. One repository can hold several cpf projects.
+- A dependency missing from the lockfile read as "current" (npm workspaces,
+  pnpm), and any edit of `package.json` as stale (yarn, bun).
+- A partly staged commit downloaded Git LFS files. They are not linted any
+  more.
+- Go modules that `go.work` does not list were skipped without a word.
+- A service with its own `[tool.ruff]` did not find the ruff at the root.
+- `diff.relative`, black's `include`, YAML that prettier skips, and
+  git-ignored links gave wrong verdicts.
+- Stopping a check left its processes running.
 - `install-hooks.sh` stopped at a hook that is a symlink to the cpf source.
   It replaces the link with a copy.
 - On macOS with the system bash (3.2), committing a correctly formatted
@@ -343,8 +378,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On macOS with Apple's tools, pre-commit rejected every binary or
   non-UTF-8 file, and commit and PR checks took minutes on long or
   non-Latin texts.
-- Package names (`enhanced-resolve`, `polished`), paths and code spans no
-  longer count as marketing adjectives.
+- Package names (`enhanced-resolve`, `polished`, `gpt-tokenizer`), paths and
+  code spans no longer count as marketing adjectives or AI branding.
+- Amending a merge commit gives the same verdict as CI.
+- pre-commit scans 1,000 small files in about a second instead of twenty.
 - The guard hooks block when no new process can be started; the call was
   allowed.
 - A fresh `/cpf:specforge init` wrote a `.cpf/policy.json` that failed the
@@ -426,6 +463,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgrade reports a directory or symlink in the way of a file, restores a
   lost executable bit, and leaves a project's own `scripts/doctor.sh`
   alone.
+- GitLab: `commit-standards` checks exactly the commits a merge request
+  adds, also from a fork's own default branch, from an outdated fork, and in
+  merged results and merge train pipelines. Jenkins: the same for Bitbucket
+  Cloud pull requests from forks.
+- Init adds the GitLab base to an existing `.gitlab-ci.yml` only after
+  checking its stages, workflow rules, job names and images, and shows the
+  whole change first.
+- Upgrade no longer deletes a project's own stages from its `Jenkinsfile`.
+  It offers a merge or keeps the file.
+- The GitHub workflows get the repository's default branch instead of
+  `main`. Upgrade reports workflows that leave it out.
+- Answering `skip` to the policy question holds for the whole upgrade.
+- A project with several GitLab instances gets the `current` level only when
+  all of them are 16.10 or later.
 - GitHub: a manual run checks the branch's commits instead of passing
   without a check; `merge_group` is supported; a `packageManager` field
   without a root lockfile no longer fails the job.
@@ -469,6 +520,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitLab: upgrade may ask for the version of your instance (Help page).
   Commit `.cpf/gitlab.json`, and move an image meant for cpf's checks from
   `default:` to `checks: image:`.
+- GitHub with a default branch other than `main`: correct `ci.yml` and
+  `codeql.yml`; until then they never run.
+- Commit `.cpf/kept-files.txt` when upgrade writes it.
+- GitLab and Jenkins do not check a title edited after the pipeline ran:
+  run the pipeline again before merging.
 - GitHub with a merge queue: add `merge_group:` under `on:` in `ci.yml`.
 - If upgrade lists ignore entries that the policy lacks, add them to the
   policy or confirm dropping them.
