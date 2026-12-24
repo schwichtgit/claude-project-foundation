@@ -25,36 +25,36 @@
     "1c5b4d0d379335730fce001f220aaaffca0fcd3e129aec370a57e7d19025c0e7"
   ],
   ".cpf/runtime/lib/cpf-shellcheck.sh": [
-    "5d5f62fc0234e84beffc12f24a6a6f5904db966dd91641af3f6b8c5f73ee4ea4",
-    "e5c17449dd430459475c748c6d668af159fa4ca0b353f056ba06a0b46ccd0836"
+    "058ab28fe1364ee68da5906b77b881d491399b3849d6c8db30883a10573bda1b",
+    "5d5f62fc0234e84beffc12f24a6a6f5904db966dd91641af3f6b8c5f73ee4ea4"
   ],
   ".cpf/runtime/lib/cpf-toolchain-cli.sh": [
-    "80df52a754a0c2d670b4df3b8da0b9fc5314c268423b0e29e33ef7dc7458c72e"
+    "b545f33e2a18aae2755d5390e89ed3f4ece0f333a266581005434826b36452a3"
   ],
   ".cpf/runtime/lib/cpf-toolchain.sh": [
-    "bda4c5f40dedd93291390b238b64a5a6dc06813b998714f4941e4e1f222cfd7c"
+    "0c2386ada7c84d3045251e306c9cb1d760c743fb95a4566dbf9e01257eea2ba7"
   ],
   ".cpf/runtime/lib/cpf-tools.sh": [
-    "ae2877cc75fa266dda8c8e2766106e1e20f44a893a1fe66bd6fcd0d01a585d98",
+    "b267fbeadb076b19e7bf8f17b3d9dd82dd2e4c1a2f5e565adbfb3af1c6936c3f",
     "e0f7f229d78b4c009c7f80296caafef60c0191864c3d651ed178f03571e2624c"
   ],
   ".cpf/runtime/lib/cpf-trigger.sh": [
     "c3c315fe50b28c2e5fba893c59ebf5d971ebdfd4007ff21508c0368587d4f483"
   ],
   ".cpf/runtime/pins.sh": [
-    "eb69a74b73ee20f0f6b3aa3fcc41072fef8347a64f7c99d6866649398afffb83"
+    "3cce6a831c208cb51e248ac556662dda6aacca2f04f07933eaec2a5593b29bb3"
   ],
   ".cpf/runtime/report.sh": [
     "924b128f6de026f9a79f6b2b9570a97b22c1ad8b300e89261ddfad16e516f09a"
   ],
   ".cpf/runtime/verify.sh": [
-    "31e54856d161b1236a3413f513f021ad0a0ce82b4d7a928b27276f1e029ea1e4",
+    "093762ca33d7502c8750b0478a5e78788d71104ac382a9711e58160d2ec15d40",
     "e440534dcc7fcc8ed4b981dfcf59cb5fd46f9ca3ca83fd062cf292e72a102937"
   ],
   ".cpf/scripts/doctor.sh": [
-    "3adeda403fded39a279e0a032c2e2bc08a17776ee7327e83928549503380bd2c",
     "4068507cdac7440c8364ad930e68bc6452cfbdcabdc654212de9cd4df011a3b5",
     "7b80a75aef69112ed09491cf14c2f3055212ff0a39c07ca927e4c49678db3b80",
+    "a4249fa033d73b2de1323f2caeaf63801f6f4d6b36a079259f17619fa842dc53",
     "c3f4c869a866cc6fbc76bdbcdc81618d7eda6e5859ef7a36f72fc283a574f5fd"
   ],
   ".cpf/scripts/hooks/commit-msg": [
@@ -87,8 +87,8 @@
   ".github/workflows/ci-base.yml": [
     "03d106d6f8faca96e6b866280c987a6ae1a580bf800e92cdf1510afeae09cbdc",
     "19f6f331e00d4ee7c8a5ef74a2ed7b0c3b20dad018f8d54e21126b75afbd22b9",
-    "d98eaa5fe6a88a30e73a64d9a0985e1a85aaa0d2b20d98fadb82c37d71949bc3",
-    "e4b0aac5164c2922b6193089ebfbdf51f51b490fa2e46876046c639f39d12655"
+    "92e38ccb597c38b4d22e70570f1b1591e0b1ca8ac15a702a81e4e7c13de42178",
+    "d98eaa5fe6a88a30e73a64d9a0985e1a85aaa0d2b20d98fadb82c37d71949bc3"
   ],
   ".specify/WORKFLOW.md": [
     "033aaf9e799447a1bed419ac95e9b8ff5435e807fd734319d203a7968520ed79",
