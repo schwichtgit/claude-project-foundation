@@ -97,6 +97,16 @@ fails_with "the invalid first of 25 commits is found" "does not match convention
 run "$R" --range "HEAD~5..HEAD"
 if [[ "$RC" -eq 0 ]]; then pass "valid commits pass"; else fail "valid commits: rc $RC, $OUT"; fi
 
+git -C "$R" switch -q -c deps
+git -C "$R" commit -q --allow-empty -m "chore(deps): bump enhanced-resolve from 5.17.0 to 5.18.0"
+git -C "$R" commit -q --allow-empty -m "chore(deps): bump polished from 4.1.0 to 4.2.0"
+run "$R" --range "HEAD~2..HEAD"
+if [[ "$RC" -eq 0 ]]; then pass "Dependabot subjects pass"; else fail "Dependabot subjects: rc $RC, $OUT"; fi
+git -C "$R" commit -q --allow-empty -m "Merge branch 'x' into y"
+run "$R" --range "HEAD~1..HEAD"
+fails_with "a commit with one parent, titled like a merge" "does not match conventional commit format"
+git -C "$R" switch -q feat/long
+
 echo ""
 echo "=== --range: a shallow clone cannot hide commits ==="
 # What GitLab's default GIT_DEPTH (20) and a shallow Jenkins clone do.

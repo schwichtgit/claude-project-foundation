@@ -108,6 +108,9 @@ check 0 "chore: bump openai from 1.0 to 1.1"
 check 0 "chore: bump @anthropic-ai/sdk to 1.2"
 check 0 "fix: read GPT partition tables"
 check 0 "docs: mark finished steps with ✓"
+check 0 "chore(deps): bump enhanced-resolve from 5.17.0 to 5.18.0"
+check 0 "chore(deps): bump polished from 4.1.0 to 4.2.0"
+check 0 "fix: refined types in zod"
 
 echo ""
 echo "=== rejected everywhere ==="
@@ -129,6 +132,9 @@ check 1 "docs: see [Claude](https://claude.ai)"
 check 1 "feat: switch to openai"
 check 1 "feat: use GPT-4 for summaries"
 check 1 "feat drop the colon"
+check 1 "Merge branch 'x' into y"
+check 1 "Merge pull request #1 from a/b"
+check 1 "chore: bump robust handling of retries"
 
 echo ""
 echo "=== names, branding, emoji: commit-check.sh --title in two locales ==="
@@ -221,6 +227,33 @@ title_table "git's own subjects and autosquash commits in a title" <<'EOF'
 1 amend! feat: x
 EOF
 
+title_table "adjectives: prose fails; packages, paths, options and code spans pass" <<'EOF'
+0 chore: bump polished from 4.1.0 to 4.2.0 in the js group
+0 chore(deps): bump polished in the js group
+0 chore(deps): bump polished and enhanced-resolve
+0 chore(deps): bump polished
+0 fix(deps): update dependency polished to v4.2.0
+0 chore: update polished requirement from ~4.1 to ~4.2
+0 chore: upgrade streamlined-x
+0 chore: add polished 4.2.0
+0 fix: read src/robust/index.js and robust.config.js
+0 docs: describe `robust` mode
+0 feat: accept --enhanced and mode=robust
+0 docs: Do I have to upgrade?
+0 docs: drop the `Co-Authored-By:` rule text
+1 feat: robust parser
+1 feat: a robust, fast parser
+1 feat: **robust** parser
+1 feat: _robust_ parser
+1 feat: the parser is robust.
+1 feat: Enhanced logging
+1 feat: "powerful" search
+1 feat: refined the layout
+1 feat: upgrade to polished UI
+1 fix: update robust handling
+1 docs: I have to say
+EOF
+
 echo ""
 echo "=== PR title length: error by default, warning on request (bot PRs) ==="
 LONG_TITLE="chore: bump markdownlint-cli2 from 0.23.10 to 0.23.11 in the js group"
@@ -302,6 +335,86 @@ updated-dependencies:
 
 Signed-off-by: dependabot[bot] <support@github.com>'
 expect_text 0 "the body of a Dependabot commit" "$DEPENDABOT"
+# shellcheck disable=SC2016  # Markdown code spans
+DEPENDABOT_JS='Bumps the js group with 2 updates: [polished](https://github.com/styled-components/polished) and [enhanced-resolve](https://github.com/webpack/enhanced-resolve).
+
+Updates `polished` from 4.1.0 to 4.2.0
+- [Release notes](https://github.com/styled-components/polished/releases)
+
+---
+updated-dependencies:
+- dependency-name: polished
+  dependency-version: 4.2.0'
+expect_text 0 "a Dependabot body with an adjective for a name" "$DEPENDABOT_JS"
+# shellcheck disable=SC2016  # Markdown code spans
+{
+    expect_text 0 "an adjective in a code span" 'See `robust-predicates` and `robust`.'
+    expect_text 0 "a trailer as a code span" 'Removes the `Co-Authored-By: X <a@b>` example'
+}
+expect_text 1 "an adjective as a link text" 'A [robust](https://x.example/z) thing'
+expect_text 1 "an adjective wrapped over a line break" $'A thing that is\nrobust.'
+expect_text 0 "a trailer by name" 'The Co-Authored-By: trailer is rejected.'
+expect_text 1 "a trailer after another" $'x\n\nSigned-off-by: B <b@b>\nco-authored-by: A <a@b.c>'
+expect_text 1 "a trailer after a literal backslash-n" 'x\n\nCo-Authored-By: A <a@b.c>'
+expect_text 0 "AI-free is no attribution" 'Made by AI-free tooling'
+expect_text 0 "a directory named ai" 'assisted by ai/ directory'
+expect_text 1 "Made by AI" 'Made by AI.'
+expect_text 1 "Made by an AI-powered tool" 'Made by an AI-powered tool'
+
+echo ""
+echo "=== any bytes, any size: what the hooks run on a stock Mac ==="
+# The macOS tools and /bin/bash 3.2, in a UTF-8 locale.
+STOCK_BASH="$(command -v bash)"
+STOCK_PATH="$PATH"
+if [[ "$(uname -s)" == Darwin ]]; then
+    STOCK_BASH=/bin/bash
+    STOCK_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+fi
+# stock_text <limit in seconds> <mode>: checks $TEXT, prints the exit code,
+# or "slow". The time on an idle machine is under half a second.
+stock_text() {
+    local pid i=0 rc=0
+    env -u LC_ALL LANG=en_US.UTF-8 PATH="$STOCK_PATH" "$STOCK_BASH" "$CC" "$2" "$TEXT" >"$WORKDIR/stock.out" 2>&1 &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        i=$((i + 1))
+        if [[ "$i" -gt $(($1 * 5)) ]]; then
+            kill -9 "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            echo slow
+            return 0
+        fi
+        sleep 0.2
+    done
+    wait "$pid" || rc=$?
+    echo "$rc"
+}
+stock_case() {
+    local want="$1" label="$2" mode="$3" got
+    got="$(stock_text 20 "$mode")"
+    if [[ "$got" == "$want" ]]; then pass "$label"; else fail "$label: $got, expected $want: $(head -c 300 "$WORKDIR/stock.out")"; fi
+}
+printf 'Caf\351 opened.\n' >"$TEXT"
+stock_case 0 "a Latin-1 byte in a PR text" --text-file
+printf 'Caf\351 opened, a robust one.\n' >"$TEXT"
+stock_case 1 "a word after a Latin-1 byte" --text-file
+if grep -q 'Marketing adjective' "$WORKDIR/stock.out"; then
+    pass "and the rule is named"
+else
+    fail "the rule is not named: $(cat "$WORKDIR/stock.out")"
+fi
+printf 'fix: caf\351\n\nBody.\n' >"$TEXT"
+stock_case 0 "a Latin-1 byte in a subject" --message-file
+{ echo "feat: x" && echo && yes "the parser reads each line and checks it against the rules" | head -n 340; } >"$TEXT"
+stock_case 0 "a 20 KB commit message" --message-file
+yes "漢字と仮名の文章です。" | head -n 2000 >"$TEXT"
+stock_case 0 "a 65 KB PR text in Japanese" --text-file
+yes "漢字と仮名の文章です。" | head -n 2000 | tr -d '\n' >"$TEXT"
+printf '\360\237\232\200' >>"$TEXT"
+stock_case 1 "an emoji at the end of 65 KB in one line" --text-file
+yes "Foo/Bar x-robust [a](b/c) openai/x" | head -n 2000 | tr '\n' ' ' >"$TEXT"
+stock_case 0 "65 KB of paths and links in one line" --text-file
+
 STUB="$WORKDIR/stub"
 mkdir -p "$STUB"
 printf '#!/bin/sh\necho "No version is set for shim" >&2\nexit 1\n' >"$STUB/python3"
@@ -511,10 +624,31 @@ else
 fi
 git -C "$MR" commit -q --no-verify --allow-empty -m "Merge branch 'main' into feat/x"
 if (cd "$MR" && bash .cpf/runtime/commit-check.sh --range "HEAD~1..HEAD") >/dev/null 2>&1; then
-    pass "--range: a rewritten 'Merge branch ...' commit is exempt"
+    fail "--range: an ordinary commit titled 'Merge branch ...' is exempt, commit-msg rejects it"
 else
-    fail "--range: 'Merge branch ...' is rejected"
+    pass "--range: an ordinary commit titled 'Merge branch ...' is judged, as in commit-msg"
 fi
+# Real merges: with git's subject nobody judges them; with another subject
+# both the hook and CI do.
+git -C "$MR" switch -q -c side2 HEAD~1
+git -C "$MR" commit -q --no-verify --allow-empty -m "feat: side two"
+git -C "$MR" switch -q -c target HEAD~1
+git -C "$MR" commit -q --no-verify --allow-empty -m "feat: target"
+MR_BASE="$(git -C "$MR" rev-parse HEAD)"
+merge_case() {
+    local want="$1" label="$2" hook=0 ci=0
+    shift 2
+    git -C "$MR" switch -q -C try "$MR_BASE"
+    (cd "$MR" && git merge -q --no-ff "$@" side2) >/dev/null 2>&1 || hook=1
+    git -C "$MR" merge --abort 2>/dev/null
+    git -C "$MR" switch -q -C try "$MR_BASE"
+    (cd "$MR" && git merge -q --no-ff --no-verify "$@" side2) >/dev/null 2>&1
+    (cd "$MR" && bash .cpf/runtime/commit-check.sh --range "$MR_BASE..HEAD") >/dev/null 2>&1 || ci=1
+    if [[ "$hook $ci" == "$want $want" ]]; then pass "$label"; else fail "$label: hook $hook, CI $ci, expected $want"; fi
+}
+merge_case 0 "a merge with git's subject passes the hook and CI" --no-edit
+merge_case 0 "a merge with a conventional subject passes the hook and CI" -m "chore: sync with side"
+merge_case 1 "a merge with another subject fails in the hook and in CI" -m "Synced everything"
 rm -rf "$MR"
 
 echo ""

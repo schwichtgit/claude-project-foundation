@@ -65,7 +65,7 @@ elif [[ -d "$(git rev-parse --show-toplevel)/.cpf/runtime" ]]; then
     exit 1
 else
     cpf_secret_forbidden_name() { return 1; }
-    cpf_secret_scan() { return 1; }
+    cpf_secret_scan() { cat >/dev/null; return 1; }
 fi
 
 # --- Check for forbidden files ---
@@ -74,12 +74,22 @@ check_forbidden_files() {
 }
 
 # --- Check for secrets in staged content ---
+# check_for_secrets <name to show> <object id>. The content goes straight
+# from git to the scan, which handles any bytes: a failed read is a failed
+# check, not an empty file.
 check_for_secrets() {
-    local file="$1" content="$2" kind rc=0
-    kind="$(printf '%s\n' "$content" | cpf_secret_scan)" || rc=$?
+    local file="$1" object="$2" kind rc=0
+    kind="$(
+        set +e +o pipefail
+        git cat-file blob "$object" | cpf_secret_scan
+        rcs=("${PIPESTATUS[@]}")
+        [[ "${rcs[0]}" -eq 0 ]] || exit 3
+        exit "${rcs[1]}"
+    )" || rc=$?
     case "$rc" in
         0) echo "  SECRET: $kind in $file" >&2 ;;
         1) return 0 ;;
+        3) echo "BLOCKED: cannot read the staged content of $file" >&2 ;;
         *) echo "  SECRET: $file could not be scanned (exit $rc)" >&2 ;;
     esac
     return 1
@@ -99,23 +109,14 @@ while IFS= read -r -d '' record && IFS= read -r -d '' file; do
         continue
     fi
 
-    # Read the staged content by object id. A submodule (mode 160000) has
-    # none. A failed read is a failed check, not an empty file.
+    # The staged content is read by object id. A submodule (mode 160000)
+    # has none.
     read -r _ mode _ object _ <<<"$record"
     if [[ "$mode" == 160000 ]]; then
         continue
     fi
-    if ! content="$(git cat-file blob "$object" | tr -d '\000')"; then
-        echo "BLOCKED: cannot read the staged content of $shown" >&2
+    if ! check_for_secrets "$shown" "$object"; then
         ERRORS=$((ERRORS + 1))
-        continue
-    fi
-
-    # Check for secrets. LC_ALL=C: content may not be valid UTF-8, on which
-    # BSD grep stops without an answer.
-    if ! LC_ALL=C check_for_secrets "$shown" "$content"; then
-        ERRORS=$((ERRORS + 1))
-        continue
     fi
 done <"$STAGED_LIST"
 

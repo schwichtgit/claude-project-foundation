@@ -11,6 +11,15 @@
 #       stdout when found (never the secret), 1 when none, 2 when the scan
 #       itself failed: callers must treat 2 as an error, not as "none".
 #
+# Two kinds of rules. A token format of a vendor is found wherever it is.
+# A credential assignment (password = "...") is judged by its value, since
+# ordinary code assigns words, labels, message keys, paths and URLs to such
+# names. Found: values with a digit or a symbol, and a single lower-case
+# word of 12 or more letters. Not found, by design: weaker passwords that
+# read like words ("required", "correct-horse"), a value that repeats the
+# name ("my-app-secret"), values without quotes, and names that are not in
+# the list below.
+#
 # Rules are about content, not about classes of files: a template, a test
 # or a document is scanned like any other file. Tests build fake secrets
 # from concatenated parts.
@@ -34,8 +43,8 @@
 
 cpf_secret_forbidden_name() {
     local path="$1" name
-    name="$(basename -- "$path" | tr '[:upper:]' '[:lower:]')"
-    if grep -qE '(^|/)(\.ssh|\.gnupg|\.aws|\.gcloud)/' <<<"$path"; then
+    name="$(basename -- "$path" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    if LC_ALL=C grep -qE '(^|/)(\.ssh|\.gnupg|\.aws|\.gcloud)/' <<<"$path"; then
         echo "File in sensitive directory"
         return 0
     fi
@@ -59,66 +68,102 @@ cpf_secret_forbidden_name() {
     return 0
 }
 
+# Prints the kind of the first secret among the matches on stdin, one per
+# line: a token format, or an assignment, which starts with the name.
+_cpf_secret_kind() {
+    LC_ALL=C awk '
+        # Is every part of v, split at . _ - | : / , + and spaces, a word
+        # (password, Password, PASSWORD, passwordField) or a short number?
+        # Bytes above 127 arrive as "?" and count as letters.
+        function wordy(v,    n, i, w) {
+            sub(/[.:!*]+$/, "", v)
+            n = split(v, w, /[._|:\/,+-]+/)
+            if (n == 1 && v ~ /^[a-z]+$/ && length(v) >= 12) return 0
+            for (i = 1; i <= n; i++) {
+                if (w[i] ~ /^[?]*([A-Z?]*|[A-Za-z?]?[a-z?]+([A-Z][a-z?][a-z?]+)*[A-Z]?)$/) continue
+                if (n > 1 && w[i] ~ /^[0-9][0-9]?[0-9]?$/) continue
+                return 0
+            }
+            return 1
+        }
+        function secret(hit,    v, low, name) {
+            if (!match(hit, /["\047][^"\047]*["\047]$/)) return 1
+            v = substr(hit, RSTART + 1, RLENGTH - 2)
+            sub(/\\$/, "", v)
+            # References and templates, placeholders, URLs, paths.
+            if (v ~ /[$#%]?[{][A-Za-z0-9_.() ]+[}]|[$][({]|<[A-Za-z_ -]+>|%[(sdv]/) return 0
+            low = tolower(v)
+            if (low ~ /xxxxxxxx|[*][*][*][*]|[.][.][.]|your|example|placeholder|change[_-]?me|dummy|redacted/) return 0
+            if (v ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// && v !~ /:[^\/@]+@/) return 0
+            if (v ~ /^[.~@]*\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]*$/) return 0
+            if (wordy(v)) return 0
+            # The value repeats the name; "password1!" is still a password.
+            name = tolower(substr(hit, 1, RSTART - 1))
+            name = name ~ /^passw/ ? "passw" : name ~ /^token/ ? "token" : name ~ /^secret[^_a-z-]/ ? "secret" : "key"
+            if (index(low, name) && (v ~ /[._:\/-]/ || v !~ /[0-9!@#$%^&*?]$/)) return 0
+            return 1
+        }
+        function format(s) {
+            if (s ~ /A[KS]IA[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]/) return "AWS key pattern"
+            if (s ~ /sk-ant-[a-z]+[0-9]/) return "Anthropic key pattern"
+            if (s ~ /(^|[^A-Za-z0-9])sk-/) return "OpenAI key pattern"
+            if (s ~ /gh[pousr]_[A-Za-z0-9]|github_pat_/) return "GitHub token pattern"
+            if (s ~ /(^|[^a-z])gl[a-z]+-/) return "GitLab token pattern"
+            if (s ~ /xox[a-z][.-]|xapp-|xwfp-/) return "Slack token pattern"
+            return s ~ /PRIVATE KEY/ ? "private key" : ""
+        }
+        # A placeholder in a token format: a run of x or *.
+        /xxxxxxxx|XXXXXXXX|[*][*][*][*][*][*][*][*]/ { next }
+        tolower($0) ~ /^(passw|token|secret|(api|access|private|encryption|signing)[_-]?key)/ && /["\047]$/ {
+            kind = ""
+            if (match($0, /["\047][^"\047]*["\047]$/) && RLENGTH > 22) kind = format(substr($0, RSTART + 1))
+            if (kind == "" && secret($0)) kind = "Possible credential assignment"
+            if (kind == "") next
+            print kind; exit
+        }
+        { kind = format($0); print (kind == "" ? "OpenAI key pattern" : kind); exit }'
+}
+
 cpf_secret_scan() {
-    local b="[A-Za-z0-9_-]" re kind i hits hit status=0
-    local kinds=("AWS key pattern" "Anthropic key pattern" "OpenAI key pattern"
-        "GitHub token pattern" "GitLab token pattern" "Slack token pattern" "private key")
+    local b="[A-Za-z0-9_-]" hits status=0
     # sk- needs a boundary: "disk-<sha256>" is no key. \n, \r and \t are
     # escapes inside a string.
     local start="(^|[^A-Za-z0-9]|\\\\[nrt])"
-    local forms=(
-        "(AKIA|ASIA)[0-9A-Z]{16}"
-        "${start}sk-ant-[a-z]+[0-9]+-$b{40}"
-        "${start}sk-([A-Za-z0-9]{48}|(proj|svcacct|admin|None)-$b{40})"
-        "gh[pousr]_[A-Za-z0-9]{36}|ghs_[0-9]+_eyJ[A-Za-z0-9_-]{10}|github_pat_[A-Za-z0-9_]{36}"
-        "gl(pat|oas|dt|rt|rtr|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat)-$b{20}"
-        "xoxb-[0-9]{10}|xox[abeoprs]-([0-9]+-)+[A-Za-z0-9]{20}|xapp-[0-9]+-[A-Z0-9]+-[0-9]+-[A-Za-z0-9]{20}|xwfp-[A-Za-z0-9-]{20}"
-        "-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----"
-    )
-    re=""
-    for ((i = 0; i < ${#forms[@]}; i++)); do
-        re="$re${forms[i]}|"
-    done
-    # A credential assignment: the name (optionally quoted, as in JSON),
-    # = : := or =>, and one quoted word of 8 or more characters. The
-    # closing quote is part of the rule: "Password is required" is text for
-    # people. A value that starts with $, < or { is a reference or a
-    # placeholder.
-    re="$re([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Pp][Ii]_[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn])"
-    re="$re\\\\?[\"']?[[:space:]]*(:=|=>|[=:])[[:space:]]*\\\\?[\"'][^[:space:]\"'\$<{\\\\][^[:space:]\"']{7,}[\"']"
+    local formats="(AKIA|ASIA)[0-9A-Z]{16}"
+    formats="$formats|${start}sk-ant-[a-z]+[0-9]+-$b{40}"
+    formats="$formats|${start}sk-([A-Za-z0-9]{48}|(proj|svcacct|admin|None)-$b{40})"
+    formats="$formats|gh[pousr]_[A-Za-z0-9]{36}|ghs_[0-9]+_eyJ[A-Za-z0-9_-]{10}|github_pat_[A-Za-z0-9_]{36}"
+    formats="$formats|gl(pat|oas|dt|rt|rtr|cbt|jsrt|ptt|ft|imt|agent|wt|soat|ffct|hcat)-$b{20}"
+    formats="$formats|xoxb-[0-9]{10}|xox[abeoprs]-([0-9]+-)+[A-Za-z0-9]{20}|xapp-[0-9]+-[A-Z0-9]+-[0-9]+-[A-Za-z0-9]{20}|xwfp-[A-Za-z0-9-]{20}"
+    formats="$formats|-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----"
+    # A credential assignment: the name (optionally quoted, as in JSON), an
+    # optional type (password: string = "..."), = : := or =>, and one quoted
+    # word of 8 or more characters. The closing quote is part of the rule:
+    # "Password is required" is text for people. A value that starts with $,
+    # < or { is a reference or a placeholder.
+    local key="[Kk][Ee][Yy]"
+    local assign="([Pp][Aa][Ss][Ss][Ww]([Oo][Rr])?[Dd]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]([_-]?([Aa][Cc][Cc][Ee][Ss][Ss][_-]?)?${key})?"
+    assign="${assign}|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee]|[Ee][Nn][Cc][Rr][Yy][Pp][Tt][Ii][Oo][Nn]|[Ss][Ii][Gg][Nn][Ii][Nn][Gg])[_-]?${key})"
+    assign="$assign\\\\?[\"']?[[:space:]]*(:?[[:space:]]*[A-Za-z][A-Za-z0-9_.]*[?]?[[:space:]]*=|:=|=>|[=:])"
+    assign="${assign}[[:space:]]*\\\\?[\"'][^[:space:]\"'\$<{\\\\][^[:space:]\"']{7,}[\"']"
 
     # NUL bytes go first, so that UTF-16 text reads as ASCII. Bytes above
     # 127 become "?": BSD and busybox grep stop at an invalid UTF-8 byte
-    # and miss what follows it on the line.
+    # and miss what follows it on the line. awk drops the lines without any
+    # word the rules start from: 30 times faster than the full expression.
+    local words='AKIA|ASIA|sk-|gh[pousr]_|github_pat_|gl[a-z]+-|xox|xapp-|xwfp-|-----BEGIN'
+    words="$words|[Pp][Aa][Ss][Ss][Ww]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|$key"
     hits="$(
         set +e +o pipefail
         trap - ERR
-        LC_ALL=C tr -d '\000' | LC_ALL=C tr '\200-\377' '?' | LC_ALL=C grep -oE -e "$re"
+        LC_ALL=C tr -d '\000' | LC_ALL=C tr '\200-\377' '?' \
+            | LC_ALL=C awk "/$words/" | LC_ALL=C grep -oE -e "$formats|$assign"
         rcs=("${PIPESTATUS[@]}")
-        [[ "${rcs[0]}" -eq 0 && "${rcs[1]}" -eq 0 && "${rcs[2]}" -le 1 ]] || exit 2
-        exit "${rcs[2]}"
+        [[ "${rcs[0]}${rcs[1]}${rcs[2]}" == 000 && "${rcs[3]}" -le 1 ]] || exit 2
+        exit "${rcs[3]}"
     )" || status=$?
     [[ "$status" -eq 0 ]] || return "$status"
-
-    # Not secrets: a placeholder (a run of x or *), and a label: one
-    # capitalised word, or a word in another script.
-    local filler='xxxxxxxx|XXXXXXXX|[*]{8}'
-    local label="[\"'][A-Z?][a-z?-]+[.:!*]?[\"']\$"
-    while IFS= read -r hit; do
-        [[ "$hit" =~ $filler ]] && continue
-        kind=""
-        for ((i = 0; i < ${#forms[@]}; i++)); do
-            if [[ "$hit" =~ ${forms[i]} ]]; then
-                kind="${kinds[i]}"
-                break
-            fi
-        done
-        if [[ -z "$kind" ]]; then
-            [[ "$hit" =~ $label ]] && continue
-            kind="Possible credential assignment"
-        fi
-        printf '%s\n' "$kind"
-        return 0
-    done <<<"$hits"
-    return 1
+    hits="$(_cpf_secret_kind <<<"$hits")" || return 2
+    [[ -n "$hits" ]] || return 1
+    printf '%s\n' "$hits"
 }

@@ -34,6 +34,9 @@ UNKNOWN_RE = re.compile(OPEN + "([^" + CLOSE + "]*)" + CLOSE)
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?)=")
 PLAIN_RE = re.compile(r"[^\s\\'\"`$;&|()<>*?+@!]+")
+PARAM_PLAIN_RE = re.compile(r"[^\\'\"`$}]+")
+# ${name/...}, ${name#...} and the like: the rest is a pattern.
+PATTERN_OP_RE = re.compile(r"[!#]?(?:\w+|[@*])(?:\[[^\]]*\])?[/#%^,]")
 DQ_PLAIN_RE = re.compile(r"[^\\\"`$]+")
 MAX_DEPTH = 12
 
@@ -227,7 +230,7 @@ class Parser:
             self.pos += 1
             if c == "\\":
                 self.pos += 1
-            elif c == "'" and opener != "{":
+            elif c == "'":
                 e = text.find("'", self.pos)
                 if e < 0:
                     raise Unparseable("unterminated quote")
@@ -241,6 +244,44 @@ class Parser:
                 if level == 0:
                     return
         raise Unparseable("missing " + closer)
+
+    def read_parameter(self, quoted):
+        """Skip to after the } that ends a ${ already read.
+
+        Inside "${ }", bash reads ' as a quote, zsh as a plain character. It
+        is a quote around a single character ("${x#'"'}") and after an
+        operator that takes a pattern, but not in "${x:-it's}".
+        """
+        text, start = self.text, self.pos
+        while self.pos < len(text):
+            m = PARAM_PLAIN_RE.match(text, self.pos)
+            if m:
+                self.pos = m.end()
+                continue
+            c = text[self.pos]
+            pattern = bool(PATTERN_OP_RE.match(text, start, self.pos))
+            if c == "$":
+                self.read_dollar(Word(), quoted and not pattern)
+                continue
+            if c == "`":
+                self.read_backtick(Word(), quoted)
+                continue
+            self.pos += 1
+            if c == "}":
+                return
+            if c == "\\":
+                self.pos += 1
+            elif c == '"':
+                self.read_double(Word())
+            else:
+                e = text.find("'", self.pos)
+                if not quoted and e < 0:
+                    raise Unparseable("unterminated quote")
+                line_end = text.find("\n", self.pos)
+                same_line = e >= 0 and (line_end < 0 or e < line_end)
+                if not quoted or e == self.pos + 1 or (pattern and same_line):
+                    self.pos = e + 1
+        raise Unparseable("missing }")
 
     def read_dollar(self, word, quoted):
         """An expansion; self.pos is at the $."""
@@ -259,7 +300,7 @@ class Parser:
             word.parts.append(("sub", self.nested_list()))
         elif c == "{":
             self.pos += 1
-            self.balanced("{", "}")
+            self.read_parameter(quoted)
             inner = text[start + 2:self.pos - 1]
             if NAME_RE.fullmatch(inner):
                 word.parts.append(("var", inner))
@@ -293,7 +334,11 @@ class Parser:
             raise Unparseable("unterminated `")
         self.pos = m.end()
         inner = re.sub(r"\\([`$\\\"])" if quoted else r"\\([`$\\])", r"\1", m.group(1))
-        word.parts.append(("sub", Parser(inner, self.depth + 1).parse()))
+        try:
+            word.parts.append(("sub", Parser(inner, self.depth + 1).parse()))
+        except Unparseable:
+            # The shell reports it when it gets there, and goes on.
+            word.parts.append(("unknown", "` `"))
 
     def read_double(self, word, heredoc=False):
         """Text in double quotes, after the opening one; or a heredoc body."""
@@ -370,8 +415,18 @@ class Parser:
                     self.balanced("(", ")")
                     word.lit("()")
             elif literal_operators and c in "()<>|&":
-                word.lit(c)
-                self.pos += 1
+                # In [[ ]] an operator is a word of its own, ("]]&&"), except
+                # in a regular expression, which may hold ( ) and |.
+                if literal_operators == "regex" and c in "(|":
+                    self.pos += 1
+                    if c == "(":
+                        self.balanced("(", ")")
+                    word.lit(c)
+                    continue
+                if self.pos == start:
+                    word.lit(c)
+                    self.pos += 1
+                break
             elif c == "(" and ASSIGN_RE.fullmatch(word.bare() or ""):
                 # declare -a x=(...)
                 self.read_array()
@@ -581,6 +636,7 @@ class Parser:
                     raise Unparseable("bad array")
 
     def read_condition(self, cmd):
+        word = Word()
         while True:
             self.skip_blanks()
             if self.pos >= len(self.text):
@@ -589,7 +645,7 @@ class Parser:
                 self.newline()
                 continue
             start = self.pos
-            word = self.read_word(literal_operators=True)
+            word = self.read_word("regex" if word.bare() == "=~" else "words")
             if self.pos == start:
                 raise Unparseable("bad [[ ]]")
             cmd.words.append(word)

@@ -148,7 +148,9 @@ cpf_hook_fields() {
     esac
     # Held back until jq has succeeded: a jq that dies halfway must not
     # leave half a value in front of the next reader's.
-    if { out="$(jq -r "$filter" "$file")"; } 2>/dev/null; then
+    # And a jq that prints nothing may be one that does nothing.
+    if { out="$(jq -r "$filter" "$file")"; } 2>/dev/null \
+        && [[ -n "$out" || "$(jq -n 1 2>/dev/null </dev/null || true)" == 1 ]]; then
         printf '%s\n' "$out"
         return 0
     fi
@@ -179,9 +181,14 @@ PYTHON
 
 # Shown to the user (a hook's stderr is not, when it exits 0). Print at
 # most one per run: Claude Code reads the hook's stdout as one JSON object.
+# Through tr, not ${1//...}: bash 3.2 takes minutes for that on a long text.
 cpf_hook_user_note() {
-    local text="${1//[\"\\]/}"
-    text="${text//[[:cntrl:]]/ }"
+    local text
+    text="$(printf '%s' "$1" | LC_ALL=C tr -d '"\134' | LC_ALL=C tr '\000-\037\177' ' ')"
+    if [[ "${#text}" -gt 1000 ]]; then
+        text="$(printf '%s' "$text" | LC_ALL=C tr -d '\200-\377')"
+        text="${text:0:1000} ..."
+    fi
     echo "cpf: $text" >&2 || true
     printf '{"systemMessage": "cpf: %s"}\n' "$text"
 }
