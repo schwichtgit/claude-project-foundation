@@ -156,12 +156,12 @@ host_ci() {
             inc_end = block_end(inc)
             for (i = inc; i <= inc_end; i++) {
                 line = uncomment(L[i])
-                if (line ~ /project[\"\047]?[ \t]*:/) project = 1
+                if (line ~ /project["\047]?[ \t]*:/) project = 1
                 if (line ~ old || line ~ new) {
                     found++
                     at = i
-                    if (line ~ /file[\"\047]?[ \t]*:/ || line ~ /:\/\//) foreign = 1
-                    else if (line !~ /local[\"\047]?[ \t]*:/) bare = 1
+                    if (line ~ /file["\047]?[ \t]*:/ || line ~ /:\/\//) foreign = 1
+                    else if (line !~ /local["\047]?[ \t]*:/) bare = 1
                 }
             }
             if (!found) refuse("its include: does not include ci/gitlab/gitlab-ci-base.yml")
@@ -180,7 +180,7 @@ host_ci() {
                 sub(/^&[^ \t]+[ \t]*/, "", rest)
                 ind = ""
                 if (rest != "") {
-                    if (rest !~ /image[\"\047]?[ \t]*:/) refuse("its default: is written on one line and has no image")
+                    if (rest !~ /image["\047]?[ \t]*:/) refuse("its default: is written on one line and has no image")
                     status = "default: image:"
                 } else {
                     def_end = block_end(def)

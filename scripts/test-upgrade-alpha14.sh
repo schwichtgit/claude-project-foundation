@@ -670,6 +670,7 @@ if grep -qxF 'gitlab switch offered' "$L3N" \
 else
     fail "s3b: switch offer / diff"
     indent <"$L3N.switch.diff"
+    indent <"$L3N.host-ci.err"
 fi
 if cmp -s "$H3N/.gitlab-ci.yml" "$A14_GITLAB_CI" \
     && [[ ! -e "$H3N/$MISE_BASE" ]] \
