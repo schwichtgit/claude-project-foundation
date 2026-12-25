@@ -218,7 +218,7 @@ done
 mkdir -p "$WORK/nojq"
 for d in /bin /usr/bin; do
     for t in "$d"/*; do
-        [[ "${t##*/}" == jq || -e "$WORK/nojq/${t##*/}" ]] || ln -s "$t" "$WORK/nojq/${t##*/}"
+        [[ "${t##*/}" == jq || -e "$WORK/nojq/${t##*/}" ]] || ln -sf "$t" "$WORK/nojq/${t##*/}"
     done
 done
 # unread <label> <PATH> <file> <text>
