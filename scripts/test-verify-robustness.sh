@@ -280,12 +280,66 @@ new_project nojq "{$OFF}"
 mkdir -p "$WORK/nojq"
 for t in bash git dirname cat; do ln -sf "$(type -P "$t")" "$WORK/nojq/$t"; done
 TEST_PATH="$WORK/nojq" verify agent
-want "no jq: agent passes with a message, as documented" 0 "jq not found"
+want "no jq: agent fails and says how to install it" 2 "jq not found" "brew install jq"
 TEST_PATH="$WORK/nojq" verify ci
 want "no jq: ci fails" 2 "jq not found"
 stub "$WORK/nojq/jq" <<<'exit 1'
 TEST_PATH="$WORK/nojq" verify ci
-want "a jq that does not run (a shim without a version): ci fails and names it" 2 "jq does not run"
+want "a jq that does not run: ci fails and names it" 2 "jq does not run"
+stub "$WORK/nojq/jq" <<<'echo "mise ERROR No version is set for shim: jq" >&2; exit 1'
+for b in agent git ci; do
+    TEST_PATH="$WORK/nojq:$SYS" verify "$b"
+    want "$b: a shim without a version says so" 2 "no jq version is set here" "mise use -g jq"
+done
+printf '[tools]\n' >"$P/mise.toml"
+stub "$WORK/nojq/jq" <<<"echo 'mise ERROR Config files in $P/mise.toml are not trusted.' >&2; exit 1"
+for b in agent git ci; do
+    TEST_PATH="$WORK/nojq:$SYS" verify "$b"
+    want "$b: jq from an untrusted mise config names mise trust" 2 "cpf: mise does not trust $P/mise.toml; run: mise trust $P/mise.toml"
+    not_in_out "$b: and is no internal error" "internal error"
+done
+TEST_PATH="$WORK/nojq:$SYS" stop_hook '{"stop_hook_active": false}'
+want "the Stop hook blocks without a jq that runs" 2 "mise trust"
+TEST_PATH="$WORK/nojq:$SYS" stop_hook '{"last_assistant_message": "\"stop_hook_active\": true", "stop_hook_active" : false}'
+want "also when the message quotes the field" 2 "mise trust"
+TEST_PATH="$WORK/nojq:$SYS" stop_hook '{"stop_hook_active": true}'
+want "but only once" 0
+
+echo ""
+echo "=== 2b. a linter that cannot start is a missing tool ==="
+# As npm installs it, without node; and with a PATH node that is a shim.
+new_project nonode "{$OFF, \"prettier\": {\"include\": [\"**/*.md\"], \"severity\": \"warning\"}, \"markdownlint\": {\"include\": [\"**/*.md\"]}}"
+mkdir -p "$P/node_modules/.bin"
+for t in prettier markdownlint-cli2 eslint tsc; do
+    printf '#!/usr/bin/env node\nconsole.log(1)\n' >"$P/node_modules/.bin/$t"
+    chmod +x "$P/node_modules/.bin/$t"
+done
+echo '# a' >"$P/a.md"
+git -C "$P" add -A
+for b in agent git ci; do
+    a=()
+    [[ "$b" != git ]] || a=(--staged)
+    verify "$b" ${a[@]+"${a[@]}"}
+    want "$b: no node" 2 "FAIL: prettier cannot start" "FAIL: markdownlint-cli2 cannot start" "1 file(s) not checked"
+    not_in_out "$b: which is no finding in a file" "not formatted"
+done
+stub "$WORK/nodeshim/node" <<<'echo "mise ERROR No version is set for shim: node" >&2; exit 1'
+TEST_PATH="$WORK/nodeshim:$SYS_PATH" verify ci
+want "a node shim without a version" 2 "FAIL: prettier cannot start: mise ERROR No version"
+# shellcheck disable=SC2016  # the text of a script
+stub "$WORK/nodereal/node" <<<'[[ "$2" != --version ]] || exit 0; echo "[warn] a.md"; exit 1'
+TEST_PATH="$WORK/nodereal:$SYS_PATH" verify ci
+want "a linter that starts still reports its findings" 2 "WARN: prettier: files not formatted" "markdownlint reported issues"
+new_project noeslint "{\"verify-quality\": {\"severity\": \"error\", \"orchestrator\": \"none\", \"on_missing_runner\": \"warn\"}}"
+mkdir -p "$P/node_modules"
+cp -R "$WORK/nonode/node_modules/.bin" "$P/node_modules/.bin"
+echo '{"name": "x"}' >"$P/package.json"
+echo '{}' >"$P/tsconfig.json"
+echo 'export default []' >"$P/eslint.config.mjs"
+echo 'x' >"$P/a.js"
+git -C "$P" add -A
+verify agent
+want "ESLint and TypeScript without node follow on_missing_runner" 0 "WARN: ESLint (.): the linter cannot start" "WARN: TypeScript (.): node not found"
 
 echo ""
 echo "=== 3. task orchestrator ==="

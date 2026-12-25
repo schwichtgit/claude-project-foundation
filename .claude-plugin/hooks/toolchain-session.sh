@@ -7,7 +7,9 @@
 #   stale, HEAD trusted  the sync runs detached and this hook returns at once
 #   stale, not trusted   one line with the reason and the command
 # Where the line goes:
-#   SessionStart   plain stdout (Claude Code adds it to the context)
+#   SessionStart   JSON with both: hookSpecificOutput.additionalContext (the
+#                  context, where plain stdout would go too) and systemMessage
+#                  (shown to the user, who does not see the context)
 #   SubagentStart  JSON hookSpecificOutput.additionalContext (the
 #                  subagent's context; the docs list no plain-stdout form)
 #   CwdChanged     JSON systemMessage (stdout is not context; shown to
@@ -66,13 +68,15 @@ CWD="$(field cwd)"
 emit() {
     local s="$1"
     [[ -n "$s" ]] || return 0
-    if [[ "$EVENT" != CwdChanged && "$EVENT" != SubagentStart ]]; then
+    if [[ "$EVENT" != CwdChanged && "$EVENT" != SubagentStart && "$EVENT" != SessionStart ]]; then
         printf '%s\n' "$s"
         return 0
     fi
     s="$(printf '%s' "$s" | awk '{ gsub(/\\/, "&&"); gsub(/"/, "\\\""); gsub(/[[:cntrl:]]/, " "); printf "%s%s", (NR > 1 ? "\\n" : ""), $0 }')"
     if [[ "$EVENT" == CwdChanged ]]; then
         printf '{"systemMessage":"%s"}\n' "$s"
+    elif [[ "$EVENT" == SessionStart ]]; then
+        printf '{"systemMessage":"%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$s" "$s"
     else
         printf '{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"%s"}}\n' "$s"
     fi

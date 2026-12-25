@@ -293,13 +293,15 @@ _cpf_tc_run_step() { # <step> [dir]
             _CPF_MISE_PATH_DONE=0
             cpf_mise_path_prefix
             ;;
-        npm) _cpf_tc_exec "$CPF_TC_ROOT" npm ci --prefix "$CPF_TC_NODE_ROOT" || rc=$? ;;
+        npm)
+            _cpf_tc_have npm "a ${CPF_TC_NODE_LOCK:-package-lock.json}" "install Node.js (https://nodejs.org/)" || return 1
+            _cpf_tc_have node "a ${CPF_TC_NODE_LOCK:-package-lock.json}" "install Node.js (https://nodejs.org/)" || return 1
+            _cpf_tc_exec "$CPF_TC_ROOT" npm ci --prefix "$CPF_TC_NODE_ROOT" || rc=$?
+            ;;
         pnpm | yarn | bun)
             # The project's own manager, never npm in its place.
-            if ! command -v "$step" >/dev/null 2>&1; then
-                echo "cpf: $step is not installed (${CPF_TC_NODE_PM_SPEC:-$CPF_TC_NODE_LOCK}); install it (for example: corepack enable $step), then run the sync again" >&2
-                return 1
-            fi
+            _cpf_tc_have "$step" "a $CPF_TC_NODE_LOCK${CPF_TC_NODE_PM_SPEC:+ ($CPF_TC_NODE_PM_SPEC)}" \
+                "install it (for example: corepack enable $step)" || return 1
             local args=(install --frozen-lockfile)
             if [[ "$step" == yarn ]] && _cpf_tc_yarn_berry; then
                 args=(install --immutable)
@@ -307,13 +309,15 @@ _cpf_tc_run_step() { # <step> [dir]
             _cpf_tc_exec "$CPF_TC_ROOT/$CPF_TC_NODE_LOCKDIR" "$step" "${args[@]}" || rc=$?
             ;;
         uv)
-            if ! command -v uv >/dev/null 2>&1; then
-                echo "cpf: uv is not installed, and there is a uv.lock; install it (https://docs.astral.sh/uv/), then run the sync again" >&2
-                return 1
-            fi
+            _cpf_tc_have uv "a uv.lock" "install it (https://docs.astral.sh/uv/)" || return 1
+            # Of the shell that started this; uv warns that it is not .venv.
+            unset VIRTUAL_ENV
             _cpf_tc_uv_flags "$dir"
             _cpf_tc_exec "$CPF_TC_ROOT/$dir" uv sync --frozen --inexact \
                 ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} || rc=$?
+            if [[ "$rc" -ne 0 ]] && ! (cd "$CPF_TC_ROOT/$dir" && UV_PYTHON_DOWNLOADS=never uv python find) </dev/null >/dev/null 2>&1; then
+                echo "cpf: uv finds no Python that $([[ "$dir" == . ]] || echo "$dir/")pyproject.toml or .python-version accepts; run: $([[ "$dir" == . ]] && echo "uv python install" || echo "(cd $(printf '%q' "$dir") && uv python install)")" >&2
+            fi
             ;;
         custom) _cpf_tc_exec "$CPF_TC_ROOT" sh -c "$CPF_TC_SYNC_CMD" || rc=$? ;;
     esac
@@ -342,6 +346,66 @@ _cpf_tc_go_on() { # <kind>
 }
 _cpf_tc_head() { git -C "$CPF_TC_ROOT" rev-parse -q --verify HEAD 2>/dev/null || true; }
 
+# The programs a step runs (npm, pnpm and yarn are run by node; uv looks for
+# Python on PATH). A custom command can run any of them.
+_cpf_tc_step_tools() { # <step>
+    case "$1" in
+        npm | pnpm | yarn) printf '%s\n' "$1" node ;;
+        bun) printf 'bun\n' ;;
+        uv) printf '%s\n' uv python3 python ;;
+        custom) printf '%s\n' npm node pnpm yarn bun uv python3 python ;;
+    esac
+}
+
+# Take mise's shims off PATH: they run what the configuration of the
+# directory they are started in says, here that of the checkout. In their
+# place come the directories of the tools the user has active everywhere
+# (`mise bin-paths`, which installs nothing), asked for outside the checkout
+# and only when a step would run one of the shims. What the project's own
+# mise config pins comes first on PATH after its mise step.
+# _CPF_TC_SHIMMED: the names of those tools.
+_CPF_TC_SHIMMED=" "
+_cpf_tc_no_shims() {
+    local p s t dir newpath="" real="" put=0 IFS
+    _CPF_TC_SHIMMED=" "
+    [[ "$PATH:" == */mise/shims:* ]] || return 0
+    while IFS= read -r t; do
+        [[ "$(type -P "$t" 2>/dev/null)" != */mise/shims/* || "$_CPF_TC_SHIMMED" == *" $t "* ]] || _CPF_TC_SHIMMED+="$t "
+    done < <(echo jq; for s in "${CPF_TC_STEPS[@]:-}"; do _cpf_tc_step_tools "$s"; done)
+    if [[ "$_CPF_TC_SHIMMED" != " " ]] && command -v mise >/dev/null 2>&1; then
+        dir="$(cd -P "${HOME:-/}" 2>/dev/null && pwd -P)" || dir=/
+        [[ "$dir/" != "$(cd -P "$CPF_TC_ROOT" && pwd -P)"/* ]] || dir=/
+        while IFS= read -r p; do
+            [[ "$p" == /* && -d "$p" && "$p" != */mise/shims ]] || continue
+            real="${real:+$real:}$p"
+        done < <(cd "$dir" && mise bin-paths </dev/null 2>/dev/null)
+    fi
+    IFS=:
+    for p in $PATH; do
+        if [[ "$p" == */mise/shims ]]; then
+            [[ "$put" -eq 0 && -n "$real" ]] || continue
+            put=1
+            p="$real"
+        fi
+        newpath="${newpath:+$newpath:}$p"
+    done
+    unset IFS
+    PATH="$newpath"
+    export PATH
+}
+
+# Is <tool> there for a step? If not, one line with the command to run.
+_cpf_tc_have() { # <tool> <what needs it> <how to install it>
+    local name="$1" how="$3"
+    ! command -v "$1" >/dev/null 2>&1 || return 0
+    if [[ "$_CPF_TC_SHIMMED" == *" $1 "* ]]; then
+        [[ "$1" != npm ]] || name=node
+        how="here it is only a mise shim, which a sync does not use, and mise has no version of it outside this project; run: mise use -g $name"
+    fi
+    echo "cpf: $1 is not installed, and there is $2; $how, then run the sync again" >&2
+    return 1
+}
+
 # The sync itself, in the worker of _cpf_tc_run; pins.sh holds the lock.
 # <kind> is manual (an explicit ensure) or auto (a trigger). CPF_TC_HEAD: the
 # commit that was asked for. Returns 0 when the stamp was written.
@@ -355,16 +419,7 @@ _cpf_tc_sync() {
     # not about what an editor or a branch switch makes of it meanwhile.
     _cpf_tc_reread || return 1
     before="$CPF_TC_PINS"
-    # Shims resolve versions from the caller's directory and configs; the
-    # sync must run the real binaries (spec-gates #373).
-    local p newpath="" IFS=:
-    for p in $PATH; do
-        [[ "$p" == */mise/shims ]] && continue
-        newpath="${newpath:+$newpath:}$p"
-    done
-    unset IFS
-    PATH="$newpath"
-    export PATH
+    _cpf_tc_no_shims
     export CLAUDE_PROJECT_DIR="$CPF_TC_ROOT"
     # A mise config without mise: the one warning, and no mise step.
     cpf_mise_active || true

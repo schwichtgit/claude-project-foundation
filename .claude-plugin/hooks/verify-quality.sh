@@ -11,8 +11,8 @@
 #
 # Exit 0 = allow stop, exit 2 = block stop. A runtime that ends in any other
 # way did not finish its checks, so the stop is blocked: once, because the
-# next stop comes with stop_hook_active. Only an environment that cannot run
-# any check (no jq, no runtime) allows the stop.
+# next stop comes with stop_hook_active. So is one where no check can run (no
+# working jq, no runtime): the message says what to do.
 
 set -uo pipefail
 # With CDPATH set, cd prints the directory it goes to.
@@ -24,13 +24,9 @@ unset CDPATH
 INPUT="$(cat 2>/dev/null || echo "{}")"
 
 # Prevent infinite loops: a Stop hook that already blocked once lets the
-# session end.
-if command -v jq >/dev/null 2>&1; then
-    STOP_ACTIVE="$(printf '%s' "$INPUT" | jq -r '.stop_hook_active // "false"' 2>/dev/null || echo "false")"
-    if [[ "$STOP_ACTIVE" == "true" ]]; then
-        exit 0
-    fi
-elif [[ "$INPUT" =~ \"stop_hook_active\"[[:space:]]*:[[:space:]]*true ]]; then
+# session end. Without jq, which may be what blocked it. (In a string of the
+# input the quotes are escaped, so this matches only the field.)
+if [[ "$INPUT" =~ \"stop_hook_active\"[[:space:]]*:[[:space:]]*true ]]; then
     exit 0
 fi
 
@@ -47,8 +43,8 @@ RUNTIME="$(cpf_runtime_dir "$PROJECT_ROOT")"
 cpf_runtime_version_note "$PROJECT_ROOT"
 
 if [[ ! -f "$RUNTIME/verify.sh" ]]; then
-    echo "cpf: checks runtime not found at $RUNTIME; skipping" >&2
-    exit 0
+    echo "cpf: checks runtime not found at $RUNTIME; checks cannot run (reinstall the cpf plugin)" >&2
+    exit 2
 fi
 
 # In the background, so that a signal to this hook ends the checks too.

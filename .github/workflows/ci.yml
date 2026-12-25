@@ -131,6 +131,8 @@ jobs:
         run: bash scripts/test-commit-range.sh
       - name: Commit-msg hook test
         run: bash scripts/test-commit-msg.sh
+      - name: Git hooks on branches of older releases
+        run: bash scripts/test-older-branches.sh
       - name: Hook contract test
         run: bash scripts/test-hooks.sh
       - name: validate-bash hook test

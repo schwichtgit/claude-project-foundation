@@ -117,8 +117,8 @@ esac
 [[ -z "${CLAUDE_PROJECT_DIR:-}" ]] || export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
 export CPF_PROJECT_ROOT="$PROJECT_ROOT"
 
-if ! command -v jq >/dev/null 2>&1; then
-    echo "pins.sh: jq not found" >&2
+if ! cpf_jq_works; then
+    echo "pins.sh: $CPF_JQ_PROBLEM" >&2
     exit 2
 fi
 
@@ -533,6 +533,23 @@ check_node() { # <package> <policy hook>
 
 # --- CI files -----------------------------------------------------------------
 
+# Does the pipeline include <file>, one of ci/gitlab/? It does when another
+# GitLab file names it (or a pattern in that directory) outside a comment. A
+# base that an upgrade replaced can stay there and runs nowhere. Without a
+# .gitlab-ci.yml the pipeline is somewhere cpf does not know: yes.
+ci_file_included() {
+    local f
+    [[ -f "$PROJECT_ROOT/.gitlab-ci.yml" ]] || return 0
+    for f in "$PROJECT_ROOT"/.gitlab-ci.yml "$PROJECT_ROOT"/.gitlab-ci/*.yml "$PROJECT_ROOT"/ci/gitlab/*.yml; do
+        [[ -f "$f" && ! "$f" -ef "$1" ]] || continue
+        ! awk -v name="ci/gitlab/${1##*/}" '
+            { sub(/^[ \t]*#.*$/, ""); sub(/[ \t]#.*$/, "") }
+            index($0, name) || /ci\/gitlab\/[^ \t"]*\*/ || /(^|[\/" \t])\*\*/ { hit = 1; exit }
+            END { exit !hit }' "$f" || return 0
+    done
+    return 1
+}
+
 scan_ci() {
     local files=() f platform=""
     # Files of a platform the project does not use run nowhere.
@@ -547,7 +564,8 @@ scan_ci() {
         "$PROJECT_ROOT"/ci/gitlab/*.yml "$PROJECT_ROOT"/Jenkinsfile; do
         [[ -f "$f" ]] || continue
         case "$platform:${f#"$PROJECT_ROOT"/}" in
-            :* | github:.github/* | gitlab:.gitlab-ci* | gitlab:ci/gitlab/* | jenkins:Jenkinsfile) files+=("$f") ;;
+            :ci/gitlab/* | gitlab:ci/gitlab/*) ! ci_file_included "$f" || files+=("$f") ;;
+            :* | github:.github/* | gitlab:.gitlab-ci* | jenkins:Jenkinsfile) files+=("$f") ;;
         esac
     done
     [[ "${#files[@]}" -gt 0 ]] || return 0
@@ -682,6 +700,22 @@ is_linter() {
     esac
 }
 
+# The version of a tool on PATH, "none" when it is not there. Only of tools
+# known here: the config can name any program.
+path_version() { # <tool>
+    local cmd=("$1" --version) v
+    case "$1" in
+        go) cmd=(go version) ;;
+        python) cmd=(python3 --version) ;;
+        rust) cmd=(rustc --version) ;;
+        node | npm | pnpm | yarn | bun | uv | task | jq | shfmt | ruff | black | mypy | pytest | golangci-lint | actionlint) ;;
+        *) echo unknown ; return 0 ;;
+    esac
+    command -v "${cmd[0]}" >/dev/null 2>&1 || { echo none ; return 0; }
+    v="$("${cmd[@]}" 2>/dev/null </dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)" || v=""
+    printf '%s\n' "${v:-unknown}"
+}
+
 check_mise_toolchain() {
     [[ -n "$MISE_CONFIG_PATH" ]] || return 0
     local key short decl pin src in_file tool version inst from msg v i
@@ -701,7 +735,7 @@ check_mise_toolchain() {
         src="${CPF_MISE_PIN_SOURCE:-$in_file}"
         check_mise_lock "$key"
         if [[ -n "$MISE_WHY" ]]; then
-            add_tool "$key" unpinned PATH "$pin" unknown
+            add_tool "$key" unpinned PATH "$pin" "$(path_version "$short")"
             add_finding unpinned "$key" "$in_file declares $key $decl but $MISE_WHY; runs from PATH" "$MISE_FIX"
             continue
         elif cpf_mise_broken; then

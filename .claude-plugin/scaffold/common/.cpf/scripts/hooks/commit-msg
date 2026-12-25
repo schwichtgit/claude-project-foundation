@@ -39,8 +39,37 @@ cpf_projects() {
         [[ ! -f "$top/$sub/.cpf/runtime/verify.sh" ]] || printf '%s\n' "$top/$sub"
     done
 }
-PROJECT="$(cpf_projects)"
-CHECK="${PROJECT%%$'\n'*}/.cpf/runtime/commit-check.sh"
+PROJECTS="$(cpf_projects)"
+TOP="$(git rev-parse --show-toplevel)"
+
+# .git/hooks is shared by every worktree and branch, also by those on an older
+# cpf release, whose .cpf/runtime lacks what this hook needs, or that have
+# none. They get their own hook: prints its path when the branch has one,
+# known by its opening comment (scripts/hooks/ can be the project's). Never a
+# hook with the marker: it would look here again.
+cpf_older_hook() { # <hook>
+    local f head
+    for f in "$TOP/.cpf/scripts/hooks/$1" "$TOP/scripts/hooks/$1"; do
+        [[ -f "$f" && "${CPF_OLDER_HOOK:-}" != "$f" ]] || continue
+        head="$(sed -n '1,8p' "$f")"
+        ! grep -q '^# cpf-managed-hook' <<<"$head" || continue
+        grep -qE '^# (Git commit-msg hook|Checks staged files for forbidden files, secrets, and lint issues)' <<<"$head" || continue
+        printf '%s\n' "$f"
+        return 0
+    done
+    return 1
+}
+# The first project whose runtime has the secret rules (since alpha.15).
+RULES=""
+while IFS= read -r PROJECT; do
+    [[ -z "$PROJECT" || -n "$RULES" || ! -f "$PROJECT/.cpf/runtime/lib/cpf-secrets.sh" ]] \
+        || RULES="$PROJECT/.cpf/runtime/lib/cpf-secrets.sh"
+done <<<"$PROJECTS"
+if [[ -z "$RULES" ]] && OLDER="$(cpf_older_hook commit-msg)"; then
+    CPF_OLDER_HOOK="$OLDER" exec bash "$OLDER" "$@"
+fi
+
+CHECK="${PROJECTS%%$'\n'*}/.cpf/runtime/commit-check.sh"
 if [[ ! -f "$CHECK" ]]; then
     # .git/hooks is shared by every worktree: a branch cut before the
     # runtime was added gets this hook without the runtime. Fail rather

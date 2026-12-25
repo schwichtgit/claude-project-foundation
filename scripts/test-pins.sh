@@ -721,7 +721,7 @@ H="$(new_host platform)"
 mkdir -p "$H/.github/workflows" "$H/ci/gitlab"
 echo '      - run: npm install -g prettier' >"$H/.github/workflows/ci.yml"
 echo '    - npm install -g prettier' >"$H/ci/gitlab/x.yml"
-echo '    - npm install -g prettier' >"$H/.gitlab-ci.yml"
+printf '    - npm install -g prettier\ninclude:\n  - local: /ci/gitlab/x.yml\n' >"$H/.gitlab-ci.yml"
 echo '  sh "npm install -g prettier"' >"$H/Jenkinsfile"
 ci_files() { field "$H" '[.findings[].subject | select(test(":1$"))] | sort | join(" ")'; }
 for want in "github=.github/workflows/ci.yml:1" "gitlab=.gitlab-ci.yml:1 ci/gitlab/x.yml:1" "jenkins=Jenkinsfile:1" \
@@ -735,6 +735,19 @@ for want in "github=.github/workflows/ci.yml:1" "gitlab=.gitlab-ci.yml:1 ci/gitl
         fail "CI files, platform '${want%%=*}': $(ci_files)"
     fi
 done
+
+# A base in ci/gitlab/ that the pipeline does not include runs nowhere.
+echo gitlab >"$H/.specforge-ci-platform"
+ci_case() { # <label> <expected> <.gitlab-ci.yml text>
+    printf '%s\n' "$3" >"$H/.gitlab-ci.yml"
+    if [[ "$(ci_files)" == "$2" ]]; then pass "$1"; else fail "$1: $(ci_files)"; fi
+}
+ci_case "a GitLab file that is not included any more is not reported" "" $'include:\n  - local: ci/gitlab/y.yml\n  # - local: ci/gitlab/x.yml'
+ci_case "one included by a pattern is" "ci/gitlab/x.yml:1" $'include:\n  - local: "/ci/gitlab/*.yml"'
+printf 'include: {local: ci/gitlab/x.yml}\n' >"$H/ci/gitlab/y.yml"
+ci_case "and one included by an included file" "ci/gitlab/x.yml:1" $'include:\n  - local: ci/gitlab/y.yml'
+rm "$H/.gitlab-ci.yml" "$H/ci/gitlab/y.yml"
+if [[ "$(ci_files)" == "ci/gitlab/x.yml:1" ]]; then pass "without a .gitlab-ci.yml every file counts"; else fail "no .gitlab-ci.yml: $(ci_files)"; fi
 
 # --- CDPATH: cd then prints the directory into $(cd ... && pwd).
 H="$(new_host cdpath)"

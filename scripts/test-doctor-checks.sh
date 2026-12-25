@@ -95,6 +95,30 @@ if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "a declined chan
 rm "$H/.cpf/kept-files.txt"
 if ! grep -q 'older cpf version' <<<"$(doctor "$H")"; then pass "no record, no warning"; else fail "kept files without a record"; fi
 
+# Linters the project installs are not on PATH; pins.sh finds them.
+H="$(host pins none 'true')"
+cp -R "$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime" "$H/.cpf/runtime"
+git -C "$H" init -q
+jq '.hooks += {prettier: {include: ["**/*.md"]}}' "$H/.cpf/policy.json" >"$H/p" && mv "$H/p" "$H/.cpf/policy.json"
+echo '{"devDependencies": {"prettier": "3.3.3"}}' >"$H/package.json"
+echo '{"lockfileVersion": 3, "packages": {"node_modules/prettier": {"version": "3.3.3"}}}' >"$H/package-lock.json"
+mkdir -p "$H/node_modules/prettier" "$H/node_modules/.bin" "$WORKDIR/sys"
+echo '{"version": "3.3.3"}' >"$H/node_modules/prettier/package.json"
+printf '#!/bin/sh\necho 3.3.3\n' >"$H/node_modules/.bin/prettier"
+chmod +x "$H/node_modules/.bin/prettier"
+for d in /usr/sbin /sbin /usr/bin /bin; do ln -s "$d"/* "$WORKDIR/sys/" 2>/dev/null || true; done
+rm -f "$WORKDIR"/sys/{prettier,jq,mise}
+ln -s "$(_cpf_test_real_bin jq)" "$WORKDIR/sys/jq"
+OUT="$(PATH="$WORKDIR/sys" doctor "$H")"
+if grep -q 'PASS  prettier 3.3.3 (package-lock.json)' <<<"$OUT"; then
+    pass "a linter in node_modules is not missing"
+else
+    fail "prettier in node_modules: $(grep prettier <<<"$OUT")"
+fi
+rm -r "$H/node_modules"
+OUT="$(PATH="$WORKDIR/sys" doctor "$H")"
+if grep -q 'WARN  prettier -- missing' <<<"$OUT"; then pass "without it, it is"; else fail "no node_modules: $OUT"; fi
+
 # Without the plugin there is no list of tools. The rest is checked.
 mkdir "$WORKDIR/fake"
 bare() { # <what claude lists>: sets RC and OUT

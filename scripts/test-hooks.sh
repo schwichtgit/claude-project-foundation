@@ -545,6 +545,33 @@ for f in "${FMT_NAMES[@]}"; do
 done
 formatted "$FMT/repo/svc" "$FMT/repo/svc"
 check "Stop in a subproject formats its files only" 0 test "$(cat "$FMT_LOG")" = "$FMT/repo/svc/z.go"
+# What is staged stays; a file staged as a whole is named.
+STG="$FMT/stg"
+mkdir -p "$STG/.cpf"
+printf '{"hooks":{}}\n' >"$STG/.cpf/policy.json"
+cat >"$FMT/bin/gofmt" <<'EOF'
+#!/bin/bash
+printf 'formatted\n' >>"${@: -1}"
+EOF
+git -C "$STG" init -q -b feat
+for f in whole.go "my part.go" "my whole.go" never.go clean.go; do echo a >"$STG/$f"; done
+git -C "$STG" add -A
+git -C "$STG" commit -q -m "chore: init"
+for f in whole.go "my part.go" "my whole.go" never.go; do echo b >>"$STG/$f"; done
+git -C "$STG" add whole.go "my part.go" "my whole.go"
+echo c >>"$STG/my part.go"
+INDEX="$(git -C "$STG" ls-files -s)"
+stg_note() { (cd "$STG" && echo '{}' | CLAUDE_PROJECT_DIR="$STG" PATH="$FMT/bin:$PATH" bash "$HOOKS_ABS/format-changed.sh" 2>/dev/null); }
+NOTE="$(stg_note)"
+check "format-changed leaves the index alone" 0 test "$(git -C "$STG" ls-files -s)" = "$INDEX"
+check "and names the files staged before they were formatted" 0 test \
+    "$(jq -r '.systemMessage | sub(".*unformatted one: "; "")' <<<"$NOTE" 2>/dev/null)" \
+    = "my whole.go, whole.go. To stage the formatted version: git add -- 'my whole.go' whole.go"
+check "not again at the next stop" 0 test -z "$(stg_note)"
+# shellcheck disable=SC2016  # the text of a script
+printf '#!/bin/bash\nprintf "%%s\\n" "${@: -1}" >>"$FMT_LOG"\n' >"$FMT/bin/gofmt"
+git -C "$STG" add -A
+check "nothing when the formatter changes nothing" 0 test -z "$(stg_note)"
 # A relative path with no package.json above it: the walk must end.
 echo x >"$FMT/plain/q.md"
 # shellcheck disable=SC2329  # called through check

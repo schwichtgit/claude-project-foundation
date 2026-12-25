@@ -51,8 +51,8 @@
 # Exit codes: 0 pass (possibly with warnings), 2 at least one check failed.
 # A check that has files in scope but cannot run fails. So does a run that
 # stops before it is finished (an internal error): at every boundary,
-# nothing that was not checked may pass. Only an environment that cannot run
-# any check, one without jq, lets the agent boundary through.
+# nothing that was not checked may pass. That includes an environment that
+# cannot run any check, one without a jq that runs.
 #
 # Paths: the project root is $CLAUDE_PROJECT_DIR, else the nearest directory
 # with a .cpf/ from the current one up to the top of the repository, else that
@@ -107,18 +107,6 @@ esac
 FILE_MODE="$STAGED_MODE"
 if [[ "$BOUNDARY" == "ci" && "$STAGED_MODE" == "all" ]]; then
     FILE_MODE="--tracked"
-fi
-
-# jq must run, not only exist: a version manager's shim without a version
-# fails on every call, and an unread policy turns the linters off.
-if ! jq -n . >/dev/null 2>&1; then
-    if command -v jq >/dev/null 2>&1; then
-        echo "cpf: jq does not run ($(command -v jq)); checks cannot run (run /cpf:specforge doctor)" >&2
-    else
-        echo "cpf: jq not found; checks cannot run (run /cpf:specforge doctor)" >&2
-    fi
-    [[ "$BOUNDARY" == "agent" ]] && exit 0
-    exit 2
 fi
 
 # Commands run in the background read the stdin they are given: it must exist.
@@ -199,6 +187,14 @@ if [[ -n "${GIT_INDEX_FILE:-}" && "$GIT_INDEX_FILE" != /* ]]; then
     export GIT_INDEX_FILE
 fi
 export CPF_PROJECT_ROOT="$PROJECT_ROOT"
+# jq must run, not only exist: a version manager's shim without a version
+# fails on every call, and an unread policy turns the linters off.
+if ! cpf_jq_works; then
+    echo "cpf: $CPF_JQ_PROBLEM" >&2
+    _CPF_FINISHED=1
+    FAILED=1
+    exit 2
+fi
 # In a partial clone git would fetch an object it lacks.
 [[ "$BOUNDARY" != "git" ]] || export GIT_NO_LAZY_FETCH=1
 
@@ -282,7 +278,7 @@ _cpf_gate_tool() {
 }
 
 _cpf_gate_end() {
-    local t1 verdict detail=""
+    local t1 verdict tool detail=""
     [[ -n "$_CPF_GATE_ID" ]] || return 0
     _cpf_section_end "$_CPF_GATE_ID"
     t1="$(_cpf_now_ms)"
@@ -299,12 +295,17 @@ _cpf_gate_end() {
         # What the gate's failing checks printed; the last output otherwise.
         detail="$(_cpf_tail 60 300 <<<"${_CPF_GATE_LOG:-${_CPF_OUT:-}}")" || detail=""
     fi
+    # Which mise config, as pins.sh says it.
+    tool="$(_cpf_gate_tool)"
+    if [[ "${CPF_TOOL_SOURCE:-}" == mise ]] && cpf_mise_pin "${tool##*/}"; then
+        CPF_TOOL_SOURCE="mise (${CPF_MISE_PIN_SOURCE:-$CPF_MISE_DECLARED_IN})"
+    fi
     jq -nc --arg id "$_CPF_GATE_ID" --arg title "$_CPF_GATE_TITLE" --arg verdict "$verdict" \
         --argjson ms "$((t1 - _CPF_GATE_T0))" \
         --argjson failed "$((FAILED - _CPF_GATE_F0))" \
         --argjson warnings "$((WARNINGS - _CPF_GATE_W0))" \
         --argjson checks "$((CHECKS_RUN - _CPF_GATE_C0))" --arg files "${CPF_GATE_FILES:-}" \
-        --arg tool "$(_cpf_gate_tool)" --arg source "${CPF_TOOL_SOURCE:-}" \
+        --arg tool "$tool" --arg source "${CPF_TOOL_SOURCE:-}" \
         --arg detail "$detail" \
         '{id: $id, title: $title, verdict: $verdict, duration_ms: $ms,
           failed: $failed, warnings: $warnings, checks: $checks,
@@ -1331,7 +1332,12 @@ run_legacy_walk_and_detect() {
             # package (an unrelated one, for `tsc`) when none is installed.
             if [[ -f "$dir/tsconfig.json" ]]; then
                 if cpf_node_dir_tool "$rel_dir" tsc typescript; then
-                    run_check --in "$dir" "TypeScript ($rel_dir)" "${CPF_TOOL_CMD[@]}" --noEmit
+                    if [[ "${CPF_TOOL_CMD[0]}" != env ]] && ! command -v node >/dev/null 2>&1; then
+                        _cpf_runner_missing --fix "install Node.js, or pin node with mise" \
+                            "TypeScript ($rel_dir): node not found; types not checked"
+                    else
+                        run_check --in "$dir" "TypeScript ($rel_dir)" "${CPF_TOOL_CMD[@]}" --noEmit
+                    fi
                 elif [[ -n "$CPF_TOOL_PIN_ERROR" ]]; then
                     _cpf_pin_broken typescript "$CPF_TOOL_PIN_ERROR" || true
                 elif jq -e '(.devDependencies // {}) + (.dependencies // {}) | has("typescript")' \
@@ -1769,6 +1775,11 @@ _cpf_node_tool_missing() {
         "or turn it off: remove hooks.$2 from .cpf/policy.json. Pins: bash .cpf/runtime/pins.sh report"
 }
 
+_cpf_node_cannot_start() { # <tool>
+    _cpf_tool_missing "$1 cannot start: $_CPF_START_ERROR; $_CPF_COUNT file(s) not checked" \
+        "it is installed, but node does not run here: install Node.js, or pin node with mise"
+}
+
 # A tool ran from an unpinned source. Warns at every boundary; pins.sh
 # does the version comparison and the enforcement.
 _cpf_unpinned() {
@@ -1793,6 +1804,26 @@ _cpf_pin_broken() {
     _CPF_GATE_LOG+="FAIL: $tool $why"$'\n'
     echo "  FAIL: $tool $why; files not checked with an unpinned fallback" >&2
     return 1
+}
+
+# After a linter (CPF_TOOL_CMD) failed in <dir>: could it start at all? A
+# node_modules/.bin program without node, a script whose Python is gone or a
+# shim without a version found nothing; it is a missing tool. Asked with
+# --version, because xargs hides the exit status and the messages differ.
+# Returns 0 with the message as _CPF_START_ERROR when it cannot start.
+_CPF_START_ERROR=""
+_cpf_cannot_start() { # <dir>
+    local rc="$_CPF_RC" out="$_CPF_OUT" bad=1
+    [[ "$rc" -ne 0 ]] || return 1
+    _cpf_capture_in "$CPF_LINT_ROOT/$1" _cpf_in_tree_env "${CPF_TOOL_CMD[@]}" --version </dev/null
+    if [[ "$_CPF_RC" -eq 126 || "$_CPF_RC" -eq 127 ]] \
+        || { [[ "$_CPF_RC" -ne 0 ]] && grep -qi 'no version is set' <<<"$_CPF_OUT"; }; then
+        bad=0
+        _CPF_START_ERROR="$(awk 'NF { print substr($0, 1, 200); exit }' <<<"$_CPF_OUT")"
+    fi
+    _CPF_RC="$rc"
+    _CPF_OUT="$out"
+    return "$bad"
 }
 
 # Map a nonzero tool result through a severity. Args: label severity.
@@ -1876,6 +1907,12 @@ run_shellcheck_pass() {
         echo "  PASS"
         return 0
     fi
+    CPF_TOOL_CMD=("${sc_cmd[@]}")
+    if _cpf_cannot_start .; then
+        _cpf_tool_missing "shellcheck cannot start: $_CPF_START_ERROR; $_CPF_COUNT file(s) not checked" \
+            "install it again. Pins: bash .cpf/runtime/pins.sh report"
+        return 0
+    fi
     _cpf_report_failure "shellcheck reported issues" "$(_cpf_tool_severity shellcheck)"
 }
 
@@ -1906,6 +1943,10 @@ run_prettier_pass() {
     _CPF_PRETTIER_RAN=1
     if [[ "$_CPF_RC" -eq 0 ]]; then
         echo "  PASS"
+        return 0
+    fi
+    if _cpf_cannot_start .; then
+        _cpf_node_cannot_start prettier
         return 0
     fi
     _cpf_report_failure "prettier: files not formatted" "$(_cpf_tool_severity prettier)"
@@ -1939,6 +1980,10 @@ run_markdownlint_pass() {
     _cpf_capture_files --prefix : . "$_CPF_LIST" "${CPF_TOOL_CMD[@]}" --no-globs
     if [[ "$_CPF_RC" -eq 0 ]]; then
         echo "  PASS"
+        return 0
+    fi
+    if _cpf_cannot_start .; then
+        _cpf_node_cannot_start markdownlint-cli2
         return 0
     fi
     _cpf_report_failure "markdownlint reported issues" "$(_cpf_tool_severity markdownlint)"
@@ -2042,11 +2087,14 @@ _cpf_eslint_config() {
     done
 }
 
-# Verdict of one language linter run. Args: label, policy section.
+# Verdict of one language linter run. Args: label, policy section; for a
+# linter in CPF_TOOL_CMD also its directory and how to make it start.
 _cpf_lint_result() {
     CHECKS_RUN=$((CHECKS_RUN + 1))
     if [[ "$_CPF_RC" -eq 0 ]]; then
         _cpf_say "  PASS: $1"
+    elif [[ -n "${3:-}" ]] && _cpf_cannot_start "$3"; then
+        _cpf_runner_missing --fix "$4" "$1: the linter cannot start: $_CPF_START_ERROR; files not checked"
     else
         _cpf_report_failure "$1" "$(_cpf_tool_severity "$2")"
     fi
@@ -2116,7 +2164,7 @@ _cpf_eslint_group() {
         _cpf_say "  WARN: ESLint also reads $_CPF_OUTSIDE, outside the repository, which CI does not have; set \"root\": true in the project's .eslintrc" >&2
     fi
     _cpf_capture_files "$d" "$list" "${CPF_TOOL_CMD[@]}" --quiet
-    _cpf_lint_result "ESLint ($d)" eslint
+    _cpf_lint_result "ESLint ($d)" eslint "$d" "install Node.js, or pin node with mise"
 }
 
 # What a pyproject.toml or requirements file says about tools: without
@@ -2341,7 +2389,7 @@ _cpf_lint_python_tool() {
             if [[ "$tool" == "black" && "$_CPF_RC" -ne 0 ]]; then
                 _cpf_black_walk "$d" "$list" "${CPF_TOOL_CMD[@]}" "$@"
             fi
-            _cpf_lint_result "$label" "$tool"
+            _cpf_lint_result "$label" "$tool" "$d" "make its environment again (uv sync --frozen)"
             ;;
         1)
             if [[ -n "${CPF_TOOL_PIN_ERROR:-}" ]]; then
@@ -2921,17 +2969,28 @@ _cpf_check_policy_file
 # Tools the project pins with mise run as the mise copy in every check at
 # every boundary: their directories go first on PATH, and a declared tool
 # that is not installed, or that mise resolves to another version, fails the
-# run (no PATH fallback). When mise refuses (config not trusted, a mise
-# command fails) the pinned tools are unknown: the run stops here with one
-# line, as it does on a stale toolchain. Without a mise config this calls
-# nothing and prints nothing; without mise it warns once (lib/cpf-mise.sh).
+# run (no PATH fallback). At the agent and git boundaries a missing install is
+# the toolchain-stamp gate's to report: one line per cause. When mise refuses
+# (config not trusted, a mise command fails) the pinned tools are unknown: the
+# run stops here with one line, as it does on a stale toolchain. Without a mise
+# config this calls nothing and prints nothing; without mise it warns once
+# (lib/cpf-mise.sh).
 CPF_MISE_FATAL=0
 CPF_MISE_FAILED_TOOLS=""
+CPF_MISE_PENDING=""
+_cpf_stamp_gate=0
+[[ "$BOUNDARY" == "ci" || ! -f "$CPF_RUNTIME_DIR/lib/cpf-toolchain.sh" ]] || _cpf_stamp_gate=1
 if cpf_mise_active; then
     _cpf_gate_begin toolchain "Toolchain (mise)"
-    cpf_mise_check_installs
+    cpf_mise_check_installs "$([[ "$_cpf_stamp_gate" -eq 0 ]] || echo later)"
     FAILED=$((FAILED + CPF_MISE_FAILED))
     CHECKS_RUN=$((CHECKS_RUN + 1))
+    _cpf_gate_end
+elif [[ "$_CPF_MISE_STATE" == missing ]]; then
+    # cpf_mise_active has printed the line.
+    _cpf_gate_begin toolchain "Toolchain (mise)"
+    WARNINGS=$((WARNINGS + 1))
+    _CPF_GATE_LOG="WARN: ${_CPF_MISE_CONFIG#"$PROJECT_ROOT"/} present but mise not found; tools from PATH"
     _cpf_gate_end
 fi
 if [[ "$CPF_MISE_FATAL" -eq 1 ]]; then
@@ -2963,10 +3022,28 @@ _cpf_toolchain_gate() {
         rc=0
         cpf_toolchain_wait "$max" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
+            # The sync may have installed what was missing.
+            if [[ -n "$CPF_MISE_PENDING" ]]; then
+                _CPF_MISE_PATH_DONE=0
+                cpf_mise_check_installs later 2>/dev/null
+                CPF_MISE_FAILED=0
+                if [[ "$CPF_MISE_FATAL" -eq 1 ]]; then
+                    echo "$_CPF_OUT" >&2
+                    FAILED=$((FAILED + 1))
+                    return 1
+                fi
+            fi
             cpf_toolchain_status || rc=$?
         fi
     fi
     CHECKS_RUN=$((CHECKS_RUN + 1))
+    # Not part of a sync (toolchain.sync_command): said here.
+    if [[ -n "$CPF_MISE_PENDING" && "$rc" -ne 3 && " $CPF_TC_STALE_STEPS " != *" mise "* ]]; then
+        CPF_MISE_FAILED=0
+        cpf_mise_pending
+        FAILED=$((FAILED + CPF_MISE_FAILED))
+        CPF_MISE_REPORTED="$CPF_MISE_FAILED_TOOLS"
+    fi
     case "$rc" in
         0) return 0 ;;
         3)
@@ -2982,7 +3059,7 @@ _cpf_toolchain_gate() {
     FAILED=$((FAILED + 1))
     return 1
 }
-if [[ "$BOUNDARY" != "ci" && -f "$CPF_RUNTIME_DIR/lib/cpf-toolchain.sh" ]]; then
+if [[ "$_cpf_stamp_gate" -eq 1 ]]; then
     # shellcheck source=lib/cpf-toolchain.sh
     # shellcheck disable=SC1091
     source "$CPF_RUNTIME_DIR/lib/cpf-toolchain.sh"

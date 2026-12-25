@@ -187,17 +187,26 @@ _cpf_mise_message() {
          END { if (!found) print (first == "" ? "no output" : first) }' "$1" | cut -c1-240
 }
 
+# mise does not trust a config, as its output <text> says: the same.
+cpf_mise_untrusted() { # <text>
+    local path
+    # mise names the file, which need not be the first config.
+    path="$(awk 'match($0, /Config files in .* are not trusted/) {
+        print substr($0, RSTART + 16, RLENGTH - 32); exit }' <<<"$1")"
+    # shellcheck disable=SC2088  # a literal ~ in the message
+    [[ "$path" != "~/"* ]] || path="$HOME/${path#"~/"}"
+    [[ "$path" == /* ]] || path="${_CPF_MISE_CONFIG:-$(cpf_mise_config || printf '%s\n' "$CPF_PROJECT_ROOT")}"
+    # The message is a command to paste.
+    [[ "$path" =~ ^[A-Za-z0-9_./@%+=:,-]+$ ]] || path="'$path'"
+    _CPF_MISE_STATE=untrusted
+    CPF_MISE_ERROR="mise does not trust $path; run: mise trust $path"
+}
+
 # mise refused: set the state and CPF_MISE_ERROR. Args: command rc stderr-file.
 _cpf_mise_refused() {
-    local what="$1" rc="$2" errfile="$3" path
+    local what="$1" rc="$2" errfile="$3"
     if grep -qi 'not trusted' "$errfile"; then
-        # mise names the file, which need not be the first config.
-        path="$(sed -n 's/.*Config files in \(.*\) are not trusted.*/\1/p' "$errfile" | head -n 1)"
-        [[ "$path" == /* ]] || path="${_CPF_MISE_CONFIG:-$CPF_PROJECT_ROOT}"
-        # The message is a command to paste.
-        [[ "$path" =~ ^[A-Za-z0-9_./@%+=:,-]+$ ]] || path="'$path'"
-        _CPF_MISE_STATE=untrusted
-        CPF_MISE_ERROR="mise does not trust $path; run: mise trust $path"
+        cpf_mise_untrusted "$(<"$errfile")"
     else
         _CPF_MISE_STATE=failed
         CPF_MISE_ERROR="mise $what failed (rc=$rc): $(_cpf_mise_message "$errfile")"
@@ -513,7 +522,12 @@ _cpf_mise_accepts() {
 # another version. Sets CPF_MISE_FAILED (count), CPF_MISE_FAILED_TOOLS
 # (short names), and _CPF_OUT (the lines, for the gate record). No output
 # and no mise call without an active mise; always returns 0.
-cpf_mise_check_installs() {
+# <later>: do not report the missing installs, only set CPF_MISE_PENDING. The
+# toolchain-stamp gate says "stale" for them, with the command that installs
+# everything; cpf_mise_pending reports them when it did not.
+CPF_MISE_PENDING=""
+cpf_mise_check_installs() { # [later]
+    CPF_MISE_PENDING=""
     CPF_MISE_FAILED=0
     CPF_MISE_FATAL=0
     CPF_MISE_FAILED_TOOLS=""
@@ -526,16 +540,24 @@ cpf_mise_check_installs() {
         _cpf_mise_fail_line "$CPF_MISE_ERROR"
         return 0
     fi
-    local tool version src msg
-    while read -r tool version src; do
-        [[ -n "$tool" ]] || continue
-        _cpf_mise_fail_line "$tool $version is pinned in $src but not installed; run: mise install" "$tool"
-    done <<<"$CPF_MISE_MISSING"
+    local tool msg
+    CPF_MISE_PENDING="$CPF_MISE_MISSING"
+    [[ "${1:-}" == later ]] || cpf_mise_pending
     while IFS="$_CPF_MISE_SEP" read -r tool msg; do
         [[ -n "$tool" ]] || continue
         _cpf_mise_fail_line "$tool: $msg" "$tool"
     done <<<"$CPF_MISE_DRIFT"
     return 0
+}
+
+# One FAIL line per tool in CPF_MISE_PENDING. Adds to CPF_MISE_FAILED.
+cpf_mise_pending() {
+    local tool version src
+    while read -r tool version src; do
+        [[ -n "$tool" ]] || continue
+        _cpf_mise_fail_line "$tool $version is pinned in $src but not installed; run: mise install" "$tool"
+    done <<<"$CPF_MISE_PENDING"
+    CPF_MISE_PENDING=""
 }
 
 _cpf_mise_fail_line() { # <message> [tool]

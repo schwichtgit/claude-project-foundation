@@ -338,7 +338,9 @@ install_copy() { # <hook> <destination>
     mv -f "$2.cpf-new" "$2"
 }
 
-LINES=()
+# "<owner> <hook>" per missing line. (Not named LINES: with a terminal, bash
+# writes its height into that one.)
+TO_ADD=()
 NOT_RUN=0
 for hook in "${HOOKS[@]}"; do
     dst="$GIT_HOOKS_DIR/$hook"
@@ -364,7 +366,7 @@ for hook in "${HOOKS[@]}"; do
         hook_state "$hook"
     fi
     if [[ "$STATE" == line ]]; then
-        LINES+=("$OWNER $hook")
+        TO_ADD+=("$OWNER $hook")
         continue
     elif [[ "$STATE" == manager ]]; then
         NOT_RUN=1
@@ -421,8 +423,8 @@ fi
 
 if [[ "$NOT_RUN" -eq 1 ]]; then
     echo "NOT ACTIVE: git runs no hook named \"Not run\" above in this checkout until husky has written its files."
-    [[ "${#LINES[@]}" -gt 0 ]] || exit 3
-elif [[ "${#LINES[@]}" -eq 0 ]]; then
+    [[ "${#TO_ADD[@]}" -gt 0 ]] || exit 3
+elif [[ "${#TO_ADD[@]}" -eq 0 ]]; then
     echo "Done."
     exit 0
 fi
@@ -431,7 +433,7 @@ fi
 # must not hide a failure.
 print_lines() {
     local entry owner hook cmd file last=""
-    for entry in "${LINES[@]}"; do
+    for entry in "${TO_ADD[@]}"; do
         owner="${entry%% *}"
         hook="${entry#* }"
         cmd="bash $(printf '%q' "$SUB.cpf/scripts/hooks/$hook")"

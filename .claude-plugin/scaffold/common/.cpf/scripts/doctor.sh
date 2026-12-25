@@ -122,6 +122,21 @@ detect_project_types() {
   echo "${types# }"
 }
 
+# Does pins.sh find a copy of <tool>? Sets TOOL_VERSION. Asked once, and only
+# when a tool is not on PATH.
+PINS_JSON=""
+pins_tool() {
+  local pins_sh="$PROJECT_DIR/.cpf/runtime/pins.sh"
+  case "$1" in prettier | markdownlint-cli2 | shellcheck | ruff | shfmt | black) ;; *) return 1 ;; esac
+  if [[ -z "$PINS_JSON" ]]; then
+    PINS_JSON=null
+    [[ ! -f "$pins_sh" ]] || PINS_JSON="$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$pins_sh" report --json 2>/dev/null)" || PINS_JSON=null
+  fi
+  TOOL_VERSION="$(jq -r --arg t "$1" '.tools[]? | select(.tool == $t and .running != "none" and .running != "unknown" and .running != "")
+    | "\(.running) (\(.source))"' <<<"${PINS_JSON:-null}" 2>/dev/null | head -n 1)" || TOOL_VERSION=""
+  [[ -n "$TOOL_VERSION" ]]
+}
+
 # Sets globals: TOOL_STATUS, TOOL_VERSION, TOOL_INSTALL_HINT
 check_tool() {
   local tool_json="$1" platform="$2" project_types_str="$3"
@@ -153,6 +168,11 @@ check_tool() {
     for alias_cmd in $aliases; do
       command -v "$alias_cmd" >/dev/null 2>&1 && { found_cmd="$alias_cmd"; break; }
     done
+  fi
+  # A linter the project installs itself (node_modules, uv, mise, cpf's own
+  # download) is not on PATH: pins.sh knows where the checks find it.
+  if [[ -z "$found_cmd" ]] && pins_tool "$name"; then
+    TOOL_STATUS="pass"; TOOL_INSTALL_HINT=""; return
   fi
   local install_hint
   install_hint="$(echo "$tool_json" | jq -r --arg p "$platform" '.install[$p] // .install["generic"] // empty')"

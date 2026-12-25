@@ -9,6 +9,12 @@ set -uo pipefail
 # Stop hook: batch-format all changed files. Runs before verify-quality.sh.
 # Checks stop_hook_active for recursion guard.
 #
+# Only the working tree is formatted, never the index: what is staged stays as
+# the user staged it, also in a file that is staged in part. A file that was
+# staged as a whole then has an unformatted version staged, and the commit
+# would contain (or fail on) that one, so one line names it and the git add to
+# run.
+#
 # INFRA-019:
 #   - Sources cpf-policy.sh so the formatter dispatch can consult per-tool
 #     exclude lists; without the loader, dispatch falls through unchanged.
@@ -102,6 +108,17 @@ if [[ "${#changed_files[@]}" -eq 0 ]]; then
     exit 0
 fi
 
+# The changed files that are staged as a whole: git's staged ones without
+# those that differ from the index. NUL cannot be in a string: \001 ends each.
+unstaged() {
+    git -C "$PROJECT_ROOT" diff -z --relative --name-only 2>/dev/null | LC_ALL=C tr '\000' '\001'
+}
+BEFORE=$'\001'"$(unstaged)"
+staged=()
+while IFS= read -r -d '' file; do
+    [[ "$BEFORE" == *$'\001'"$file"$'\001'* ]] || staged+=("$file")
+done < <(git -C "$PROJECT_ROOT" diff --cached -z --relative --name-only --diff-filter=d 2>/dev/null)
+
 FAILED=0
 for file in "${changed_files[@]}"; do
     full_path="$PROJECT_ROOT/$file"
@@ -113,6 +130,23 @@ for file in "${changed_files[@]}"; do
         format_file "$full_path" || FAILED=$((FAILED + 1))
     fi
 done
+
+if [[ "${#staged[@]}" -gt 0 ]]; then
+    AFTER=$'\001'"$(unstaged)"
+    names="" command="git add --" plain='^[A-Za-z0-9_./@%+=:,-]+$'
+    for file in "${staged[@]}"; do
+        [[ "$AFTER" == *$'\001'"$file"$'\001'* ]] || continue
+        names+="${names:+, }$file"
+        # In single quotes: the note has no double quotes or backslashes.
+        [[ "$file" =~ $plain ]] || file="'$file'"
+        command+=" $file"
+    done
+    [[ "$PROJECT_ROOT" =~ $plain ]] && dir="$PROJECT_ROOT" || dir="'$PROJECT_ROOT'"
+    if [[ -n "$names" ]]; then
+        [[ "$PWD" -ef "$PROJECT_ROOT" ]] || command="(cd $dir && $command)"
+        cpf_hook_user_note "formatted after it was staged, so the staged version is the unformatted one: $names. To stage the formatted version: $command"
+    fi
+fi
 
 if [[ "$LEGACY_MODE" -eq 1 ]] || [[ "$FAILED" -eq 0 ]]; then
     exit 0

@@ -12,22 +12,6 @@ if [[ -x "$0.cpf-chained" ]]; then
     "$0.cpf-chained" "$@" || exit $?
 fi
 
-# --- Block commits to protected branches ---
-# First, before the staged files: a commit that only deletes or renames
-# files is a commit too.
-CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
-if [[ "$CURRENT_BRANCH" == "main" || "$CURRENT_BRANCH" == "master" ]]; then
-    if [[ "${CPF_ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
-        echo "ERROR: Direct commits to '$CURRENT_BRANCH' are blocked." >&2
-        echo "  Create a feature branch instead:" >&2
-        echo "    git checkout -b feat/my-feature origin/main" >&2
-        echo "" >&2
-        echo "  To override (release/CI only):" >&2
-        echo "    CPF_ALLOW_MAIN_COMMIT=1 git commit ..." >&2
-        exit 1
-    fi
-fi
-
 # The projects this hook serves, one directory per line: the one at the top of
 # the repository and those below it that install-hooks.sh recorded; run as
 # <project>/.cpf/scripts/hooks/<hook> (from a hook manager), that project.
@@ -57,6 +41,49 @@ cpf_projects() {
 PROJECTS="$(cpf_projects)"
 TOP="$(git rev-parse --show-toplevel)"
 
+# .git/hooks is shared by every worktree and branch, also by those on an older
+# cpf release, whose .cpf/runtime lacks what this hook needs, or that have
+# none. They get their own hook: prints its path when the branch has one,
+# known by its opening comment (scripts/hooks/ can be the project's). Never a
+# hook with the marker: it would look here again.
+cpf_older_hook() { # <hook>
+    local f head
+    for f in "$TOP/.cpf/scripts/hooks/$1" "$TOP/scripts/hooks/$1"; do
+        [[ -f "$f" && "${CPF_OLDER_HOOK:-}" != "$f" ]] || continue
+        head="$(sed -n '1,8p' "$f")"
+        ! grep -q '^# cpf-managed-hook' <<<"$head" || continue
+        grep -qE '^# (Git commit-msg hook|Checks staged files for forbidden files, secrets, and lint issues)' <<<"$head" || continue
+        printf '%s\n' "$f"
+        return 0
+    done
+    return 1
+}
+# The first project whose runtime has the secret rules (since alpha.15).
+RULES=""
+while IFS= read -r PROJECT; do
+    [[ -z "$PROJECT" || -n "$RULES" || ! -f "$PROJECT/.cpf/runtime/lib/cpf-secrets.sh" ]] \
+        || RULES="$PROJECT/.cpf/runtime/lib/cpf-secrets.sh"
+done <<<"$PROJECTS"
+if [[ -z "$RULES" ]] && OLDER="$(cpf_older_hook pre-commit)"; then
+    CPF_OLDER_HOOK="$OLDER" exec bash "$OLDER" "$@"
+fi
+
+# --- Block commits to protected branches ---
+# First, before the staged files: a commit that only deletes or renames
+# files is a commit too.
+CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+if [[ "$CURRENT_BRANCH" == "main" || "$CURRENT_BRANCH" == "master" ]]; then
+    if [[ "${CPF_ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
+        echo "ERROR: Direct commits to '$CURRENT_BRANCH' are blocked." >&2
+        echo "  Create a feature branch instead:" >&2
+        echo "    git checkout -b feat/my-feature origin/main" >&2
+        echo "" >&2
+        echo "  To override (release/CI only):" >&2
+        echo "    CPF_ALLOW_MAIN_COMMIT=1 git commit ..." >&2
+        exit 1
+    fi
+fi
+
 ERRORS=0
 
 # --- List the staged files ---
@@ -79,12 +106,10 @@ fi
 # The name and content rules are in the cpf checks runtime, shared with the
 # Claude Code protect-files hook. Without the runtime the commit fails
 # below, with the reason.
-SECRET_RULES="${PROJECTS%%$'\n'*}"
-SECRET_RULES="${SECRET_RULES:-$TOP}/.cpf/runtime/lib/cpf-secrets.sh"
-if [[ -f "$SECRET_RULES" ]]; then
+if [[ -n "$RULES" ]]; then
     # shellcheck source=../../runtime/lib/cpf-secrets.sh
     # shellcheck disable=SC1091
-    source "$SECRET_RULES"
+    source "$RULES"
 elif [[ -n "$PROJECTS" ]]; then
     # The hook is shared by every worktree; this branch has an older runtime.
     BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"

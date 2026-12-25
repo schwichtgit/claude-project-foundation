@@ -1358,7 +1358,17 @@ cpf_toolchain_status() {
     elif [[ "$have_stamp" -eq 0 ]]; then
         CPF_TC_REASON="never synced in this checkout"
     elif [[ -n "$CPF_TC_CHANGED" ]]; then
-        CPF_TC_REASON="changed: $CPF_TC_CHANGED"
+        # An install record that is gone: nobody changed that file.
+        local gone="" rest=""
+        while IFS= read -r s; do
+            [[ -n "$s" && ", $gone, $rest, " != *", $s, "* ]] || continue
+            if [[ "$CPF_TC_ENTRIES" == *"|mark:$s=-"$'\n'* ]]; then
+                gone+="${gone:+, }$s"
+            else
+                rest+="${rest:+, }$s"
+            fi
+        done <<<"$names"
+        CPF_TC_REASON="${rest:+changed: $rest}${gone:+${rest:+; }not installed: $gone is missing}"
     else
         CPF_TC_REASON="$CPF_TC_STALE_STEPS not installed as pinned"
         if [[ -n "$CPF_TC_UV_STALE" && "$CPF_TC_UV_STALE" != . ]]; then

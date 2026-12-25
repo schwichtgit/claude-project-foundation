@@ -320,7 +320,7 @@ if [[ "$(tool_row "$J" shellcheck)" == "unpinned|PATH||0.9.0" ]] \
     && has_finding "$J" unpinned 'shellcheck: mise.toml declares shellcheck 0.11.0 but mise is not installed' \
     && has_finding "$J" unpinned 'prettier: mise.toml declares prettier 3.3.3 but mise is not installed' \
     && has_finding "$J" unpinned '^go: mise.toml declares go 1.23.4 but mise is not installed; runs from PATH' \
-    && [[ "$(tool_row "$J" go)" == "unpinned|PATH|1.23.4|unknown" ]] \
+    && [[ "$(tool_row "$J" go)" == "unpinned|PATH|1.23.4|none" ]] \
     && [[ "$(jq -r '.mise.status' <<<"$J")" == missing ]]; then
     pass "mise missing: pins.sh reports the mise-pinned tools as unpinned"
 else
@@ -361,6 +361,11 @@ mise_answers shellcheck "$WORK/p$N/installs/shellcheck/bin/shellcheck"
 mkdir -p "$H/sub"
 RC=0
 OUT="$(cd "$H/sub" && CLAUDE_PROJECT_DIR="$H" with_mise bash "$H/.cpf/runtime/verify.sh" --boundary agent 2>&1)" || RC=$?
+if [[ "$(jq -r '.gates[] | select(.id == "shellcheck") | .tool_source' "$H/.git/cpf-verify-report.json")" == "mise (mise.toml)" ]]; then
+    pass "the record names the mise config, as pins.sh does"
+else
+    fail "tool_source: $(jq -c '.gates' "$H/.git/cpf-verify-report.json")"
+fi
 if [[ "$RC" -eq 0 && -s "$WORK/p$N/mise-sc.log" && ! -s "$WORK/path-shellcheck.log" ]]; then
     pass "mise shellcheck: the mise-resolved binary runs"
 else
@@ -1229,13 +1234,28 @@ for b in agent git ci; do
     else
         OUT="$(cd "$H" && CLAUDE_PROJECT_DIR="$H" with_mise bash .cpf/runtime/verify.sh --boundary "$b" --report "$WORK/p$N/r-$b.json" 2>&1)" || RC=$?
     fi
-    if [[ "$RC" -eq 2 && "$(count_lines "$OUT" "$MISSING_LINE")" -eq 1 ]] \
-        && jq -e '[.gates[] | select(.id == "toolchain") | .verdict] == ["fail"]' "$WORK/p$N/r-$b.json" >/dev/null; then
-        pass "$b boundary: a declared, uninstalled mise tool fails with one line naming mise install"
+    # One line per cause: at agent and git the toolchain gate's.
+    want_line="toolchain is stale (mise tools not installed: go); run: bash .cpf/runtime/pins.sh ensure" gate=toolchain-stamp
+    [[ "$b" != ci ]] || want_line="$MISSING_LINE" gate=toolchain
+    if [[ "$RC" -eq 2 && "$(count_lines "$OUT" "$want_line")" -eq 1 && "$(count_lines "$OUT" "FAIL: ")" -eq 1 ]] \
+        && jq -e --arg g "$gate" '[.gates[] | select(.verdict == "fail") | .id] == [$g]' "$WORK/p$N/r-$b.json" >/dev/null; then
+        pass "$b boundary: a declared, uninstalled mise tool fails with one line naming the command"
     else
         fail "$b missing install: rc=$RC; $OUT"
     fi
 done
+# A custom sync does not install it: then the gate itself says so.
+cp "$H/.cpf/policy.json" "$WORK/p$N/policy.bak"
+jq '.toolchain.sync_command = "true"' "$WORK/p$N/policy.bak" >"$H/.cpf/policy.json"
+(cd "$H" && with_mise env -u CLAUDECODE bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
+with_mise verify agent
+if [[ "$RC" -eq 2 && "$(count_lines "$OUT" "$MISSING_LINE")" -eq 1 ]]; then
+    pass "a missing tool that the sync does not cover has its own line"
+else
+    fail "custom sync, missing tool: rc=$RC; $OUT"
+fi
+cp "$WORK/p$N/policy.bak" "$H/.cpf/policy.json"
+rm -f "$H/.git/cpf-toolchain.stamp"
 J="$(with_mise pins_json)"
 if [[ "$(tool_row "$J" go)" == "broken|mise (mise.toml)|1.23.4|none" ]] \
     && has_finding "$J" broken '^mise:go: mise.toml pins go 1.23.4 but it is not installed'; then
@@ -1250,6 +1270,20 @@ if [[ "$RC" -eq 0 && "$(count_lines "$ERR" "mise.toml present but mise not found
     pass "no mise binary: a declared toolchain does not fail the gate"
 else
     fail "no mise binary toolchain: rc=$RC; $ERR"
+fi
+if jq -e '.warnings > 0 and ([.gates[] | select(.id == "toolchain") | .verdict] == ["warn"])' "$H/.git/cpf-verify-report.json" >/dev/null; then
+    pass "and counts as a warning"
+else
+    fail "no mise binary, record: $(cat "$H/.git/cpf-verify-report.json")"
+fi
+logging_tool "$WORK/gobin/go" "$WORK/go.log" ""
+# shellcheck disable=SC2016  # the text of a script
+printf '#!/bin/sh\n[ "$1" = version ] && echo "go version go1.24.1 linux/arm64"\n' >"$WORK/gobin/go"
+J="$(cd "$H" && CLAUDE_PROJECT_DIR="$H" PATH="$WORK/gobin:$BIN" bash .cpf/runtime/pins.sh report --json 2>/dev/null)"
+if [[ "$(tool_row "$J" go)" == "unpinned|PATH|1.23.4|1.24.1" && "$(tool_row "$J" shfmt)" == "unpinned|PATH|3.10.0|none" ]]; then
+    pass "pins.sh without mise: the version on PATH, or none"
+else
+    fail "versions on PATH: $(jq -c .tools <<<"$J")"
 fi
 # 11d. Drift and "latest" for toolchain tools.
 printf '[tools]\nshfmt = "3.10.0"\ntask = "latest"\n' >"$H/mise.toml"

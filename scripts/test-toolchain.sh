@@ -713,6 +713,12 @@ if [[ "$RC" -eq 0 && ! -e "$MARK" ]] && grep -q 'differs from the trusted copy' 
 else
     fail "untrusted SessionStart (rc=$RC): $OUT"
 fi
+if jq -es 'length == 1 and .[0].systemMessage == .[0].hookSpecificOutput.additionalContext
+    and .[0].hookSpecificOutput.hookEventName == "SessionStart" and (.[0].systemMessage | test("differs from"))' <<<"$OUT" >/dev/null 2>&1; then
+    pass "SessionStart: the line is for the user and for the context"
+else
+    fail "SessionStart output: $OUT"
+fi
 rm -f "$MARK"
 session "{\"hook_event_name\":\"CwdChanged\",\"cwd\":\"$WORK/evil-wt\",\"old_cwd\":\"$WORK\",\"new_cwd\":\"$WORK/evil-wt\"}"
 if [[ ! -e "$MARK" ]] && jq -e '.systemMessage | test("differs from the trusted copy")' <<<"$OUT" >/dev/null 2>&1; then
@@ -751,8 +757,119 @@ else
     fail "no record session: $OUT"
 fi
 
+# --- 5b. tools that are only mise shims ------------------------------------------
+echo "=== tools that exist only as mise shims ==="
+# A PATH without npm, node, uv and python except as shims, which run what the
+# config of the current directory says: here they only leave a mark.
+SH="$WORK/shimmed"
+mkdir -p "$SH/sys" "$SH/mise/shims" "$SH/bin" "$SH/real" "$SH/home"
+for d in /usr/sbin /sbin /usr/bin /bin; do ln -s "$d"/* "$SH/sys/" 2>/dev/null || true; done
+for t in npm node uv pnpm yarn bun mise python python3 jq git bash; do rm -f "$SH/sys/$t"; done
+for t in jq git; do ln -s "$(_cpf_test_real_bin "$t")" "$SH/sys/$t"; done
+ln -s "$BASH" "$SH/sys/bash"
+for t in npm node uv python3; do
+    printf '#!/bin/sh\necho "shim-%s" >>"%s"\nexit 1\n' "$t" "$LOG" >"$SH/mise/shims/$t"
+done
+cp "$FAKE/npm" "$SH/real/npm"
+# shellcheck disable=SC2016  # the text of a script
+printf '#!/bin/sh\necho "uv $* | $(pwd) | ${VIRTUAL_ENV:-none} | $(command -v python3)" >>"%s"\n[ "$1" = python ] && exit 1\nmkdir -p .venv && echo "home = /x" >.venv/pyvenv.cfg\n' "$LOG" >"$SH/real/uv"
+printf '#!/bin/sh\nexit 0\n' | tee "$SH/real/node" >"$SH/real/python3"
+cat >"$SH/bin/mise" <<SH
+#!/bin/sh
+echo "mise \$* | \$(pwd)" >>"$LOG"
+[ "\$1" != bin-paths ] || [ -n "\${FAKE_NO_GLOBAL:-}" ] || echo "$SH/real"
+SH
+chmod +x "$SH"/mise/shims/* "$SH"/real/* "$SH/bin/mise"
+shimmed() { # <dir> [env...]
+    local d="$1"
+    shift
+    RC=0
+    reset_log
+    OUT="$(cd "$d" && env HOME="$SH/home" PATH="$SH/mise/shims:$SH/bin:$SH/sys" "$@" bash .cpf/runtime/pins.sh ensure 2>&1)" || RC=$?
+}
+R="$(new_repo shims)"
+shimmed "$R"
+expect "npm that is only a mise shim: the sync runs the real one" "$RC$(calls npm)$(grep -c '^shim-' "$LOG")" 010
+expect "mise is asked once, outside the checkout, and installs nothing" "$(grep '^mise ' "$LOG")" "mise bin-paths | $SH/home"
+rm -rf "$R/node_modules" "$R/.git/cpf-toolchain.stamp"
+shimmed "$R" FAKE_NO_GLOBAL=1
+expect "no version outside the project: one line with the command" \
+    "$RC $(grep -c 'cpf: npm is not installed, and there is a package-lock.json; .*run: mise use -g node, then run the sync again' <<<"$OUT") $(grep -c '^shim-' "$LOG")" "1 1 0"
+shimmed "$R" PATH="$SH/sys"
+expect "no npm at all: one line, too" "$RC $(grep -c 'cpf: npm is not installed.*nodejs.org' <<<"$OUT")" "1 1"
+R="$(new_repo shims-uv uv)"
+shimmed "$R" VIRTUAL_ENV=/elsewhere/.venv
+if grep -qxF "uv sync --frozen --inexact | $R | none | $SH/real/python3" "$LOG" && ! grep -q '^shim-' "$LOG"; then
+    pass "uv and Python from mise, without the shell's VIRTUAL_ENV"
+else
+    fail "uv from mise (rc=$RC): $(cat "$LOG"); $OUT"
+fi
+printf '#!/bin/sh\necho "No interpreter found" >&2\nexit 2\n' >"$SH/real/uv"
+rm -rf "$R/.venv"
+shimmed "$R"
+expect "no Python for uv: the command to run" "$RC $(grep -c 'cpf: uv finds no Python .*run: uv python install$' <<<"$OUT")" "1 1"
+
+# A Stop that waits for a sync uses the mise tools it installed.
+R="$(new_repo mise-wait none)"
+printf '[tools]\nshfmt = "3.10.0"\n' >"$R/mise.toml"
+jq --arg d "$SH/tool" '.hooks["verify-quality"].custom_command = "case $PATH in *\($d):*) exit 0;; esac; exit 1"' \
+    "$R/.cpf/policy.json" >"$WORK/p.json" && cp "$WORK/p.json" "$R/.cpf/policy.json"
+mkdir "$SH/tool" "$SH/wait"
+cat >"$SH/wait/mise" <<SH
+#!/bin/sh
+i=false
+[ ! -e "$SH/installed" ] || i=true
+case "\$1" in
+    ls) echo '{"shfmt": [{"version": "3.10.0", "installed": '\$i', "source": {"type": "mise.toml", "path": "$R/mise.toml"}}]}' ;;
+    bin-paths) [ \$i = false ] || echo "$SH/tool" ;;
+esac
+exit 0
+SH
+chmod +x "$SH/wait/mise"
+(sleep 3; touch "$SH/installed") &
+mkdir "$R/.git/cpf-toolchain.lock"
+echo "$!" >"$R/.git/cpf-toolchain.lock/pid"
+verify "$R" agent PATH="$SH/wait:$PATH"
+expect "a Stop during a sync of mise tools passes with them" "$RC $(grep -c 'FAIL' <<<"$OUT")" "0 0"
+
+# An install that is gone was not "changed".
+R="$(new_repo gone)"
+pins "$R" ensure
+rm -rf "$R/node_modules"
+pins "$R" status
+expect "node_modules gone: said so" "$RC $(grep -c '(not installed: node_modules/.package-lock.json is missing)' <<<"$OUT")" "1 1"
+
 # --- 6. install-hooks chaining ----------------------------------------------------
 echo "=== install-hooks.sh chaining ==="
+# bash sets LINES and COLUMNS itself when it has a terminal.
+if ! grep -rnE '(^|[^A-Za-z0-9_])(LINES|COLUMNS)(=|\+=|\[)' "$PLUGIN/hooks" "$PLUGIN/lib" "$SCAFFOLD/.cpf" --include='*.sh'; then
+    pass "no script keeps data in LINES or COLUMNS"
+else
+    fail "a script assigns LINES or COLUMNS"
+fi
+if type -P python3 >/dev/null; then
+    R="$(new_repo tty none)"
+    OUT="$(cd "$R" && python3 -I -c '
+import fcntl, os, pty, struct, sys, termios
+def run():
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 80, 0, 0))
+    os.execvp("bash", ["bash", ".cpf/scripts/install-hooks.sh"])
+pid, fd = pty.fork()
+if pid == 0:
+    run()
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode())' 2>&1)"
+    if grep -q 'Done' <<<"$OUT" && ! grep -q 'NOT ACTIVE' <<<"$OUT"; then pass "install-hooks.sh in a terminal"; else fail "install-hooks.sh in a terminal: $OUT"; fi
+fi
 R="$(new_repo chain)"
 CHAIN_LOG="$WORK/foreign.log"
 cat >"$R/.git/hooks/post-checkout" <<SH
@@ -1561,7 +1678,7 @@ pushed atk-sub app
 triggers atk-sub
 # The printed command works from where the user is.
 CMD="$(printf '{"hook_event_name":"SessionStart","cwd":"%s"}' "$WORK/atk-sub-same" \
-    | CLAUDE_PROJECT_DIR="$R/app" bash "$SESSION_HOOK" 2>&1 | sed -n 's/.*then run: //p')"
+    | CLAUDE_PROJECT_DIR="$R/app" bash "$SESSION_HOOK" 2>&1 | jq -r .systemMessage | sed -n 's/.*then run: //p')"
 clear_marks
 (cd "$WORK/atk-sub-same" && eval "$CMD") >/dev/null 2>&1
 expect "the printed command syncs a project below the top" "$(calls npm)" 1
@@ -1636,8 +1753,14 @@ quiet git -C "$R" rm -q -f shell.sh
 echo 'ignore-scripts=false' >"$R/.npmrc"
 clear_marks
 session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
-expect "an untracked file counts too" "$(calls npm)$(grep -c 'uncommitted changes' <<<"$OUT")" 01
+expect "an untracked file counts too, and is named" "$(calls npm)$(grep -c 'uncommitted changes: the untracked .npmrc; review' <<<"$OUT")" 01
 rm "$R/.npmrc"
+echo x >"$R/setup.py"
+echo x >"$R/binding.gyp"
+clear_marks
+session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
+expect "so do others that an install would run" "$(calls npm)$(grep -c 'the untracked binding.gyp and 1 more; review' <<<"$OUT")" 01
+rm "$R/setup.py" "$R/binding.gyp"
 clear_marks
 session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
 syncs "and without it the session" "$R"
@@ -3028,7 +3151,7 @@ expect "nor does the session hook" "$RC$OUT" 0
 # shellcheck disable=SC2016
 printf '#!/bin/sh\n. "$(dirname "$0")/husky.sh"\n' >"$R/.git/hooks/pre-commit"
 session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
-expect "a replaced hook is reported at the start of a session" "$(grep -c "^cpf: cpf's git hooks do not run.*: pre-commit; run: " <<<"$OUT")" 1
+expect "a replaced hook is reported at the start of a session" "$(jq -r .systemMessage <<<"$OUT" | grep -c "^cpf: cpf's git hooks do not run.*: pre-commit; run: ")" 1
 rm -rf "$R/.cpf/scripts/hooks"
 session "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$R\"}"
 expect "a project without cpf's git hooks has none to miss" "$RC$OUT" 0

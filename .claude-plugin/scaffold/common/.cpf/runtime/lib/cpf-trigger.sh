@@ -54,7 +54,10 @@
 #
 # A new worktree has no uncommitted changes. In another checkout they can
 # come from anywhere (`git checkout <branch> -- .`, a patch being reviewed):
-# with any, untracked files included, nothing runs by itself.
+# with any, nothing runs by itself. Untracked files count, whatever their name:
+# besides its configuration files, an install runs a setup.py or a binding.gyp
+# that just lies there, and the project's build and toolchain.sync_command can
+# read anything.
 #
 # Not trusted: one line with the reason and the command, and only when the
 # pins differ from what was last synced here.
@@ -404,10 +407,12 @@ cpf_trigger_decide() {
     cpf_trigger_trusted && _cpf_tr_outer_ok
 }
 
-# Does this checkout hold changes that no commit has? An error counts. The
+# Does this checkout hold changes that no commit has? Sets CPF_TR_WHY, which
+# names the first file when they are only untracked ones. An error counts. The
 # clean filters of the git config do not run: a file they changed counts too.
 _cpf_tr_dirty() {
     local name out off=()
+    CPF_TR_WHY="this checkout has uncommitted changes"
     while IFS= read -r name; do
         name="${name%.*}"
         [[ -n "$name" && "$name" != *=* ]] || continue
@@ -415,7 +420,10 @@ _cpf_tr_dirty() {
     done < <(git config --name-only --get-regexp '^filter\..*\.(clean|process)$' 2>/dev/null)
     out="$(git ${off[@]+"${off[@]}"} status --porcelain --untracked-files=normal \
         --ignore-submodules=dirty 2>/dev/null)" || return 0
-    [[ -n "$out" ]]
+    [[ -n "$out" ]] || return 1
+    # git lists the untracked ones last, and quotes odd names.
+    [[ "$out" != "?? "* ]] || CPF_TR_WHY+=": the untracked ${out:3}"
+    [[ "$CPF_TR_WHY" != *$'\n'* ]] || CPF_TR_WHY="${CPF_TR_WHY%%$'\n'*} and $(($(grep -c . <<<"$out") - 1)) more"
 }
 
 # --- is there anything to say? ----------------------------------------------
@@ -502,7 +510,6 @@ cpf_trigger_project() { # <new|switch|session> <project root> <record> <suffix> 
             ) || true
             return 0
         fi
-        CPF_TR_WHY="this checkout has uncommitted changes"
     fi
     ! _cpf_tr_current "$root" "$4" || return 0
     cmd="bash .cpf/runtime/pins.sh ensure"

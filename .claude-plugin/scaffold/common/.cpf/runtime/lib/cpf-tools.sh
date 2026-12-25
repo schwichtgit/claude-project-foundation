@@ -48,6 +48,33 @@ CPF_RUNTIME_LIB_DIR="$(CDPATH='' cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -
 # shellcheck disable=SC1091
 source "$CPF_RUNTIME_LIB_DIR/cpf-mise.sh"
 
+# --- jq ---------------------------------------------------------------------
+
+# Return 0 when jq runs, else 1 with the reason and what to do as
+# CPF_JQ_PROBLEM. A shim of mise or asdf can be on PATH and fail on every call.
+CPF_JQ_PROBLEM=""
+cpf_jq_works() {
+    local at err
+    ! jq -n . >/dev/null 2>&1 || return 0
+    if ! at="$(command -v jq 2>/dev/null)"; then
+        CPF_JQ_PROBLEM="jq not found; checks cannot run. Install it (macOS: brew install jq; Debian, Ubuntu: apt-get install jq)"
+        return 1
+    fi
+    err="$(jq -n . 2>&1 >/dev/null </dev/null || true)"
+    if grep -qi 'not trusted' <<<"$err"; then
+        cpf_mise_untrusted "$err"
+        CPF_JQ_PROBLEM="$CPF_MISE_ERROR (jq comes from mise; checks cannot run without it)"
+    elif grep -qiE 'no version is set|not currently active' <<<"$err"; then
+        CPF_JQ_PROBLEM="jq does not run: $at is a version manager's shim, and no jq version is set here; checks cannot run. Set one (for example: mise use -g jq) or install jq"
+    else
+        # The first line that is not blank.
+        err="${err#"${err%%[![:space:]]*}"}"
+        err="${err%%$'\n'*}"
+        CPF_JQ_PROBLEM="jq does not run ($at)${err:+: ${err:0:240}}; checks cannot run (run /cpf:specforge doctor)"
+    fi
+    return 1
+}
+
 # --- Which project ----------------------------------------------------------
 
 # _cpf_git_top <physical dir>: the top of the checkout that holds <dir>, as
