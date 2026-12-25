@@ -62,11 +62,11 @@ project at `.cpf/runtime/`:
 Three boundaries call the same code, so a change that passes at one
 passes at the next:
 
-| Boundary | Caller                                                                              |
-| -------- | ----------------------------------------------------------------------------------- |
-| agent    | Claude Code Stop hook; PR hook on `gh pr create`                                    |
-| git      | `pre-commit` (staged content; blocks commits to `main`), `commit-msg`               |
-| ci       | GitHub `ci-base.yml`, GitLab `gitlab-ci-base.yml`, `Jenkinsfile`; require `summary` |
+| Boundary | Caller                                                                                                          |
+| -------- | --------------------------------------------------------------------------------------------------------------- |
+| agent    | Claude Code Stop hook; PR hook on `gh pr create`                                                                |
+| git      | `pre-commit` (staged content; blocks commits to `main`), `commit-msg`                                           |
+| ci       | GitHub `ci-base.yml` (require `summary`), GitLab `gitlab-ci-base.yml` ("Pipelines must succeed"), `Jenkinsfile` |
 
 What runs:
 

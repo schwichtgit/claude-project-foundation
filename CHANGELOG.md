@@ -65,9 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GitLab base when the project has a mise config: no images or package
   installs of its own, jobs inherit the host's pinned default image.
   Upgrade offers the switch with a diff; it is never applied silently.
-- `commit-check.sh --title ... --gitlab-draft` strips a GitLab draft
-  prefix (`Draft:`, `[Draft]`, `(Draft)`, `WIP:`, `[WIP]`); the GitLab
-  templates pass it. GitHub titles are checked as they are.
+- `commit-check.sh --title ... --gitlab-draft` strips GitLab draft prefixes
+  (`Draft:`, `[Draft]`, `(Draft)`, `WIP:`, `[WIP]`), also several; the
+  GitLab templates pass it. GitHub titles are checked as they are.
 - Per-gate record. `verify.sh` writes one JSON record per run, at every
   boundary, to the git dir's `cpf-verify-report.json` (or
   `--report <file>`, env `CPF_VERIFY_REPORT`). It holds each gate's
@@ -156,6 +156,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails per `on_missing_runner`. Use the `task` or `custom` orchestrator to
   include them. So does a Python project that has tests but no pytest;
   projects with only a `requirements.txt` run pytest from their `.venv`.
+- Stop fails, as commit and CI do, when jq is missing or does not run; it
+  let the stop through unchecked. The message names the cause: `mise trust`,
+  a shim without a version, or how to install jq.
+- A linter that cannot start (no node, a broken environment) is reported as
+  a missing tool, not as findings.
+- The Stop formatter never changes the index. It names files that were
+  staged before they were formatted.
+- Toolchain messages at session start are shown to the user, too.
 - A long output of a failing check shows its first errors as well as its end,
   and where the full output is.
 - The message for a missing Python tool names the cause and the command.
@@ -183,11 +191,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outside these directories.
 - GitLab: cpf picks the CI base by the version of the project's GitLab.
   - 16.10 or later gets the `current` level, where a newer push also
-    cancels the running checks of a merge request. Every other version from
-    14.0 gets the `safe` level, with the same checks.
+    cancels the running checks of a merge request, unless a job of the
+    project that is not `interruptible` has started; upgrade names those
+    jobs. Every other version from 14.0 gets the `safe` level, with the
+    same checks.
   - The version comes from `.cpf/gitlab.json`, from `glab` when it is signed
     in for the project's GitLab, or from the user. When it is not known, the
     level is `safe`. The `summary` job notes when a project could move up.
+- GitLab with mise: init, upgrade and doctor check that the mise config
+  provides node, jq, shellcheck and uv, and print the lines to add. The job
+  names the config when one is missing. A project gets one mise image pin.
 - GitLab: checks that have started on the default branch are not
   cancelled. The cpf jobs ignore the host's
   default `before_script` and `after_script`, and in the default base its
@@ -350,6 +363,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop ran the tests of git-ignored directories, `vendor/` and fixtures.
 - Broken YAML listed in `.prettierignore` passed without PyYAML.
 - A background process that a test left running held the gate.
+- `pins.sh ensure` finds npm, node, uv, Python and others that exist only as
+  mise shims, and does not pass the shell's `VIRTUAL_ENV` to uv.
+- The git hooks, which all worktrees share, run a branch's own hook when that
+  branch has an older cpf release. They refused every commit there.
+- A missing mise tool gives one line instead of two, and a Stop that waits for
+  a sync uses the tools it installed.
+- `install-hooks.sh` printed a bogus hook name in a terminal.
+- `pins.sh report` ignores GitLab files that are not included any more, and
+  doctor finds linters installed in the project.
 - `install-hooks.sh` switched off the hooks of husky, and husky removed
   cpf's. It leaves the hooks of husky and lefthook alone now, prints the
   lines to add, and exits 3 until they are there. `--check` reports missing
@@ -489,6 +511,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   helpers refuse an empty project directory.
 - Init and upgrade keep a project's own ignore lists and prettier config,
   and show what changes before writing.
+- `report.sh` wrote an empty JUnit report without jq or without a usable
+  record. It has one failing case with the reason now, and no report holds
+  terminal codes.
+- Upgrade no longer removes the executable bit of a file, and a
+  `.cpf/pending/` copy left from another branch no longer counts as a kept
+  file. A file kept with alpha.14 is asked about once more.
 - Upgrade reports a directory or symlink in the way of a file, restores a
   lost executable bit, and leaves a project's own `scripts/doctor.sh`
   alone.
