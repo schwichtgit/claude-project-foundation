@@ -9,6 +9,12 @@ set -uo pipefail
 # Stop hook: batch-format all changed files. Runs before verify-quality.sh.
 # Checks stop_hook_active for recursion guard.
 #
+# Only the working tree is formatted, never the index: what is staged stays as
+# the user staged it, also in a file that is staged in part. A file that was
+# staged as a whole then has an unformatted version staged, and the commit
+# would contain (or fail on) that one, so one line names it and the git add to
+# run.
+#
 # INFRA-019:
 #   - Sources cpf-policy.sh so the formatter dispatch can consult per-tool
 #     exclude lists; without the loader, dispatch falls through unchanged.
@@ -20,20 +26,24 @@ set -uo pipefail
 #     (no exclude filter, errors swallowed). Every fallback branch carries
 #     the `# REMOVE AT v0.2.0` marker so the v0.2.0 cut is mechanical.
 
-if ! command -v jq >/dev/null 2>&1; then
-    echo "cpf: jq not found, skipping hook" \
-        "(run /cpf:specforge doctor)" >&2
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=_runtime.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_runtime.sh"
+
+INPUT_FILE="$(mktemp)" || exit 0
+trap 'rm -f "$INPUT_FILE"' EXIT
+cat >"$INPUT_FILE" 2>/dev/null || true
+RC=0
+STOP_ACTIVE="$(cpf_hook_fields "$INPUT_FILE" stop_hook_active)" || RC=$?
+if [[ "$RC" -eq 3 ]]; then
+    cpf_hook_user_note "no working jq or python3; changed files were not formatted (run /cpf:specforge doctor)"
     exit 0
 fi
-
-INPUT=$(cat /dev/stdin 2>/dev/null || echo "{}")
-
-STOP_ACTIVE=$(echo "$INPUT" | jq -r '.stop_hook_active // "false"' 2>/dev/null || echo "false")
 if [[ "$STOP_ACTIVE" == "true" ]]; then
     exit 0
 fi
 
-SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 CPF_HOOK_LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 
@@ -41,10 +51,7 @@ POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 # checkout. In a git worktree the session's shell can sit in a different
 # checkout than CLAUDE_PROJECT_DIR; mixing the two rewrites files in a
 # checkout the session never touched.
-# shellcheck source=_runtime.sh
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/_runtime.sh"
-PROJECT_ROOT="$(cpf_hook_project_root)"
+PROJECT_ROOT="$(cpf_hook_project_root "$PWD" session)"
 export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
 
 # ADR-006 fallback decisions.
@@ -82,20 +89,38 @@ fi
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/_formatter-dispatch.sh"
 
-# Discover changed files (exclude deleted files)
-changed_files=$(git -C "$PROJECT_ROOT" diff --name-only --diff-filter=d HEAD 2>/dev/null || true)
-if [[ -z "$changed_files" ]]; then
-    # Also check unstaged changes
-    changed_files=$(git -C "$PROJECT_ROOT" diff --name-only --diff-filter=d 2>/dev/null || true)
+# Changed files, without deleted ones. -z: git quotes a name with
+# non-ASCII characters, tabs or quotes otherwise, and the quoted name is no
+# file. --relative: the project can be a directory below the toplevel;
+# names are relative to it, and files outside it are not its own.
+changed_files=()
+while IFS= read -r -d '' file; do
+    changed_files+=("$file")
+done < <(git -C "$PROJECT_ROOT" diff -z --relative --name-only --diff-filter=d HEAD 2>/dev/null)
+if [[ "${#changed_files[@]}" -eq 0 ]]; then
+    # No HEAD yet, or nothing changed against it: the unstaged changes.
+    while IFS= read -r -d '' file; do
+        changed_files+=("$file")
+    done < <(git -C "$PROJECT_ROOT" diff -z --relative --name-only --diff-filter=d 2>/dev/null)
 fi
 
-if [[ -z "$changed_files" ]]; then
+if [[ "${#changed_files[@]}" -eq 0 ]]; then
     exit 0
 fi
 
+# The changed files that are staged as a whole: git's staged ones without
+# those that differ from the index. NUL cannot be in a string: \001 ends each.
+unstaged() {
+    git -C "$PROJECT_ROOT" diff -z --relative --name-only 2>/dev/null | LC_ALL=C tr '\000' '\001'
+}
+BEFORE=$'\001'"$(unstaged)"
+staged=()
+while IFS= read -r -d '' file; do
+    [[ "$BEFORE" == *$'\001'"$file"$'\001'* ]] || staged+=("$file")
+done < <(git -C "$PROJECT_ROOT" diff --cached -z --relative --name-only --diff-filter=d 2>/dev/null)
+
 FAILED=0
-while IFS= read -r file; do
-    [[ -z "$file" ]] && continue
+for file in "${changed_files[@]}"; do
     full_path="$PROJECT_ROOT/$file"
     [[ -f "$full_path" ]] || continue
     if [[ "$LEGACY_MODE" -eq 1 ]]; then
@@ -104,7 +129,24 @@ while IFS= read -r file; do
     else
         format_file "$full_path" || FAILED=$((FAILED + 1))
     fi
-done <<<"$changed_files"
+done
+
+if [[ "${#staged[@]}" -gt 0 ]]; then
+    AFTER=$'\001'"$(unstaged)"
+    names="" command="git add --" plain='^[A-Za-z0-9_./@%+=:,-]+$'
+    for file in "${staged[@]}"; do
+        [[ "$AFTER" == *$'\001'"$file"$'\001'* ]] || continue
+        names+="${names:+, }$file"
+        # In single quotes: the note has no double quotes or backslashes.
+        [[ "$file" =~ $plain ]] || file="'$file'"
+        command+=" $file"
+    done
+    [[ "$PROJECT_ROOT" =~ $plain ]] && dir="$PROJECT_ROOT" || dir="'$PROJECT_ROOT'"
+    if [[ -n "$names" ]]; then
+        [[ "$PWD" -ef "$PROJECT_ROOT" ]] || command="(cd $dir && $command)"
+        cpf_hook_user_note "formatted after it was staged, so the staged version is the unformatted one: $names. To stage the formatted version: $command"
+    fi
+fi
 
 if [[ "$LEGACY_MODE" -eq 1 ]] || [[ "$FAILED" -eq 0 ]]; then
     exit 0

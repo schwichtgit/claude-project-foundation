@@ -8,8 +8,13 @@
         ".claude/PLAN.md",
         ".claude/mind.*",
         "LICENSE",
+        "**/package-lock.json",
+        "**/npm-shrinkwrap.json",
+        "**/pnpm-lock.yaml",
         ".cpf/scripts/hooks/pre-commit",
-        ".cpf/scripts/hooks/commit-msg"
+        ".cpf/scripts/hooks/commit-msg",
+        ".terraform/**",
+        "**/.terraform/**"
       ],
       "orchestrator": "none",
       "severity": "error"
@@ -22,7 +27,9 @@
         "**/node_modules/**",
         ".venv/**",
         "**/.venv/**",
-        "**/target/**"
+        "**/target/**",
+        ".terraform/**",
+        "**/.terraform/**"
       ],
       "orchestrator": "none",
       "severity": "error"
@@ -42,7 +49,7 @@
     "verify-quality": {
       "orchestrator": "task",
       "severity": "error",
-      "on_missing_runner": "warn",
+      "on_missing_runner": "fail",
       "on_missing_tests": "skip"
     },
     "format-changed": {

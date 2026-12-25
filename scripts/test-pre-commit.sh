@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Behavior tests for the scaffold git pre-commit hook
 # (.claude-plugin/scaffold/common/.cpf/scripts/hooks/pre-commit).
 # Real git fixtures; ruff, uv, and python3 are stubs on PATH so results do
@@ -108,29 +112,106 @@ else
 fi
 
 echo ""
-echo "=== YAML check skips when PyYAML is unavailable ==="
+echo "=== credential assignments: both quote styles, not variable references ==="
+# Built from parts so this file holds no credential pattern itself.
+kw="pass""word"
+R="$(new_repo creds)"
+for v in "$kw = 'mysecretpass'" "$kw=\"sunshine2026\"" "$kw = \"hunter2hunter2\""; do
+    printf '%s\n' "$v" >"$R/settings.py"
+    (cd "$R" && git add settings.py)
+    run_hook "$R"
+    if [[ "$LAST_RC" -ne 0 ]] && grep -q 'SECRET' <<<"$LAST_OUT"; then
+        pass "credential literal blocked: $v"
+    else
+        fail "credential literal not blocked (rc=$LAST_RC): $v"
+    fi
+done
+for v in "TOKEN=\"\$GITHUB_TOKEN\"" "$kw: \"\${DB_PASSWORD}\""; do
+    printf '%s\n' "$v" >"$R/settings.py"
+    (cd "$R" && git add settings.py)
+    run_hook "$R"
+    if ! grep -q 'SECRET' <<<"$LAST_OUT"; then
+        pass "variable reference allowed: $v"
+    else
+        fail "variable reference blocked: $v"
+    fi
+done
+
+echo ""
+echo "=== credential assignments: names with numbers, and random values ==="
+# The first word of each line is the name the value is assigned to: T, S, K
+# and W stand for token, secret, key and password, so that no line of this
+# file is a finding itself.
+tk="tok""en" sc="sec""ret" ky="ke""y"
+# scan_case <found|clean> <name> <value>
+scan_case() {
+    local want="$1" line="$2 = \"$3\"" rc=0
+    # From variables: bash 3.2 keeps quotes in a replacement.
+    line="${line//T/$tk}"
+    line="${line//S/$sc}"
+    line="${line//K/$ky}"
+    line="${line//W/$kw}"
+    # shellcheck disable=SC2016  # expands in the inner shell
+    bash -c 'source "$1"; cpf_secret_scan >/dev/null' _ "$RUNTIME_SRC/lib/cpf-secrets.sh" <<<"$line" || rc=$?
+    if [[ "$want $rc" == "found 0" || "$want $rc" == "clean 1" ]]; then
+        pass "$want: $2 $3"
+    else
+        fail "$want: $2 $3 (scan exit $rc)"
+    fi
+}
+while read -r want name value; do
+    scan_case "$want" "$name" "$value"
+done <<'CASES'
+clean T test-T-12345
+clean T T-1234567890
+clean T my-T-1234
+clean api_K test-api-K-12345
+clean S test-S-12345
+clean S_K fake-S-K-0001
+clean S tls-S-2024
+clean S backup-S-2024-01-15
+clean T S-T-2024
+clean S db-S-prod-eu-west-1a
+clean api_K rsa-4096-K
+clean api_K es256-K-1
+clean T T-count-128k
+clean T Ts.color.blue500
+found W W-2024
+found W summer-W-12345
+found T T-84930217584930
+found T T-9f8d7f6g5h4j3k2l
+found api_K K-4821-7730
+found S S-4a-7f-3c-9d-1b
+found T T-550e8400-e29b-41d4-a716-446655440000
+CASES
+
+echo ""
+echo "=== YAML that cannot be checked (no PyYAML) fails ==="
 R="$(new_repo yaml)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"
 printf 'key: value\n' >"$R/config.yml"
 (cd "$R" && git add pyproject.toml config.yml)
 run_hook "$R"
-if [[ "$LAST_RC" -eq 0 ]] && ! grep -q 'LINT FAIL' <<<"$LAST_OUT"; then
-    pass "python3 without PyYAML: YAML files are not failed"
+if [[ "$LAST_RC" -ne 0 ]] \
+    && grep -q 'FAIL: YAML syntax: no python with PyYAML; 1 YAML file(s) not checked' <<<"$LAST_OUT" \
+    && grep -q 'install it: pyyaml' <<<"$LAST_OUT"; then
+    pass "python3 without PyYAML: the unchecked YAML fails, with the ways out"
 else
-    fail "YAML failed without PyYAML (rc=$LAST_RC): $LAST_OUT"
+    fail "unchecked YAML (rc=$LAST_RC): $LAST_OUT"
 fi
 mkdir -p "$R/.venv/bin"
 cat >"$R/.venv/bin/python" <<'MOCK'
 #!/bin/bash
 if [[ "${1:-}" == "-c" && "$2" == "import yaml" ]]; then exit 0; fi
-grep -q 'BAD' && { echo "  YAML error: bad" >&2; exit 1; }
-exit 0
+shift 2
+! grep -H 'BAD' "$@"
 MOCK
 chmod +x "$R/.venv/bin/python"
 printf 'key: BAD\n' >"$R/config.yml"
 (cd "$R" && git add config.yml)
 run_hook "$R"
-if [[ "$LAST_RC" -ne 0 ]] && grep -q 'LINT FAIL: config.yml' <<<"$LAST_OUT"; then
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'FAIL: YAML syntax' <<<"$LAST_OUT" \
+    && grep -q 'config.yml' <<<"$LAST_OUT"; then
     pass "venv python with PyYAML is preferred and catches invalid YAML"
 else
     fail "invalid YAML not caught via venv python (rc=$LAST_RC): $LAST_OUT"
@@ -151,8 +232,8 @@ printf 'x = 1\n' >"$R/app.py"
 (cd "$R" && git add pyproject.toml app.py)
 : >"$WORKDIR/ruff.log"
 run_hook "$R" CPF_TEST_LOG="$WORKDIR/ruff.log"
-if grep -q '^venv-ruff check app.py' "$WORKDIR/ruff.log" \
-    && grep -q '^venv-ruff format --check app.py' "$WORKDIR/ruff.log" \
+if grep -q '^venv-ruff check --force-exclude app.py' "$WORKDIR/ruff.log" \
+    && grep -q '^venv-ruff format --check --force-exclude app.py' "$WORKDIR/ruff.log" \
     && ! grep -q 'PATH-ruff' "$WORKDIR/ruff.log"; then
     pass ".venv/bin/ruff runs check and format --check; PATH ruff unused"
 else
@@ -161,12 +242,16 @@ fi
 
 R="$(new_repo ruff-uv)"
 printf '[project]\nname = "x"\n' >"$R/pyproject.toml"
-printf 'version = 1\n' >"$R/uv.lock"
+printf 'version = 1\n\n[[package]]\nname = "ruff"\nversion = "0.9.0"\n' >"$R/uv.lock"
 printf 'x = 1\n' >"$R/app.py"
+# No .venv: a project whose toolchain sync is its own command (here one
+# that creates no .venv) and has synced, so the toolchain is current.
+printf '{"hooks": {}, "toolchain": {"sync_command": "true"}}\n' >"$R/.cpf/policy.json"
+(cd "$R" && PATH="$BIN:$PATH" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1)
 (cd "$R" && git add pyproject.toml uv.lock app.py)
 : >"$WORKDIR/ruff.log"
 run_hook "$R" CPF_TEST_LOG="$WORKDIR/ruff.log"
-if grep -qE '^uv run --frozen --project .*/ruff-uv ruff check app.py' "$WORKDIR/ruff.log" \
+if grep -qE '^uv run --frozen --project .*/ruff-uv ruff check --force-exclude app.py' "$WORKDIR/ruff.log" \
     && ! grep -q 'PATH-ruff' "$WORKDIR/ruff.log"; then
     pass "no .venv: ruff runs via uv run --frozen (lock untouched)"
 else
@@ -216,6 +301,130 @@ else
 fi
 
 echo ""
+echo "=== the hook applies the shared name and content rules ==="
+# The rules themselves are tested in test-hooks.sh.
+R="$(new_repo shared)"
+staged() {
+    git -C "$R" rm -rq --cached . >/dev/null 2>&1
+    mkdir -p "$R/$(dirname "$1")"
+    printf '%s\n' "$2" >"$R/$1"
+    git -C "$R" add -f -- "$1"
+    run_hook "$R"
+}
+for f in .aws/config sub/.aws/config gcloud-prod.json server.pem .env.production; do
+    staged "$f" "x"
+    if [[ "$LAST_RC" -ne 0 ]] && grep -qF "Forbidden file: $f" <<<"$LAST_OUT"; then
+        pass "forbidden name: $f"
+    else
+        fail "name not blocked: $f: $LAST_OUT"
+    fi
+done
+staged .env.production.example "KEY="
+if ! grep -q 'Forbidden' <<<"$LAST_OUT"; then
+    pass ".env.production.example is a template"
+else
+    fail ".env.production.example blocked"
+fi
+staged key.txt "-----BEGIN RSA PRIV""ATE KEY-----"
+if grep -q 'SECRET: private key in key.txt' <<<"$LAST_OUT"; then
+    pass "private key header blocked"
+else
+    fail "private key header: $LAST_OUT"
+fi
+staged conf.json "{\"$kw\": \"hunter2hunter2\"}"
+if grep -q 'SECRET: Possible credential assignment in conf.json' <<<"$LAST_OUT"; then
+    pass "quoted JSON key blocked"
+else
+    fail "quoted JSON key: $LAST_OUT"
+fi
+staged ui.ts "const $kw = \"Password is required\";"
+if ! grep -q 'SECRET' <<<"$LAST_OUT"; then
+    pass "text for people is no credential"
+else
+    fail "UI text blocked: $LAST_OUT"
+fi
+printf 'gr\374n k=AKI%s\n' "AABCDEFGHIJKLMNOP" >"$R/latin1.txt"
+git -C "$R" add latin1.txt
+run_hook "$R"
+if grep -q 'SECRET: AWS key pattern in latin1.txt' <<<"$LAST_OUT"; then
+    pass "a key after an invalid UTF-8 byte is found"
+else
+    fail "key after an invalid UTF-8 byte: $LAST_OUT"
+fi
+# The tools of a stock Mac in a UTF-8 locale: its tr stops at a byte that is
+# not valid UTF-8, and every image was rejected.
+STOCK_BASH="$(command -v bash)"
+[[ "$(uname -s)" != Darwin ]] || STOCK_BASH=/bin/bash
+stock_hook() {
+    LAST_RC=0
+    LAST_OUT="$(cd "$R" && env -i HOME="$HOME" LANG=en_US.UTF-8 PATH="/usr/bin:/bin:$BIN:/usr/local/bin" \
+        "$STOCK_BASH" "$HOOK" 2>&1)" || LAST_RC=$?
+}
+git -C "$R" rm -rq --cached . >/dev/null 2>&1
+printf '\211PNG\r\n\032\n\000\000\000\rIHDR\377\376\000\351' >"$R/img.png"
+printf 'caf\351\n' >"$R/latin1.txt"
+git -C "$R" add img.png latin1.txt
+stock_hook
+if [[ "$LAST_RC" -eq 0 ]]; then
+    pass "a binary and a Latin-1 file can be committed"
+else
+    fail "binary and Latin-1 files (rc=$LAST_RC): $LAST_OUT"
+fi
+printf '\211PNG\000\377 k=AKI%s \000' "AABCDEFGHIJKLMNOP" >"$R/img.png"
+git -C "$R" add img.png
+stock_hook
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'SECRET: AWS key pattern in img.png' <<<"$LAST_OUT"; then
+    pass "a key in a binary file is found"
+else
+    fail "a key in a binary file (rc=$LAST_RC): $LAST_OUT"
+fi
+# All files are scanned in one go; each finding names its file.
+git -C "$R" rm -rq --cached . >/dev/null 2>&1
+mkdir -p "$R/many"
+for ((i = 0; i < 1000; i++)); do echo "line $i of a token: text" >"$R/many/f$i.txt"; done
+git -C "$R" add many
+START="$SECONDS"
+stock_hook
+TOOK=$((SECONDS - START))
+if [[ "$LAST_RC" -eq 0 && "$TOOK" -le 10 ]]; then
+    pass "1000 small files"
+else
+    fail "1000 small files (rc=$LAST_RC, $TOOK s): $LAST_OUT"
+fi
+printf 'k=AKI%s' "AABCDEFGHIJKLMNOP" | tee "$R/many/f0.txt" "$R/many/f999.txt" >"$R/many/f500.txt"
+printf '%s' "-----BEGIN RSA PRIV" >"$R/many/f600.txt"
+printf '%s\n' "ATE KEY-----" >"$R/many/f601.txt"
+git -C "$R" add many
+stock_hook
+if [[ "$LAST_RC" -ne 0 && "$(grep -c SECRET <<<"$LAST_OUT")" -eq 3 ]] \
+    && grep -q 'in many/f0.txt' <<<"$LAST_OUT" && grep -q 'in many/f500.txt' <<<"$LAST_OUT" \
+    && grep -q 'in many/f999.txt' <<<"$LAST_OUT"; then
+    pass "three secrets in 1000 files are found, each in its file"
+else
+    fail "three secrets in 1000 files (rc=$LAST_RC): $LAST_OUT"
+fi
+git -C "$R" rm -rqf --cached many >/dev/null 2>&1
+rm -rf "$R/many"
+git -C "$R" add latin1.txt
+# An object git cannot read is a failed check.
+BLOB="$(git -C "$R" rev-parse :latin1.txt)"
+mv "$R/.git/objects/${BLOB:0:2}/${BLOB:2}" "$WORKDIR/blob"
+stock_hook
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'cannot read the staged content of latin1.txt' <<<"$LAST_OUT"; then
+    pass "staged content that cannot be read fails"
+else
+    fail "unreadable staged content (rc=$LAST_RC): $LAST_OUT"
+fi
+mv "$WORKDIR/blob" "$R/.git/objects/${BLOB:0:2}/${BLOB:2}"
+rm "$R/.cpf/runtime/lib/cpf-secrets.sh"
+run_hook "$R"
+if [[ "$LAST_RC" -ne 0 ]] && grep -q 'cpf-secrets.sh is missing' <<<"$LAST_OUT"; then
+    pass "a runtime without the rules fails the commit"
+else
+    fail "a runtime without the rules (rc=$LAST_RC): $LAST_OUT"
+fi
+
+echo ""
 echo "=== shellcheck the hook ==="
 if "$SHELLCHECK" -x "$HOOK" >/dev/null 2>&1; then
     pass "shellcheck clean"
@@ -223,6 +432,31 @@ else
     fail "shellcheck reported issues"
     "$SHELLCHECK" -x "$HOOK" || true
 fi
+
+
+echo ""
+echo "=== projects below the top of the repository ==="
+MONO="$WORKDIR/mono"
+mkdir "$MONO"
+git -C "$MONO" init -q -b feat
+for sub in "app one" two; do
+    mkdir -p "$MONO/$sub/.cpf"
+    cp -R "$REPO_ROOT"/.claude-plugin/scaffold/common/.cpf/{runtime,scripts} "$MONO/$sub/.cpf/"
+    printf '{"hooks":{"verify-quality":{"orchestrator":"none","severity":"error"}}}\n' >"$MONO/$sub/.cpf/policy.json"
+    (cd "$MONO/$sub" && bash .cpf/scripts/install-hooks.sh) >/dev/null 2>&1
+done
+mono_commit() { # <expected 0|1> <message> <what>
+    local rc=0 out
+    out="$(cd "$MONO" && git add -A && git commit -qm "$2" 2>&1)" || rc=$?
+    if [[ "$rc" -eq "$1" ]]; then pass "$3"; else fail "$3 (rc=$rc): $out"; fi
+}
+mono_commit 0 "chore: start" "two projects below the top: a commit passes"
+printf 'broken: [\n' >"$MONO/two/a.yml"
+mono_commit 1 "feat: x" "a bad file in the second project blocks"
+rm "$MONO/two/a.yml"
+echo x >"$MONO/app one/t.txt"
+mono_commit 1 "not conventional" "the commit rules apply"
+mono_commit 0 "feat: good" "and a good message passes"
 
 echo ""
 echo "$PASSED of $TOTAL tests passed"

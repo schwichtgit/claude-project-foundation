@@ -151,9 +151,9 @@
       "version_flag": "--version",
       "aliases": [],
       "install": {
-        "darwin": "Pin it: add 'shellcheck 0.11.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
-        "linux": "Pin it: add 'shellcheck 0.11.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
-        "generic": "Pin it: add 'shellcheck 0.11.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)"
+        "darwin": "Pin it: add 'shellcheck 0.12.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
+        "linux": "Pin it: add 'shellcheck 0.12.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
+        "generic": "Pin it: add 'shellcheck 0.12.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)"
       }
     },
     {

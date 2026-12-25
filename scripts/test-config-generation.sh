@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-018: Platform Config Generation test.
 # Exercises every testing_step from feature `platform-config-generation`
 # in feature_list.json against mktemp fixtures, with no live init or
@@ -12,6 +16,9 @@ SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
 GEN="$REPO_ROOT/.claude-plugin/lib/cpf-generate-configs.sh"
 BUNDLED_POLICY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/policy.json"
 TIERS_FILE="$REPO_ROOT/.claude-plugin/upgrade-tiers.json"
+
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
 
 PASSED=0
 FAILED=0
@@ -189,7 +196,7 @@ if [[ "$ERR_RC" -ne 0 ]]; then
 else
     fail "malformed policy exited 0"
 fi
-if echo "$ERR_OUT" | grep -qiE 'ERROR|invalid|JSON'; then
+if grep -qiE 'ERROR|invalid|JSON' <<<"$ERR_OUT"; then
     pass "malformed policy emits readable error"
 else
     fail "malformed policy error output not informative: $ERR_OUT"
@@ -242,14 +249,8 @@ cp "$REPO_ROOT/.claude-plugin/scaffold/common/.prettierrc.json" "$FIX/.prettierr
 printf '# placeholder\n' >"$FIX/PLAN.md"
 
 set +e
-PRETTIER_OUT="$(cd "$FIX" && npx --no-install prettier@3 --check . 2>&1)"
+PRETTIER_OUT="$(cd "$FIX" && "$REPO_ROOT/node_modules/.bin/prettier" --check . 2>&1)"
 PRETTIER_RC=$?
-# If the local cache misses (--no-install fails for any reason), retry
-# with on-demand install so CI runners without a warm cache still pass.
-if [[ "$PRETTIER_RC" -ne 0 ]]; then
-    PRETTIER_OUT="$(cd "$FIX" && npx --yes prettier@3 --check . 2>&1)"
-    PRETTIER_RC=$?
-fi
 set -e
 
 if [[ "$PRETTIER_RC" -eq 0 ]]; then
@@ -275,7 +276,7 @@ echo "=== INFRA-031: _third_party_tool_config registry ==="
 
 THIRD_PARTY="$(jq -r '._third_party_tool_config[]?' "$TIERS_FILE")"
 for expected in .prettierignore .markdownlint-cli2.yaml .prettierrc.json .gitignore; do
-    if echo "$THIRD_PARTY" | grep -qx "$expected"; then
+    if grep -qx "$expected" <<<"$THIRD_PARTY"; then
         pass "$expected listed in _third_party_tool_config"
     else
         fail "$expected missing from _third_party_tool_config"
@@ -344,7 +345,24 @@ ignores:
 globs:
   - "**/*.md"
 YAML
-CPF_POLICY_FILE="$FIX/.cpf/policy.json" bash "$GEN" --project-dir "$FIX" >/dev/null 2>&1
+cp "$FIX/.markdownlint-cli2.yaml" "$FIX/m.host"
+GEN_RC=0
+GEN_OUT="$(bash "$GEN" --project-dir "$FIX" 2>&1)" || GEN_RC=$?
+if [[ "$GEN_RC" -eq 6 ]] && cmp -s "$FIX/m.host" "$FIX/.markdownlint-cli2.yaml" \
+    && [[ ! -e "$FIX/.prettierignore" ]] \
+    && grep -qF 'old/** (hooks.markdownlint.exclude)' <<<"$GEN_OUT" && grep -qF 'older/**' <<<"$GEN_OUT"; then
+    pass "ignores the policy lacks: exit 6, each one named, no file written"
+else
+    fail "ignores the policy lacks: rc $GEN_RC, $GEN_OUT"
+fi
+DIFF_OUT="$(bash "$GEN" --project-dir "$FIX" --diff 2>/dev/null)" || true
+if cmp -s "$FIX/m.host" "$FIX/.markdownlint-cli2.yaml" && [[ ! -e "$FIX/.prettierignore" ]] \
+    && grep -qxF -- '-- "old/**"' <<<"$DIFF_OUT" && grep -qxF "+  - 'vendor/**'" <<<"$DIFF_OUT"; then
+    pass "--diff shows the change and writes nothing"
+else
+    fail "--diff: $DIFF_OUT"
+fi
+bash "$GEN" --project-dir "$FIX" --drop-ignores >/dev/null 2>&1
 EXPECTED="$(cat <<'YAML'
 # Project markdownlint settings
 config:
@@ -380,7 +398,7 @@ echo "=== markdownlint: flow-form and absent ignores ==="
 FIX="$(make_fixture md-flow)"
 jq '.hooks.markdownlint.exclude = ["a/**"]' "$BUNDLED_POLICY" >"$FIX/.cpf/policy.json"
 printf 'config:\n  MD013: false\nignores: ["x/**", "y/**"]\n' >"$FIX/.markdownlint-cli2.yaml"
-CPF_POLICY_FILE="$FIX/.cpf/policy.json" bash "$GEN" --project-dir "$FIX" >/dev/null 2>&1
+CPF_POLICY_FILE="$FIX/.cpf/policy.json" bash "$GEN" --project-dir "$FIX" --drop-ignores >/dev/null 2>&1
 if [[ "$(cat "$FIX/.markdownlint-cli2.yaml")" == "$(printf "config:\n  MD013: false\nignores:\n  - 'a/**'")" ]]; then
     pass "flow-form ignores replaced with block form"
 else
@@ -396,6 +414,148 @@ if [[ "$(cat "$FIX/.markdownlint-cli2.yaml")" == "$(printf "config:\n  MD013: fa
 else
     fail "missing ignores key not appended correctly"
     cat "$FIX/.markdownlint-cli2.yaml"
+fi
+
+# --- 14: every layout of ignores: is read, or the file is refused ---
+echo ""
+echo "=== markdownlint: layouts of ignores: ==="
+JSYAML="$REPO_ROOT/node_modules/js-yaml"
+[[ -d "$JSYAML" ]] || cpf_test_skip "node_modules/js-yaml not found (run npm ci)"
+# What a YAML parser reads; a duplicate key is an error there.
+yaml_json() { node -e 'const d = require(process.argv[1]).load(require("fs").readFileSync(process.argv[2], "utf8")); process.stdout.write(JSON.stringify(eval(process.argv[3])))' "$JSYAML" "$1" "$2"; }
+n=0
+# layout <label> <file content>: with a policy that adds one entry, the
+# result has the old entries and the new one, and the rest is unchanged.
+layout() {
+    local f want got rest_before rest_after
+    n=$((n + 1))
+    FIX="$(make_fixture "layout-$n")"
+    f="$FIX/.markdownlint-cli2.yaml"
+    printf '%s\n' "$2" >"$f"
+    want="$(yaml_json "$f" '[...(d.ignores || []), "new/**"]')"
+    rest_before="$(yaml_json "$f" '({ ...d, ignores: 0 })')"
+    jq --argjson e "$want" '.hooks.markdownlint.exclude = $e' "$BUNDLED_POLICY" >"$FIX/.cpf/policy.json"
+    if ! bash "$GEN" --project-dir "$FIX" >/dev/null 2>"$FIX/err"; then
+        fail "$1: $(cat "$FIX/err")"
+        return
+    fi
+    got="$(yaml_json "$f" 'd.ignores' 2>&1)" || true
+    rest_after="$(yaml_json "$f" '({ ...d, ignores: 0 })' 2>&1)" || true
+    if [[ "$got" == "$want" && "$rest_after" == "$rest_before" ]]; then
+        pass "$1"
+    else
+        fail "$1: got $(head -c 300 <<<"$got")"
+    fi
+}
+layout "quoted key" $'config:\n  MD013: false\n"ignores":\n  - "x/**"\nglobs: ["*.md"]'
+layout "single-quoted key, flow" $'\'ignores\': [x, y]\nconfig: { MD013: false }'
+layout "anchor on the list" $'ignores: &i\n  - x/**\nother: 1'
+FIX="$(make_fixture anchor-used)"
+printf 'ignores: &i\n  - x/**\nother: *i\n' >"$FIX/.markdownlint-cli2.yaml"
+cp "$FIX/.markdownlint-cli2.yaml" "$FIX/m.orig"
+rc=0
+bash "$GEN" --project-dir "$FIX" --drop-ignores >/dev/null 2>"$FIX/err" || rc=$?
+if [[ "$rc" -eq 5 ]] && grep -q 'use the ignores: list' "$FIX/err" && cmp -s "$FIX/m.orig" "$FIX/.markdownlint-cli2.yaml"; then
+    pass "a list other keys refer to is refused"
+else
+    fail "a list other keys refer to: rc $rc, $(cat "$FIX/err")"
+fi
+layout "anchor on a flow list" $'ignores: &i [x/**]\nconfig: {}'
+layout "flow list over several lines" $'ignores: [\n  "x/**", # one\n  y/**,\n  ]\nconfig:\n  MD013: false'
+layout "braces and commas inside a quoted glob" $'ignores: ["**/*.{md,txt}", \'it\'\'s\']'
+layout "a bracket inside a quoted glob" $'ignores: ["[ab]*.md",\n  "c"]\nconfig: {}'
+layout "space before the colon, unindented list, comments" $'ignores :\n# one\n- x # two\n\n- "y"\n\n# about globs\nglobs: ["*.md"]'
+layout "an empty list" $'ignores: []\nconfig: {}'
+layout "no list" $'config:\n  ignores: [not-this]'
+for bad in 'ignores: *shared' 'ignores: some/**' $'ignores:\n  - x\n  - *y' $'ignores: [x]\nignores: [y]' \
+    '{ ignores: [x] }' $'ignores: [x,\n'; do
+    FIX="$(make_fixture refused)"
+    printf '%s\n' "$bad" >"$FIX/.markdownlint-cli2.yaml"
+    rc=0
+    bash "$GEN" --project-dir "$FIX" --drop-ignores >/dev/null 2>"$FIX/err" || rc=$?
+    if [[ "$rc" -eq 5 && "$(cat "$FIX/.markdownlint-cli2.yaml")" == "$(printf '%s' "$bad")" && ! -e "$FIX/.prettierignore" ]] \
+        && grep -q 'cannot read ignores:' "$FIX/err"; then
+        pass "refused, nothing written: $(tr '\n' '|' <<<"$bad")"
+    else
+        fail "$(tr '\n' '|' <<<"$bad"): rc $rc, $(cat "$FIX/err")"
+    fi
+    rm -rf "$FIX"
+done
+
+# --- 15: the project's own files ---
+echo ""
+echo "=== hand-made ignore files ==="
+FIX="$(make_fixture hand-edited)"
+bash "$GEN" --project-dir "$FIX" >/dev/null
+printf '# ours\nvendor/\n' >>"$FIX/.prettierignore"
+cp "$FIX/.prettierignore" "$FIX/p.orig"
+rc=0
+OUT="$(bash "$GEN" --project-dir "$FIX" 2>&1)" || rc=$?
+if [[ "$rc" -eq 6 ]] && cmp -s "$FIX/p.orig" "$FIX/.prettierignore" && grep -qF 'vendor/ (hooks.prettier.exclude)' <<<"$OUT"; then
+    pass "a line added by hand to .prettierignore is reported, not dropped"
+else
+    fail "a line added by hand: rc $rc, $OUT"
+fi
+jq '.hooks.prettier.exclude += ["vendor/", "last.json"]' "$BUNDLED_POLICY" >"$FIX/.cpf/policy.json"
+bash "$GEN" --project-dir "$FIX" >/dev/null
+if [[ "$(cat "$FIX/.prettierignore")" == "$(cat "$FIX/p.orig"; echo last.json)" ]]; then
+    pass "with the entry in the policy the file keeps its comments and gets what is new"
+else
+    fail "comments lost: $(diff "$FIX/p.orig" "$FIX/.prettierignore")"
+fi
+FIX="$(make_fixture braces)"
+jq '.hooks.prettier.exclude = ["gen/**/*.{json,yml}", "a", "b", "c", "x{1,2{a,b}}.md"]
+    | .hooks.markdownlint.exclude = ["docs/*.{md,markdown}"]
+    | .hooks.shellcheck.exclude = ["*/{dist,build}/*"]' "$BUNDLED_POLICY" >"$FIX/.cpf/policy.json"
+bash "$GEN" --project-dir "$FIX" >/dev/null
+if [[ "$(grep -v '^#' "$FIX/.prettierignore" | grep . | LC_ALL=C sort -u | tr '\n' ' ')" == "a b c gen/**/*.json gen/**/*.yml x1.md x2a.md x2b.md " ]] \
+    && [[ "$(tr '\n' ' ' <"$FIX/.cpf/shellcheck-excludes.txt")" == "*/dist/* */build/* " ]]; then
+    pass "brace alternatives are expanded for .prettierignore and shellcheck"
+else
+    fail "braces: $(tr '\n' ' ' <"$FIX/.prettierignore")"
+fi
+if grep -qxF "  - 'docs/*.{md,markdown}'" "$FIX/.markdownlint-cli2.yaml"; then
+    pass "markdownlint-cli2 knows braces: the entry stays as written"
+else
+    fail "markdownlint entry: $(tail -n 2 "$FIX/.markdownlint-cli2.yaml")"
+fi
+mkdir -p "$FIX/gen/x"
+printf '{"a":\n1}\n' >"$FIX/gen/x/bad.json"
+if (cd "$FIX" && "$REPO_ROOT/node_modules/.bin/prettier" --check gen/x/bad.json >/dev/null 2>&1); then
+    pass "prettier ignores a file that only a brace pattern excludes"
+else
+    fail "prettier checks a file the policy excludes with braces"
+fi
+OUT="$(bash "$GEN" --project-dir "$FIX")"
+if [[ -z "$OUT" ]]; then pass "braces: a second run changes nothing"; else fail "braces: a second run: $OUT"; fi
+for other in .markdownlint-cli2.jsonc .markdownlint-cli2.cjs .markdownlint-cli2.mjs; do
+    FIX="$(make_fixture "other$other")"
+    echo '{}' >"$FIX/$other"
+    OUT="$(bash "$GEN" --project-dir "$FIX" 2>&1)" || true
+    if grep -qF "the project has $other" <<<"$OUT" \
+        && [[ ! -e "$FIX/.markdownlint-cli2.yaml" && -f "$FIX/.prettierignore" ]]; then
+        pass "no .markdownlint-cli2.yaml next to $other"
+    else
+        fail "$other: a second markdownlint-cli2 config was written"
+    fi
+done
+FIX="$(make_fixture linked)"
+echo keep >"$WORKDIR/outside.txt"
+ln -s "$WORKDIR/outside.txt" "$FIX/.prettierignore"
+rc=0
+bash "$GEN" --project-dir "$FIX" --drop-ignores >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -eq 5 && "$(cat "$WORKDIR/outside.txt")" == keep && -L "$FIX/.prettierignore" ]]; then
+    pass "a symlinked .prettierignore is refused; its target is untouched"
+else
+    fail "a symlinked .prettierignore: rc $rc, $(head -n 1 "$WORKDIR/outside.txt")"
+fi
+FIX="$(make_fixture cwd)"
+rc=0
+(cd "$FIX" && /bin/bash "$GEN" --project-dir "" >/dev/null 2>&1) || rc=$?
+if [[ "$rc" -eq 2 && ! -e "$FIX/.prettierignore" ]]; then
+    pass "an empty --project-dir is an error, not the current directory"
+else
+    fail "an empty --project-dir: rc $rc"
 fi
 
 echo ""

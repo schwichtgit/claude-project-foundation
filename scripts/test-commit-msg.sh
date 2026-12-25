@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # Test the commit-msg hook against valid, invalid, and warning-only messages.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,8 +36,14 @@ check "fix(auth): resolve token expiry" 0 "fix(auth): resolve token expiry"
 check "docs: update README"            0 "docs: update README"
 check "fix: update Claude Code docs"   0 "fix: update Claude Code docs"
 
+check "Dependabot: an adjective in a name" 0 "chore(deps): bump enhanced-resolve from 5.17.0 to 5.18.0"
+check "Dependabot: an adjective as a name" 0 "chore(deps): bump polished from 4.1.0 to 4.2.0"
+# shellcheck disable=SC2016  # a Markdown code span
+check "a package name in a code span"  0 "$(printf 'docs: x\n\nSee `robust-predicates`.')"
+
 echo ""
 echo "=== Failing messages (exit 1) ==="
+check "an ordinary commit titled like a merge" 1 "Merge branch 'x' into y"
 check "no prefix: added login"         1 "added login"
 check "AI-ism: I have added"           1 "feat: I have added login"
 check "marketing: seamless"            1 "feat: seamless integration"

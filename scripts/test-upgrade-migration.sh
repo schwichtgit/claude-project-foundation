@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-029: upgrade migration guide tests for the alpha.12 transition.
 # Exercises every testing_steps entry from the
 # `upgrade-migration-guide-alpha12` feature without launching the full
@@ -19,6 +23,9 @@ TIERS_FILE="$REPO_ROOT/.claude-plugin/upgrade-tiers.json"
 BUNDLED_POLICY="$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/policy.json"
 VERIFY_HOOK="$REPO_ROOT/.claude-plugin/hooks/verify-quality.sh"
 SCAFFOLD_PROMPT="$REPO_ROOT/.claude-plugin/scaffold/common/prompts/coding-prompt.md"
+
+# The helpers run with the system bash: 3.2 on macOS.
+bash() { /bin/bash "$@"; }
 
 PASSED=0
 FAILED=0
@@ -56,7 +63,7 @@ run_migrate() {
     (
         cd "$fix"
         env -u CLAUDE_PROJECT_DIR \
-            bash "$MIGRATE" --project-dir "$fix" "$@"
+            /bin/bash "$MIGRATE" --project-dir "$fix" "$@"
     )
 }
 
@@ -92,7 +99,7 @@ echo "=== policy seed prompt text ==="
 
 FIX_PROMPT="$(make_fixture prompt-text)"
 PROMPT_OUT="$(CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_PROMPT" 2>&1)"
-if echo "$PROMPT_OUT" | grep -qF '[defaults/infer/skip]'; then
+if grep -qF '[defaults/infer/skip]' <<<"$PROMPT_OUT"; then
     pass "prompt contains literal [defaults/infer/skip]"
 else
     fail "prompt missing [defaults/infer/skip]: $PROMPT_OUT"
@@ -140,6 +147,9 @@ scripts/hooks/pre-commit
 scripts/hooks/commit-msg
 EOF
 cp "$FIX_INFER/.prettierignore" "$FIX_INFER/.prettierignore.orig"
+# The prettier config cpf projected; without it the project would count as
+# one with a style of its own.
+cp "$REPO_ROOT/.claude-plugin/scaffold/common/.prettierrc.json" "$FIX_INFER/"
 CPF_MIGRATE_ANSWER=infer run_migrate "$FIX_INFER" >/dev/null 2>&1
 
 if [[ -f "$FIX_INFER/.cpf/policy.json" ]]; then
@@ -174,10 +184,48 @@ HOOK_OUT="$(printf '{"stop_hook_active":false}' \
     | env -u CLAUDE_PROJECT_DIR \
         CLAUDE_PROJECT_DIR="$FIX_SKIP" \
         bash "$VERIFY_HOOK" 2>&1 || true)"
-if echo "$HOOK_OUT" | grep -qF 'falling back to legacy walk'; then
+if grep -qF 'falling back to legacy walk' <<<"$HOOK_OUT"; then
     pass "verify-quality emits INFRA-019 deprecation notice"
 else
     fail "verify-quality did not emit deprecation notice: $HOOK_OUT"
+fi
+
+# --- no answer without a TTY: ask, exit 4, do not mark applied ---
+echo ""
+echo "=== no answer: exit 4, not marked applied, recommendation ==="
+
+FIX_NOANS="$(make_fixture no-answer)"
+NOANS_RC=0
+NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER /bin/bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || NOANS_RC=$?
+if [[ "$NOANS_RC" -eq 4 ]] && grep -qF 'Rerun with CPF_MIGRATE_ANSWER' <<<"$NOANS_OUT"; then
+    pass "no answer and no TTY: exit 4 with rerun instructions"
+else
+    fail "no answer: rc=$NOANS_RC out=$NOANS_OUT"
+fi
+if ! grep -qs . "$FIX_NOANS/.specforge-migrations-applied"; then
+    pass "unanswered migration is not marked applied"
+else
+    fail "unanswered migration was marked applied"
+fi
+if grep -qF '(recommended: defaults)' <<<"$NOANS_OUT"; then
+    pass "no lint configs: recommends defaults"
+else
+    fail "expected defaults recommendation: $NOANS_OUT"
+fi
+printf 'dist/\n' >"$FIX_NOANS/.prettierignore"
+NOANS_OUT="$(cd "$FIX_NOANS" && env -u CLAUDE_PROJECT_DIR -u CPF_MIGRATE_ANSWER /bin/bash "$MIGRATE" --project-dir "$FIX_NOANS" </dev/null 2>&1)" || true
+if grep -qF '(recommended: infer)' <<<"$NOANS_OUT"; then
+    pass "existing .prettierignore: recommends infer"
+else
+    fail "expected infer recommendation: $NOANS_OUT"
+fi
+BAD_RC=0
+BAD_OUT="$(CPF_MIGRATE_ANSWER=maybe run_migrate "$FIX_NOANS" </dev/null 2>&1)" || BAD_RC=$?
+if [[ "$BAD_RC" -eq 4 ]] && grep -qF "unrecognized answer 'maybe'" <<<"$BAD_OUT" \
+    && ! grep -qs . "$FIX_NOANS/.specforge-migrations-applied"; then
+    pass "unrecognized answer: exit 4, not marked applied"
+else
+    fail "unrecognized answer: rc=$BAD_RC out=$BAD_OUT"
 fi
 
 # --- testing_step 8: idempotence (no re-prompt on second run) ---
@@ -204,15 +252,15 @@ echo "=== rerun-migration leaves accepted files untouched ==="
 
 FIX_RERUN="$(make_fixture rerun)"
 CPF_MIGRATE_ANSWER=defaults run_migrate "$FIX_RERUN" >/dev/null 2>&1
-BEFORE="$(shasum -a 256 "$FIX_RERUN/.cpf/policy.json" | awk '{print $1}')"
+BEFORE="$(git hash-object "$FIX_RERUN/.cpf/policy.json")"
 RERUN_OUT="$(run_migrate "$FIX_RERUN" --rerun-migration 0.1.0-alpha.12 2>&1)"
-AFTER="$(shasum -a 256 "$FIX_RERUN/.cpf/policy.json" | awk '{print $1}')"
+AFTER="$(git hash-object "$FIX_RERUN/.cpf/policy.json")"
 if [[ "$BEFORE" == "$AFTER" ]]; then
     pass "rerun-migration left .cpf/policy.json unchanged"
 else
     fail "rerun-migration mutated .cpf/policy.json"
 fi
-if echo "$RERUN_OUT" | grep -qF 're-running guide'; then
+if grep -qF 're-running guide' <<<"$RERUN_OUT"; then
     pass "rerun-migration emits re-display message"
 else
     fail "rerun-migration missing re-display message: $RERUN_OUT"
@@ -256,8 +304,7 @@ printf '\n# host-local override line\n' \
     >>"$FIX_CUSTOM/prompts/coding-prompt.md"
 
 CUSTOM_OUT="$(CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_CUSTOM" 2>&1)"
-if echo "$CUSTOM_OUT" \
-    | grep -qF '.cpf/overrides/prompts/coding-prompt.md'; then
+if grep -qF '.cpf/overrides/prompts/coding-prompt.md' <<<"$CUSTOM_OUT"; then
     pass "customized prompts/coding-prompt.md surfaces full override target"
 else
     fail "missing .cpf/overrides/prompts/coding-prompt.md target line"
@@ -272,7 +319,7 @@ FIX_CPF="$(make_fixture cpf-source-repo)"
 mkdir -p "$FIX_CPF/.claude-plugin"
 echo '{"name":"cpf"}' >"$FIX_CPF/.claude-plugin/plugin.json"
 CPF_OUT="$(CPF_MIGRATE_ANSWER=defaults run_migrate "$FIX_CPF" 2>&1)"
-if echo "$CPF_OUT" | grep -qF 'plugin source repo detected'; then
+if grep -qF 'plugin source repo detected' <<<"$CPF_OUT"; then
     pass "cpf source repo suppresses migration guide"
 else
     fail "cpf source repo did not suppress guide: $CPF_OUT"
@@ -302,7 +349,7 @@ echo "=== rerun on never-applied version ==="
 FIX_RERUN2="$(make_fixture rerun-fresh)"
 RERUN2_OUT="$(run_migrate "$FIX_RERUN2" \
     --rerun-migration 0.1.0-alpha.12 2>&1)"
-if echo "$RERUN2_OUT" | grep -qF 're-running guide'; then
+if grep -qF 're-running guide' <<<"$RERUN2_OUT"; then
     pass "rerun-migration on fresh fixture emits re-display message"
 else
     fail "rerun-migration on fresh fixture: $RERUN2_OUT"
@@ -371,6 +418,133 @@ if git -C "$REPO_ROOT" rev-parse -q --verify refs/tags/v0.1.0-alpha.10 >/dev/nul
 else
     echo "SKIP: tag v0.1.0-alpha.10 not available (git fetch --tags)"
 fi
+
+# --- the files the migration writes ---
+echo ""
+echo "=== the migrated project passes its own gate ==="
+HAVE_NODE=1
+[[ -x "$REPO_ROOT/node_modules/.bin/prettier" ]] || HAVE_NODE=0
+[[ "$HAVE_NODE" -eq 1 || -z "${CI:-}" ]] || cpf_test_skip "node_modules missing; run npm ci"
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+for answer in defaults infer; do
+    for tf in none task; do
+        FIX_W="$(make_fixture "written-$answer-$tf")"
+        cp "$REPO_ROOT/.claude-plugin/scaffold/common/.prettierrc.json" "$FIX_W/"
+        # Lists of the length prettier keeps on one line, and one entry over.
+        printf 'a/\nb.json\n' >"$FIX_W/.prettierignore"
+        printf 'ignores:\n  - "%s"\n  - b\n' "$(printf 'x%.0s' {1..70})" >"$FIX_W/.markdownlint-cli2.yaml"
+        [[ "$tf" == none ]] || printf 'tasks:\n  lint:\n    cmds: [x]\n  test:\n    cmds: [x]\n' >"$FIX_W/Taskfile.yml"
+        rc=0
+        (umask 022 && CPF_MIGRATE_ANSWER="$answer" run_migrate "$FIX_W") >"$FIX_W/out.log" 2>&1 || rc=$?
+        label="$answer, orchestrator $tf"
+        if [[ "$rc" -eq 0 ]] && grep -qxF 0.1.0-alpha.12 "$FIX_W/.specforge-migrations-applied"; then
+            pass "$label: exit 0, recorded"
+        else
+            fail "$label: rc $rc: $(tail -n 2 "$FIX_W/out.log")"
+        fi
+        got="$(jq -r '.hooks["verify-quality"].orchestrator' "$FIX_W/.cpf/policy.json")"
+        if [[ "$got" == "$tf" ]]; then pass "$label: set"; else fail "$label: got $got"; fi
+        if [[ "$(mode_of "$FIX_W/.cpf/policy.json")" == 644 ]]; then
+            pass "$label: policy.json has the mode of a new file"
+        else
+            fail "$label: policy.json has mode $(mode_of "$FIX_W/.cpf/policy.json")"
+        fi
+        run_migrate "$FIX_W" --rerun-migration 0.1.0-alpha.12 >/dev/null 2>&1
+        if [[ "$(mode_of "$FIX_W/.specforge-migrations-applied")" == 6[0-7][04] \
+            && "$(mode_of "$FIX_W/.specforge-migrations-applied")" != 600 ]]; then
+            pass "$label: a rerun keeps the mode of .specforge-migrations-applied"
+        else
+            fail "$label: .specforge-migrations-applied has mode $(mode_of "$FIX_W/.specforge-migrations-applied")"
+        fi
+        [[ "$HAVE_NODE" -eq 1 ]] || continue
+        if "$REPO_ROOT/node_modules/.bin/prettier" --config "$FIX_W/.prettierrc.json" \
+            --check "$FIX_W/.cpf/policy.json" >/dev/null 2>&1; then
+            pass "$label: policy.json is prettier-clean"
+        else
+            fail "$label: policy.json fails the project's prettier gate"
+        fi
+    done
+done
+
+echo ""
+echo "=== skip: no policy, and the rest of the upgrade completes ==="
+# SKILL.md upgrade steps 9 to 20 for a project that wants no policy, twice.
+FIX_S="$(make_fixture skip-all)"
+git init -q -b main "$FIX_S"
+printf 'dist/\n' >"$FIX_S/.prettierignore"
+printf '0.1.0-alpha.11\n' >"$FIX_S/.specforge-version"
+CPFD="$REPO_ROOT/.claude-plugin"
+for run in first second; do
+    bad=""
+    step() { # <label> <command...>
+        local label="$1" rc=0
+        shift
+        (cd "$FIX_S" && env -u CLAUDE_PROJECT_DIR -u CPF_POLICY_FILE "$@") >"$WORKDIR/step.log" 2>&1 </dev/null || rc=$?
+        [[ "$rc" -eq 0 ]] || bad+=" $label(rc $rc: $(tail -n 1 "$WORKDIR/step.log"))"
+    }
+    CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_S" >/dev/null 2>&1 || bad+=" migrate"
+    while IFS= read -r path; do
+        [[ -f "$CPFD/scaffold/common/$path" ]] || continue
+        step "9 $path" /bin/bash "$CPFD/lib/cpf-managed-file.sh" apply "$FIX_S" "$path" "$CPFD/scaffold/common/$path"
+    done < <(jq -r '.tiers.overwrite[]' "$CPFD/upgrade-tiers.json")
+    step "12 policy" /bin/bash "$CPFD/lib/cpf-policy-infer.sh" "$FIX_S" "$FIX_S/.cpf/policy.json" --upgrade
+    step "12 missing tools" /bin/bash "$CPFD/lib/cpf-missing-runner.sh" "$FIX_S"
+    step "13 diff" /bin/bash "$CPFD/lib/cpf-generate-configs.sh" --project-dir "$FIX_S" --diff
+    step "13 write" /bin/bash "$CPFD/lib/cpf-generate-configs.sh" --project-dir "$FIX_S"
+    grep -q 'as the project chose' "$WORKDIR/step.log" || bad+=" 13 says nothing"
+    step "13 coverage" /bin/bash "$CPFD/lib/cpf-coverage-report.sh" "$FIX_S"
+    step "17 hooks" /bin/bash .cpf/scripts/install-hooks.sh
+    step "19 kept" /bin/bash "$CPFD/lib/cpf-managed-file.sh" kept "$FIX_S" "$CPFD/scaffold"
+    step "20 pins" /bin/bash .cpf/runtime/pins.sh report
+    if [[ -z "$bad" ]]; then pass "skip, $run upgrade: every step ends with 0"; else fail "skip, $run upgrade:$bad"; fi
+    if [[ ! -e "$FIX_S/.cpf/policy.json" && ! -e "$FIX_S/.markdownlint-cli2.yaml" && "$(cat "$FIX_S/.prettierignore")" == "dist/" \
+        && -x "$FIX_S/.git/hooks/pre-commit" ]]; then
+        pass "skip, $run upgrade: no policy, own lint config as it was, hooks installed"
+    else
+        fail "skip, $run upgrade: $(find "$FIX_S" -maxdepth 2 -name '*.json' -o -maxdepth 2 -name '*.yaml')"
+    fi
+done
+# init is the way back: it does not know the flag.
+if (cd "$FIX_S" && /bin/bash "$CPFD/lib/cpf-policy-infer.sh" "$FIX_S" "$FIX_S/.cpf/policy.json") >/dev/null 2>&1 \
+    && [[ -f "$FIX_S/.cpf/policy.json" ]]; then
+    pass "init still creates one"
+else
+    fail "init creates none after a skip"
+fi
+FIX_N="$(make_fixture never-asked)"
+if /bin/bash "$CPFD/lib/cpf-policy-infer.sh" "$FIX_N" "$FIX_N/.cpf/policy.json" --upgrade >/dev/null 2>&1 \
+    && [[ -f "$FIX_N/.cpf/policy.json" ]]; then
+    pass "a project that never answered gets one from upgrade"
+else
+    fail "a project that never answered gets none"
+fi
+rc=0
+/bin/bash "$CPFD/lib/cpf-generate-configs.sh" --project-dir "$(make_fixture no-policy)" >/dev/null 2>&1 || rc=$?
+if [[ "$rc" -eq 3 ]]; then pass "a policy that is missing for no reason is still an error"; else fail "missing policy: rc $rc"; fi
+
+echo ""
+echo "=== the plugin root variable, and a missing project directory ==="
+FIX_ROOT="$(make_fixture plugin-root)"
+for root in "$REPO_ROOT" "$REPO_ROOT/.claude-plugin" "$WORKDIR/none"; do
+    rm -f "$FIX_ROOT/.specforge-migrations-applied"
+    rc=0
+    CLAUDE_PLUGIN_ROOT="$root" CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_ROOT" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        pass "CLAUDE_PLUGIN_ROOT=${root#"$REPO_ROOT"} does not matter"
+    else
+        fail "CLAUDE_PLUGIN_ROOT=$root: rc $rc"
+    fi
+done
+FIX_CWD="$(make_fixture cwd-project)"
+for d in "" "$WORKDIR/none"; do
+    rc=0
+    (cd "$FIX_CWD" && CPF_MIGRATE_ANSWER=defaults /bin/bash "$MIGRATE" --project-dir "$d") >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 2 && -z "$(ls -A "$FIX_CWD")" ]]; then
+        pass "--project-dir '${d#"$WORKDIR"/}': exit 2, the current directory is not used instead"
+    else
+        fail "--project-dir '$d': rc $rc, $(ls -A "$FIX_CWD")"
+    fi
+done
 
 echo ""
 echo "$PASSED of $TOTAL tests passed"

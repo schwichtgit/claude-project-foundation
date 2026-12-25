@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # The scaffold's .cpf/.gitignore keeps the checks runtime committable in
 # a project whose .gitignore has a bare `lib/` (the GitHub Python
 # template): without it, CI and fresh clones get verify.sh without its

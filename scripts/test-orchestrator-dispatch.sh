@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-024: per-hook orchestrator dispatch tests for verify-quality.sh
 # and the cpf-taskfile-detect helper. All fixtures live in a single
 # mktemp_d workdir; the `task` binary is mocked at <workdir>/bin/task and
@@ -138,10 +142,11 @@ else
 fi
 
 # ===========================================================================
-# 3. orchestrator = "task" with test failing -> exit 0 + WARNING line
+# 3. orchestrator = "task" with test failing -> exit 2; with
+#    test_failures = "warn" -> exit 0 + WARNING line
 # ===========================================================================
 echo ""
-echo "=== orchestrator=task: test-fail = WARNING ==="
+echo "=== orchestrator=task: test-fail blocks, test_failures=warn warns ==="
 FIX="$WORKDIR/task-test-fail"
 mkdir -p "$FIX"
 write_policy "$FIX" '{
@@ -150,12 +155,23 @@ write_policy "$FIX" '{
   }
 }'
 run_hook "$FIX" CPF_TEST_TASK_BEHAVIOR=lint-pass-test-fail
+if [[ "$LAST_RC" -eq 2 ]] && grep -q 'FAIL: task test' <<<"$LAST_OUT"; then
+    pass "task orchestrator: test fail -> exit 2 (block stop)"
+else
+    fail "task orchestrator: test fail expected exit 2, got $LAST_RC"
+fi
+write_policy "$FIX" '{
+  "hooks": {
+    "verify-quality": { "orchestrator": "task", "severity": "error", "test_failures": "warn" }
+  }
+}'
+run_hook "$FIX" CPF_TEST_TASK_BEHAVIOR=lint-pass-test-fail
 if [[ "$LAST_RC" -eq 0 ]]; then
-    pass "task orchestrator: test fail -> exit 0"
+    pass "task orchestrator: test fail with test_failures=warn -> exit 0"
 else
     fail "task orchestrator: test fail expected exit 0, got $LAST_RC"
 fi
-if echo "$LAST_OUT" | grep -q 'WARN: task test'; then
+if grep -q 'WARN: task test' <<<"$LAST_OUT"; then
     pass "task orchestrator: test fail logs WARN"
 else
     fail "task orchestrator: missing WARN line"
@@ -183,7 +199,7 @@ if [[ ! -f "$FIX/task-invocations.log" ]] \
 else
     fail "orchestrator=none: task was invoked: $(cat "$FIX/task-invocations.log")"
 fi
-if echo "$LAST_OUT" | grep -q 'Python project: svc-py'; then
+if grep -q 'Python project: svc-py' <<<"$LAST_OUT"; then
     pass "orchestrator=none: legacy walk discovered Python service"
 else
     fail "orchestrator=none: legacy walk did not log discovery"
@@ -264,7 +280,7 @@ if [[ "$LAST_RC" -eq 0 ]]; then
 else
     fail "custom severity=warning: expected exit 0, got $LAST_RC"
 fi
-if echo "$LAST_OUT" | grep -q 'WARN: custom_command'; then
+if grep -q 'WARN: custom_command' <<<"$LAST_OUT"; then
     pass "custom severity=warning: logged WARN"
 else
     fail "custom severity=warning: missing WARN log"
@@ -289,8 +305,7 @@ write_policy "$FIX" '{
 # shellcheck disable=SC1091
 source "$POLICY_LIB"
 ERR_OUT="$(cpf_validate_policy "$FIX/.cpf/policy.json" 2>&1 || true)"
-if echo "$ERR_OUT" \
-    | grep -q 'verify-quality: orchestrator "custom" requires non-empty "custom_command"'; then
+if grep -q 'verify-quality: orchestrator "custom" requires non-empty "custom_command"' <<<"$ERR_OUT"; then
     pass "validator: custom without custom_command rejected"
 else
     fail "validator did not reject: $ERR_OUT"
@@ -306,18 +321,18 @@ mkdir -p "$FIX/svc-py"
 printf '[project]\nname = "stub"\n' >"$FIX/svc-py/pyproject.toml"
 # Deliberately NO .cpf/policy.json. CPF_POLICY_FILE points at a missing file.
 run_hook "$FIX"
-if echo "$LAST_OUT" | grep -q 'falling back to legacy walk'; then
+if grep -q 'falling back to legacy walk' <<<"$LAST_OUT"; then
     pass "ADR-006: stderr names the fallback"
 else
     fail "ADR-006: missing-policy notice not emitted"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
-if echo "$LAST_OUT" | grep -q 'REMOVE AT v0.2.0'; then
+if grep -q 'REMOVE AT v0.2.0' <<<"$LAST_OUT"; then
     pass "ADR-006: notice includes REMOVE AT v0.2.0 marker"
 else
     fail "ADR-006: notice missing v0.2.0 marker"
 fi
-if echo "$LAST_OUT" | grep -q 'Python project: svc-py'; then
+if grep -q 'Python project: svc-py' <<<"$LAST_OUT"; then
     pass "ADR-006: legacy walk discovered service after fallback"
 else
     fail "ADR-006: legacy walk did not run after fallback"

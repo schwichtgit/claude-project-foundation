@@ -1,18 +1,27 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-025: per-service-resolver-verify-quality acceptance tests.
 # Each of the 8 testing_steps from feature_list.json maps to one or more
 # assertions in this script. Fixtures live in mktemp_d workdirs. The only
 # external dependencies are jq, bash, and shellcheck. Real pytest, ruff,
 # mypy, and black are NEVER invoked -- only the fake binaries the fixtures
-# install via .venv/bin/<tool> and a mocked uv at <workdir>/bin/uv.
+# install via .venv/bin/<tool> and a mocked uv at <workdir>/bin/uv. The
+# walk runs pytest and mypy; the language lint runs ruff and black on the
+# fixture's .py files.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Pinned shellcheck (.tool-versions); never the OS binary.
 SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
-HOOK="$REPO_ROOT/.claude-plugin/hooks/verify-quality.sh"
-POLICY_LIB="$REPO_ROOT/.claude-plugin/lib/cpf-policy.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+HOOK="$PLUGIN/hooks/verify-quality.sh"
+POLICY_LIB="$PLUGIN/lib/cpf-policy.sh"
 
 PASSED=0
 FAILED=0
@@ -34,6 +43,7 @@ WORKDIR=""
 trap '[[ -n "$WORKDIR" && -d "$WORKDIR" ]] && rm -rf "$WORKDIR"' EXIT
 
 WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'cpf-resolver')"
+WORKDIR="$(cd -P "$WORKDIR" && pwd -P)"
 
 # -- Mock uv binary ---------------------------------------------------------
 # Records each invocation to CPF_TEST_UV_LOG. CPF_TEST_UV_BEHAVIOR controls
@@ -58,7 +68,7 @@ install_fake_venv_tool() {
     mkdir -p "$svc/.venv/bin"
     cat >"$svc/.venv/bin/$tool" <<MOCK
 #!/bin/bash
-echo "${svc}/.venv/bin/${tool} \$*" >>"\${CPF_TEST_VENV_LOG:-/dev/null}"
+echo "${svc}/.venv/bin/${tool} \$* (in \$PWD)" >>"\${CPF_TEST_VENV_LOG:-/dev/null}"
 exit 0
 MOCK
     chmod +x "$svc/.venv/bin/$tool"
@@ -146,7 +156,9 @@ echo "=== step 2: uv fallback when .venv missing ==="
 FIX="$WORKDIR/fix2"
 mkdir -p "$FIX/svc-uv"
 printf '[project]\nname="uv-svc"\n' >"$FIX/svc-uv/pyproject.toml"
-printf 'version = 1\n' >"$FIX/svc-uv/uv.lock"
+printf 'version = 1\n\n[[package]]\nname = "%s"\nversion = "8.3.3"\n' pytest >"$FIX/svc-uv/uv.lock"
+printf '\n[[package]]\nname = "%s"\nversion = "0.9.0"\n' ruff >>"$FIX/svc-uv/uv.lock"
+echo 'x = 1' >"$FIX/svc-uv/a.py"
 # No .venv installed.
 write_policy "$FIX" '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error" } }
@@ -168,14 +180,14 @@ fi
 
 # ===========================================================================
 # Step 2b: uv on PATH but no uv.lock -> `uv run --frozen` would error, so the
-# resolver treats the tool as unresolved (WARN per on_missing_runner) and
+# resolver treats the tool as unresolved (fails per on_missing_runner) and
 # never invokes uv. A lock-less service is not silently re-locked.
 # ===========================================================================
 echo ""
-echo "=== step 2b: no uv.lock -> uv not invoked, WARN no resolver ==="
+echo "=== step 2b: no uv.lock -> uv not invoked, no resolver ==="
 FIX="$WORKDIR/fix2b"
 mkdir -p "$FIX/svc-nolock"
-printf '[project]\nname="nolock"\n' >"$FIX/svc-nolock/pyproject.toml"
+printf '[project]\nname="nolock"\ndependencies=["pytest"]\n' >"$FIX/svc-nolock/pyproject.toml"
 write_policy "$FIX" '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error" } }
 }'
@@ -188,34 +200,51 @@ if [[ ! -s "$FIX/uv.log" ]]; then
 else
     fail "step 2b: uv invoked without uv.lock: $(cat "$FIX/uv.log")"
 fi
-if grep -q "WARN: no resolver for svc-nolock" <<<"$LAST_OUT"; then
-    pass "step 2b: WARN no resolver emitted"
+if grep -q "FAIL: no resolver for svc-nolock: pytest" <<<"$LAST_OUT"; then
+    pass "step 2b: FAIL no resolver emitted"
 else
-    fail "step 2b: expected WARN no resolver"
+    fail "step 2b: expected FAIL no resolver"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
 
 # ===========================================================================
-# Step 3: no .venv and no uv on PATH; default policy (on_missing_runner=warn)
-# -> stderr contains `WARN: no resolver for <dir>`.
+# Step 3: no .venv and no uv on PATH; default policy (on_missing_runner=fail)
+# -> `FAIL: no resolver for <dir>`, exit 2; on_missing_runner=warn -> WARN,
+# exit 0. A service that configures no tool has nothing to resolve: one line.
 # ===========================================================================
 echo ""
-echo "=== step 3: WARN when neither .venv nor uv resolves ==="
+echo "=== step 3: FAIL or WARN when neither .venv nor uv resolves ==="
 FIX="$WORKDIR/fix3"
-mkdir -p "$FIX/svc-bare"
-printf '[project]\nname="bare"\n' >"$FIX/svc-bare/pyproject.toml"
+mkdir -p "$FIX/svc-bare" "$FIX/svc-plain"
+printf '[project]\nname="bare"\ndependencies=["pytest"]\n' >"$FIX/svc-bare/pyproject.toml"
+printf '[project]\nname="plain"\n' >"$FIX/svc-plain/pyproject.toml"
 write_policy "$FIX" '{
   "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error" } }
 }'
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
+if [[ "$LAST_RC" -eq 2 ]] && grep -q 'FAIL: no resolver for svc-bare: pytest' <<<"$LAST_OUT"; then
+    pass "step 3: default: FAIL no resolver, exit 2"
+else
+    fail "step 3: default: expected FAIL and exit 2, got $LAST_RC"
+fi
+if grep -q 'no tests or type checks are configured in svc-plain' <<<"$LAST_OUT" \
+    && ! grep -q 'no resolver for svc-plain' <<<"$LAST_OUT"; then
+    pass "step 3: a service that configures no tool is one line, no failure"
+else
+    fail "step 3: svc-plain line missing"
+fi
+write_policy "$FIX" '{
+  "hooks": { "verify-quality": { "orchestrator": "none", "severity": "error", "on_missing_runner": "warn" } }
+}'
+CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
 
-if echo "$LAST_OUT" | grep -q 'WARN: no resolver for svc-bare'; then
+if grep -q 'WARN: no resolver for svc-bare' <<<"$LAST_OUT"; then
     pass "step 3: WARN: no resolver for svc-bare emitted"
 else
     fail "step 3: missing WARN line"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
-# Default warn does not turn into FAIL -> hook still exits 0.
+# warn does not turn into FAIL -> hook still exits 0.
 if [[ "$LAST_RC" -eq 0 ]]; then
     pass "step 3: WARN does not block stop (rc=0)"
 else
@@ -230,7 +259,7 @@ echo ""
 echo "=== step 4: SKIP when on_missing_runner=skip ==="
 FIX="$WORKDIR/fix4"
 mkdir -p "$FIX/svc-skip"
-printf '[project]\nname="skip"\n' >"$FIX/svc-skip/pyproject.toml"
+printf '[project]\nname="skip"\ndependencies=["pytest"]\n' >"$FIX/svc-skip/pyproject.toml"
 write_policy "$FIX" '{
   "hooks": {
     "verify-quality": {
@@ -242,13 +271,13 @@ write_policy "$FIX" '{
 }'
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
 
-if echo "$LAST_OUT" | grep -q 'SKIP: no resolver for svc-skip'; then
+if grep -q 'SKIP: no resolver for svc-skip' <<<"$LAST_OUT"; then
     pass "step 4: SKIP: no resolver for svc-skip emitted"
 else
     fail "step 4: missing SKIP line"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
-if echo "$LAST_OUT" | grep -q 'WARN: no resolver for svc-skip'; then
+if grep -q 'WARN: no resolver for svc-skip' <<<"$LAST_OUT"; then
     fail "step 4: SKIP path should NOT emit WARN"
 else
     pass "step 4: no WARN line emitted under skip"
@@ -280,8 +309,7 @@ write_policy "$FIX" '{
 # shellcheck disable=SC1091
 source "$POLICY_LIB"
 ERR_OUT="$(cpf_validate_policy "$FIX/.cpf/policy.json" 2>&1 || true)"
-if echo "$ERR_OUT" \
-    | grep -q 'verify-quality: invalid on_missing_runner "bogus"'; then
+if grep -q 'verify-quality: invalid on_missing_runner "bogus"' <<<"$ERR_OUT"; then
     pass "step 5: validator rejects bogus on_missing_runner"
 else
     fail "step 5: validator did not reject: $ERR_OUT"
@@ -327,6 +355,7 @@ name = "optout"
 [tool.cpf.hooks]
 skip = ["pytest"]
 TOML
+echo 'x = 1' >"$FIX/svc-optout/a.py"
 install_fake_venv_tool "$FIX/svc-optout" pytest
 install_fake_venv_tool "$FIX/svc-optout" ruff
 write_policy "$FIX" '{
@@ -336,7 +365,7 @@ run_hook "$FIX" \
     CPF_TEST_VENV_LOG="$FIX/venv.log" \
     CPF_TEST_UV_LOG="$FIX/uv.log"
 
-if echo "$LAST_OUT" | grep -q 'SKIP: opted out (pytest)'; then
+if grep -q 'SKIP: opted out (pytest)' <<<"$LAST_OUT"; then
     pass "step 7: SKIP: opted out (pytest) emitted"
 else
     fail "step 7: opt-out SKIP line not found"
@@ -372,24 +401,24 @@ fi
 
 # ===========================================================================
 # Bonus 1: ADR-006 missing-policy fallback path also resolves per-service
-# (defaults on_missing_runner to warn).
+# (defaults on_missing_runner to fail).
 # ===========================================================================
 echo ""
-echo "=== bonus: ADR-006 fallback uses default warn ==="
+echo "=== bonus: ADR-006 fallback uses the default, fail ==="
 FIX="$WORKDIR/fix-fallback"
 mkdir -p "$FIX/svc-bare"
-printf '[project]\nname="bare"\n' >"$FIX/svc-bare/pyproject.toml"
+printf '[project]\nname="bare"\ndependencies=["pytest"]\n' >"$FIX/svc-bare/pyproject.toml"
 # Deliberately NO .cpf/policy.json -> ADR-006 fallback path.
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"
-if echo "$LAST_OUT" | grep -q 'falling back to legacy walk'; then
+if grep -q 'falling back to legacy walk' <<<"$LAST_OUT"; then
     pass "bonus: ADR-006 fallback notice emitted"
 else
     fail "bonus: ADR-006 notice missing"
 fi
-if echo "$LAST_OUT" | grep -q 'WARN: no resolver for svc-bare'; then
-    pass "bonus: fallback path defaults on_missing_runner to warn"
+if grep -q 'FAIL: no resolver for svc-bare' <<<"$LAST_OUT"; then
+    pass "bonus: fallback path defaults on_missing_runner to fail"
 else
-    fail "bonus: fallback did not default to warn"
+    fail "bonus: fallback did not default to fail"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
 
@@ -411,6 +440,7 @@ strict = true
 [tool.black]
 line-length = 100
 TOML
+echo 'x = 1' >"$FIX/svc-typed/a.py"
 install_fake_venv_tool "$FIX/svc-typed" pytest
 install_fake_venv_tool "$FIX/svc-typed" ruff
 install_fake_venv_tool "$FIX/svc-typed" mypy
@@ -432,6 +462,14 @@ if grep -q "$FIX/svc-typed/.venv/bin/black" "$FIX/venv.log" 2>/dev/null; then
 else
     fail "bonus: black not invoked despite section present"
 fi
+# mypy reads its config, and tests their files, from the working directory.
+for want in "pytest . --tb=no -q" "mypy ." "ruff check --force-exclude a.py" "black --check a.py"; do
+    if grep -qF "$FIX/svc-typed/.venv/bin/$want (in $FIX/svc-typed)" "$FIX/venv.log"; then
+        pass "bonus: ${want%% *} runs in the service's directory"
+    else
+        fail "bonus: ${want%% *} does not run in the service's directory: $(grep "/${want%% *} " "$FIX/venv.log")"
+    fi
+done
 
 # ===========================================================================
 # Bonus 3: mypy + black NOT invoked when their pyproject sections are absent
@@ -442,6 +480,7 @@ echo "=== bonus: mypy + black skipped silently without pyproject section ==="
 FIX="$WORKDIR/fix-no-mypy"
 mkdir -p "$FIX/svc-min"
 printf '[project]\nname="min"\n' >"$FIX/svc-min/pyproject.toml"
+echo 'x = 1' >"$FIX/svc-min/a.py"
 install_fake_venv_tool "$FIX/svc-min" pytest
 install_fake_venv_tool "$FIX/svc-min" ruff
 install_fake_venv_tool "$FIX/svc-min" mypy
@@ -473,6 +512,7 @@ echo "=== bonus: failing check surfaces tool output ==="
 FIX="$WORKDIR/fix-output"
 mkdir -p "$FIX/svc-lint/.venv/bin"
 printf '[project]\nname="lint"\n' >"$FIX/svc-lint/pyproject.toml"
+echo 'x = 1' >"$FIX/svc-lint/a.py"
 install_fake_venv_tool "$FIX/svc-lint" pytest
 cat >"$FIX/svc-lint/.venv/bin/ruff" <<'MOCK'
 #!/bin/bash

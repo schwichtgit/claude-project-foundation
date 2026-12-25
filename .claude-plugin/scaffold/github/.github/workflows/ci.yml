@@ -8,10 +8,25 @@ on:
     # `edited` re-runs CI when the PR title changes; the title becomes
     # the squash-merge subject and commit-standards checks it.
     types: [opened, synchronize, reopened, edited]
+  # Only used with a merge queue, which waits for the required check
+  # (`base / summary`) on a branch of its own.
+  merge_group:
+  # A manual run on a branch checks its commits against the default
+  # branch; it cannot see a pull request's title.
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# One run per PR: `edited` events re-run CI on the same commit; without
+# this, two runs overlap and the one that finishes last sets the commit
+# status. Every other run (a push to the default branch, a manual run) has
+# a group of its own: in a shared group GitHub cancels a waiting run when a
+# newer one arrives, whatever cancel-in-progress says, and a commit would
+# go unchecked.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   base:
@@ -25,9 +40,9 @@ jobs:
   # Example project-specific job:
   # integration-test:
   #   needs: [base]
-  #   runs-on: ubuntu-latest
+  #   runs-on: ubuntu-26.04
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   #     - run: npm test
 
   # Uncomment if this project ships its own Claude Code plugin manifest
@@ -37,9 +52,9 @@ jobs:
   # cache and have no .claude-plugin/ of their own.
   #
   # plugin-validation:
-  #   runs-on: ubuntu-latest
+  #   runs-on: ubuntu-26.04
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   #     - name: Validate plugin.json
   #       run: |
   #         jq empty .claude-plugin/plugin.json
@@ -60,6 +75,6 @@ jobs:
   #         HOOKS_PATH=".claude-plugin/$HOOKS_REL"
   #         jq empty "$HOOKS_PATH"
   #         jq -r '.. | .command? // empty' "$HOOKS_PATH" | while IFS= read -r cmd; do
-  #           SCRIPT=$(echo "$cmd" | sed 's|\${CLAUDE_PLUGIN_ROOT}|.claude-plugin|g')
+  #           SCRIPT=$(echo "$cmd" | sed 's|"||g; s|\${CLAUDE_PLUGIN_ROOT}|.claude-plugin|g')
   #           test -f "$SCRIPT" || { echo "FAIL: $SCRIPT (from $cmd)"; exit 1; }
   #         done

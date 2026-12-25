@@ -30,7 +30,7 @@ check "plugin.json has hooks field" jq -e '.hooks' "$PLUGIN_DIR/plugin.json"
 # Version format (semver)
 TOTAL=$((TOTAL + 1))
 VERSION=$(jq -r '.version' "$PLUGIN_DIR/plugin.json" 2>/dev/null || echo "")
-if echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; then
+if grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$' <<<"$VERSION"; then
     echo "PASS: version matches semver ($VERSION)"
     PASS=$((PASS + 1))
 else
@@ -58,7 +58,9 @@ if [[ -n "$HOOKS_REL" ]]; then
     # Check each command path (replace ${CLAUDE_PLUGIN_ROOT} with repo root)
     while IFS= read -r cmd; do
         [[ -z "$cmd" ]] && continue
-        SCRIPT="${cmd/\$\{CLAUDE_PLUGIN_ROOT\}/.}"
+        # Shell form, placeholder in double quotes ("${CLAUDE_PLUGIN_ROOT}"/...).
+        SCRIPT="${cmd//\"/}"
+        SCRIPT="${SCRIPT/\$\{CLAUDE_PLUGIN_ROOT\}/.}"
         check "hook script exists: $cmd" test -f "$SCRIPT"
     done < <(jq -r '.. | .command? // empty' "$HOOKS_REL" 2>/dev/null)
 fi

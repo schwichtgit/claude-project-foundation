@@ -58,7 +58,10 @@ SCANNED_TIERS=("overwrite" "review" "customizable")
 
 # Load the third-party allow-list once. Empty array if the key is
 # absent (first-run bootstrap before INFRA-031).
-mapfile -t THIRD_PARTY < <(jq -r '._third_party_tool_config[]? // empty' "$TIERS_FILE")
+THIRD_PARTY=()
+while IFS= read -r entry; do
+    THIRD_PARTY+=("$entry")
+done < <(jq -r '._third_party_tool_config[]? // empty' "$TIERS_FILE")
 
 # External-platform classification. Either an exact match (file
 # at a fixed location) or a directory prefix (subtree).
@@ -78,7 +81,7 @@ EXTERNAL_EXACT=(
 is_third_party() {
     local entry="$1"
     local tp
-    for tp in "${THIRD_PARTY[@]}"; do
+    for tp in ${THIRD_PARTY[@]+"${THIRD_PARTY[@]}"}; do
         if [[ "$entry" == "$tp" ]]; then
             return 0
         fi
