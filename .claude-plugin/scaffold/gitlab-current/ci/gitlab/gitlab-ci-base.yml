@@ -2,8 +2,10 @@
 # GitLab CI -- equivalent quality gates to the GitHub Actions CI workflow
 # ---------------------------------------------------------------------------
 # Stages: lint -> test -> release
-# The `summary` job in the test stage is the single merge-gate check.
-# Require only `summary` in your protected-branch pipeline-success rules.
+# The `summary` job in the test stage runs when every cpf job has passed. If
+# one fails, GitLab skips `summary` and the pipeline fails. The merge gate is
+# the pipeline: GitLab cannot require a single job. Switch on "Pipelines must
+# succeed" (ci/gitlab/gitlab-ci-guide.md, Merge Request Settings).
 #
 # Images are pinned by tag and digest (multi-arch index digest), so every
 # pipeline runs the same image. Each job names its image and its scripts, so
@@ -51,7 +53,9 @@ checks:
   image: node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
   # On the default branch, checks that have started run to the end. In MRs
   # a newer pipeline may cancel them (auto-cancel redundant pipelines), at
-  # the current level only: rules:interruptible needs GitLab 16.10.
+  # the current level only: rules:interruptible needs GitLab 16.10. GitLab
+  # does so only while no job that is not interruptible has started, a job
+  # of the host file included.
   interruptible: false
   before_script:
     - |
@@ -207,6 +211,7 @@ checks:
     expire_in: 30 days
     paths:
       - cpf-verify-report.json
+      - cpf-verify-junit.xml
     reports:
       junit: cpf-verify-junit.xml
   rules:
@@ -283,9 +288,10 @@ commit-standards:
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# Summary -- single merge-gate check
+# Summary -- the last job of a passing pipeline
 # ---------------------------------------------------------------------------
-# Require ONLY this job in protected-branch pipeline-success rules.
+# Skipped, not failed, when a job in its needs: fails. Do not make it run
+# always: it would be green although one of them failed.
 # ---------------------------------------------------------------------------
 summary:
   stage: test

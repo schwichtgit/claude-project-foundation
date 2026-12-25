@@ -13,7 +13,10 @@
 #              the default branch run leave cpf's jobs out
 #   job names  a job checks, commit-standards, summary or release is merged
 #              with cpf's, key by key
-#   image      the mise base names no image: cpf's jobs get one
+#   image      the mise base names no image: cpf's jobs run in the default
+#              image of the project's file when that is one of mise. If not,
+#              they get one, written once: the mise image that a job of the
+#              file names, or else cpf's.
 #   default    a keyword at the top level and in `default:` is an error.
 #              The base sets neither; the project's own file may.
 #
@@ -28,6 +31,11 @@
 #       (alpha.10 to alpha.14), before upgrade replaces it: jobs of the
 #       project that name no image lose that one. The change gives the
 #       project's file the same default image.
+#   cpf-gitlab-host.sh interruptible <project_dir>
+#       for a project on the current feature level: names the jobs of its
+#       file that keep GitLab from cancelling a merge request pipeline when a
+#       newer commit is pushed. Writes nothing; prints nothing when there is
+#       none.
 #
 # Exit codes: 0 done, or nothing to change (it says so); 1 the change
 # cannot be made safely: every reason, and what to do by hand, is on
@@ -47,25 +55,21 @@ source "$CPF_GH_LIB_DIR/cpf-project-dir.sh"
 source "$CPF_GH_LIB_DIR/cpf-gitlab-yaml.sh"
 
 usage() {
-    echo "usage: cpf-gitlab-host.sh diff|write <project_dir> <default|mise> | image-diff|image-write <project_dir>" >&2
+    echo "usage: cpf-gitlab-host.sh diff|write <project_dir> <default|mise> | image-diff|image-write|interruptible <project_dir>" >&2
     exit 2
 }
 
 say() { echo "cpf-gitlab-host.sh: $*" >&2; }
 
-# The awk programs print "note: ..." and "problem: ..." lines, a line
-# "==text==", and the new file.
+# awk functions: scalars, and what the rules: of a workflow or a job decide.
 # shellcheck disable=SC2016  # awk, and GitLab variables
-MERGE_AWK='
+RULES_AWK='
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function unquote(s) {
         s = trim(s)
         if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
         return s
     }
-    function problem(s) { print "problem: " s; bad = 1 }
-    function note(s) { print "note: " s }
-
     # --- workflow rules: T, F or ? (cannot tell) for one kind of pipeline ---
     # A value: "=text", "null", or "?".
     function value(t, kind) {
@@ -123,7 +127,7 @@ MERGE_AWK='
         for (x = 1; x <= nr; x++) {
             v = R_if[x] == "" ? "T" : expression(R_if[x], kind)
             if (v == "T" && R_other[x]) v = "?"
-            if (v == "T" && R_when[x] != "never") return "yes"
+            if (v == "T" && R_when[x] != "never") { decided = x; return "yes" }
             if (v == "T") { before = x; break }
             # A guard ("never" for a commit message, for example) is the
             # choice of the project; what comes after it counts.
@@ -132,7 +136,8 @@ MERGE_AWK='
         return maybe ? "?" : "no"
     }
     function read_rules(i, last,   j, k, line, ind, item, rest, key) {
-        # i: the line of "rules:" below workflow:
+        # i: the line of "rules:", below workflow: or a job
+        nr = 0
         match(L[i], /^[ \t]*/)
         ind = RLENGTH
         rest = uncomment(L[i])
@@ -178,6 +183,15 @@ MERGE_AWK='
         rule_indent = item < 0 ? ind + 2 : item
         return nr > 0
     }
+'
+
+# The awk programs print "note: ..." and "problem: ..." lines, a line
+# "==text==", and the new file.
+# shellcheck disable=SC2016  # awk, and GitLab variables
+MERGE_AWK='
+    function problem(s) { print "problem: " s; bad = 1 }
+    function note(s) { print "note: " s }
+
     function add_before(i, text) { before_line[i] = before_line[i] text eol "\n" }
     function add_after(i, text) { after_line[i] = after_line[i] text eol "\n" }
     function spaces(n1,   s) { s = ""; while (length(s) < n1) s = s " "; return s }
@@ -355,13 +369,20 @@ MERGE_AWK='
 
         # --- the image of the mise base
         if (variant == "mise") {
-            own_mise = 0
-            for (i = first; i <= n; i++)
-                if (uncomment(L[i]) ~ /^([ \t]+|default[ \t]*:.*)?image["\047]?[ \t]*:.*jdxcode\/mise:/ && where(i) ~ /^(image|default)$/) own_mise = 1
-            if (!own_mise) {
-                note("the mise base names no image: the cpf jobs get a pinned jdxcode/mise image, your jobs keep theirs")
-                tail_text = eol "\n# The cpf jobs take every tool from the mise config: they need an image" eol "\n# with mise, bash, git and curl, pinned by tag and digest." eol "\n"
-                for (x = 1; x <= 4; x++) tail_text = tail_text (x > 1 ? eol "\n" : "") own[x] ":" eol "\n  image: " img eol "\n"
+            has_image = default_image()
+            if (is_mise(has_image)) {
+                if (!is_mise_debian(has_image) || image_value(has_image) !~ /@sha256:/)
+                    note("the cpf jobs run in its default image, " has_image ". It must have mise, bash, git and curl (a jdxcode/mise *-debian image, or a copy of one), and should be pinned by tag and digest")
+            } else {
+                own_image = job_mise_image()
+                if (own_image != "") {
+                    img = own_image
+                    note("the mise base names no image: the cpf jobs get the mise image that a job of this file names, your jobs keep theirs")
+                } else note("the mise base names no image: the cpf jobs get a pinned jdxcode/mise image, your jobs keep theirs")
+                if (has_image != "" && own_image == "")
+                    note("if its default image, " has_image ", has mise, bash, git and curl, the .cpf-mise-image block and the four jobs that extend it are not needed: remove them")
+                tail_text = eol "\n# The cpf jobs take every tool from the mise config: they need an image" eol "\n# with mise, bash, git and curl, pinned by tag and digest." eol "\n.cpf-mise-image:" eol "\n  image: " img eol "\n"
+                for (x = 1; x <= 4; x++) tail_text = tail_text eol "\n" own[x] ":" eol "\n  extends: .cpf-mise-image" eol "\n"
             }
         }
 
@@ -413,11 +434,6 @@ MERGE_AWK='
     function add_rule(x, text) {
         if (x) add_before(R_line[x], spaces(rule_indent) "- if: " text)
         else add_after(rules_end, spaces(rule_indent) "- if: " text)
-    }
-    # The top-level key that line i belongs to.
-    function where(i,   x) {
-        for (x = 1; x <= nkeys; x++) if (i >= at[order[x]] && i <= stop[order[x]]) return order[x]
-        return ""
     }
 '
 
@@ -479,6 +495,135 @@ IMAGE_AWK='
     }
 '
 
+# Which jobs of the file keep a merge request pipeline from being cancelled:
+# GitLab cancels it (auto_cancel: on_new_commit: conservative, the default)
+# only while no job that is not interruptible has started. Trigger jobs do not
+# count, nor do jobs a merge request pipeline leaves out or that wait for a
+# click. "?": an extends: or an anchor leads out of the file.
+# shellcheck disable=SC2016  # awk
+INTERRUPTIBLE_AWK='
+    # The keys of the block of top-level key k into K[k, name] = line.
+    function read_block(k,   j, line, ind, name) {
+        ind = -1
+        for (j = at[k] + 1; j <= stop[k]; j++) {
+            if (!is_content(L[j])) continue
+            line = uncomment(L[j])
+            match(line, /^[ \t]*/)
+            if (ind < 0) ind = RLENGTH
+            if (RLENGTH != ind) continue
+            line = substr(line, ind + 1)
+            if (line !~ /^["\047]?[a-z_<]+["\047]?[ \t]*:/) continue
+            name = line
+            sub(/[ \t]*:.*$/, "", name)
+            K[k, unquote(name)] = j
+        }
+    }
+    function rest_of(j,   line) {
+        line = uncomment(L[j])
+        sub(/^[^:]*:[ \t]*/, "", line)
+        return line
+    }
+    # The blocks that k takes keys from, last one first, into P[k, 1..].
+    function parents(k,   j, m, line, ind, list, a, x) {
+        if (k in NP) return NP[k]
+        NP[k] = 0
+        list = ""
+        if ((k, "extends") in K) {
+            j = K[k, "extends"]
+            list = rest_of(j)
+            match(L[j], /^[ \t]*/)
+            ind = RLENGTH
+            for (m = j + 1; list == "" || m > j + 1; m++) {
+                if (m > stop[k]) break
+                if (!is_content(L[m])) continue
+                line = uncomment(L[m])
+                match(line, /^[ \t]*/)
+                if (RLENGTH < ind || line !~ /^[ \t]*-[ \t]/) break
+                sub(/^[ \t]*-[ \t]+/, "", line)
+                list = list "," line
+            }
+        }
+        if ((k, "<<") in K) list = list "," rest_of(K[k, "<<"])
+        gsub(/[][ \t"\047]/, "", list)
+        m = split(list, a, ",")
+        for (x = m; x >= 1; x--) if (a[x] != "") P[k, ++NP[k]] = a[x]
+        return NP[k]
+    }
+    # The block that sets one of the names (a|b|c) for k: k itself, or what it
+    # extends. "" for none, "?" when that is not in this file.
+    function setter(k, names, depth,   a, x, np, r, p) {
+        if (depth > 9) return "?"
+        np = split(names, a, "|")
+        for (x = 1; x <= np; x++) if ((k, a[x]) in K) return k
+        np = parents(k)
+        for (x = 1; x <= np; x++) {
+            p = P[k, x]
+            if (p ~ /^[*]/) p = (substr(p, 2) in anchor) ? anchor[substr(p, 2)] : "?"
+            r = (p in at) ? setter(p, names, depth + 1) : "?"
+            if (r != "") return r
+        }
+        return ""
+    }
+    { L[++n] = $0 }
+    END {
+        for (i = 1; i <= n; i++) {
+            if (L[i] !~ /^["\047A-Za-z_.][^:]*:([ \t\r]|$)/) continue
+            key = L[i]
+            sub(/:([ \t\r].*)?$/, "", key)
+            key = unquote(key)
+            at[key] = i
+            stop[key] = block_end(i)
+            order[++nkeys] = key
+            if (match(uncomment(L[i]), /:[ \t]+&[^ \t]+/)) {
+                key = substr(L[i], RSTART, RLENGTH)
+                sub(/^.*&/, "", key)
+                anchor[key] = order[nkeys]
+            }
+        }
+        for (x = 1; x <= nkeys; x++) read_block(order[x])
+        # The project has decided about it, for the whole pipeline.
+        if ("workflow" in at)
+            for (i = at["workflow"]; i <= stop["workflow"]; i++)
+                if (uncomment(L[i]) ~ /on_new_commit["\047]?[ \t]*:[ \t]*["\047]?(interruptible|none)/) exit
+        if (("default", "interruptible") in K && rest_of(K["default", "interruptible"]) ~ /^true/) all = 1
+        for (x = 1; x <= nkeys; x++) {
+            key = order[x]
+            if (is_reserved(key) || key ~ /^([.]|checks$|commit-standards$|summary$|release$)/) continue
+            if (setter(key, "trigger", 0) != "" && setter(key, "trigger", 0) != "?") continue
+            if (setter(key, "script|run|extends", 0) == "") continue
+            # Is it in a merge request pipeline, and does it start by itself?
+            unsure = 0
+            from = setter(key, "rules|only|except", 0)
+            if (from == "") continue
+            if (from == "?") unsure = 1
+            else if ((from, "rules") in K) {
+                i = K[from, "rules"]
+                decided = 0
+                if (read_rules(i, stop[from])) {
+                    r = runs("mr")
+                    if (r == "no") continue
+                    if (r == "yes" && R_when[decided] == "manual") continue
+                }
+                yes = 0
+                for (; i <= stop[from]; i++) if (uncomment(L[i]) ~ /^[ \t-]+interruptible[ \t]*:[ \t]*true/) yes = 1
+                if (yes) continue
+            } else {
+                mr = 0
+                if ((from, "only") in K)
+                    for (i = K[from, "only"]; i <= stop[from]; i++) if (uncomment(L[i]) ~ /merge_requests/) mr = 1
+                if (!mr) continue
+            }
+            from = setter(key, "when", 0)
+            if (from != "" && from != "?" && rest_of(K[from, "when"]) ~ /^["\047]?manual/) continue
+            from = setter(key, "interruptible", 0)
+            if (from == "?") unsure = 1
+            else if (from != "" ? rest_of(K[from, "interruptible"]) ~ /^true/ : all) continue
+            jobs = jobs (jobs == "" ? "" : ", ") key (unsure ? " (?)" : "")
+        }
+        print jobs
+    }
+'
+
 HOST=""
 TEXT=""
 # compute <awk program> <awk -v options...>: messages to stderr, the new
@@ -486,7 +631,7 @@ TEXT=""
 compute() {
     local prog="$1" out messages
     shift
-    out="$(LC_ALL=C awk "$@" "$CPF_GITLAB_AWK$prog" "$HOST" && echo x)" || {
+    out="$(LC_ALL=C awk "$@" "$CPF_GITLAB_AWK$RULES_AWK$prog" "$HOST" && echo x)" || {
         say "cannot read $HOST"
         return 1
     }
@@ -526,13 +671,14 @@ case "$CMD" in
         [[ $# -eq 3 ]] || usage
         case "$3" in default | mise) ;; *) usage ;; esac
         ;;
-    image-diff | image-write) [[ $# -eq 2 ]] || usage ;;
+    image-diff | image-write | interruptible) [[ $# -eq 2 ]] || usage ;;
     *) usage ;;
 esac
 cpf_require_project_dir cpf-gitlab-host.sh "$2" || exit 2
 DIR="$(cd -P -- "$2" && pwd -P)"
 HOST="$DIR/.gitlab-ci.yml"
 if [[ ! -f "$HOST" ]]; then
+    [[ "$CMD" != interruptible ]] || exit 0
     say "no .gitlab-ci.yml in the project: nothing to change"
     exit 0
 fi
@@ -554,11 +700,28 @@ case "$CMD" in
             exit 1
         fi
         finish "$CMD"
+        # What the mise config lacks: the cpf jobs would fail without it.
+        if [[ "$3" == mise ]]; then variant tools "$DIR" >&2 || true; fi
+        ;;
+    interruptible)
+        includes_base || exit 0
+        base="$DIR/$(variant base "$(variant active "$DIR")")"
+        grep -qs '^# Feature level: current' "$base" || exit 0
+        jobs="$(LC_ALL=C awk "$CPF_GITLAB_AWK$RULES_AWK$INTERRUPTIBLE_AWK" "$HOST")"
+        [[ -n "$jobs" ]] || exit 0
+        echo "These jobs of .gitlab-ci.yml are not interruptible: $jobs. Once one of them has started, a newer push does not cancel the merge request pipeline any more: it runs to the end. No check is lost, only runner time. If a job may be stopped halfway (a deployment may not), add \"interruptible: true\" to its rule for merge requests."
+        if [[ "$jobs" == *"(?)"* ]]; then
+            echo "(?): it takes settings from another file, which cpf does not look into."
+        fi
         ;;
     *)
         installed="$DIR/$(variant base default)"
         image=""
-        if includes_base && [[ -f "$installed" ]]; then
+        if ! includes_base; then
+            say "$HOST does not include the cpf base, so none of its jobs gets an image from there: nothing to change"
+            exit 0
+        fi
+        if [[ -f "$installed" ]]; then
             image="$(awk '/^default:/ { on = 1; next } /^[^ #]/ { on = 0 } on && /^  image: / { print $2 }' "$installed")"
         fi
         if [[ -z "$image" ]]; then

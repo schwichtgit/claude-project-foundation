@@ -14,9 +14,10 @@
 #                                           over-long title as a warning
 #                                           (for bot PRs whose titles the
 #                                           project cannot template).
-#                                           --gitlab-draft strips a GitLab
-#                                           draft prefix (Draft:, [Draft],
-#                                           (Draft), WIP:, [WIP]) first.
+#                                           --gitlab-draft strips GitLab
+#                                           draft prefixes (Draft:, [Draft],
+#                                           (Draft), WIP:, [WIP]) first, all
+#                                           of them (Draft: [Draft] ...).
 #                                           GitLab only: a draft MR cannot
 #                                           be merged, so the prefix never
 #                                           reaches a commit. On GitHub a
@@ -579,11 +580,13 @@ case "$MODE" in
         # With --gitlab-draft: a GitLab draft MR title starts with Draft:,
         # [Draft], or (Draft) (WIP: and [WIP] in older GitLab), in any
         # case. GitLab drops the prefix when the MR is marked ready, so the
-        # rules apply to the rest. Only one prefix is stripped.
+        # rules apply to the rest. Tools add a prefix to a title that has
+        # one ("Draft: Draft: feat: x"): GitLab drops them all, or (14.x) one,
+        # and the merge request stays a draft. Either way none is merged.
         draft_re='^[[:space:]]*(([Dd][Rr][Aa][Ff][Tt]|[Ww][Ii][Pp]):|\[([Dd][Rr][Aa][Ff][Tt]|[Ww][Ii][Pp])\]|\([Dd][Rr][Aa][Ff][Tt]\))[[:space:]]*'
-        if [[ "$GITLAB_DRAFT" -eq 1 && "$ARG" =~ $draft_re ]]; then
+        while [[ "$GITLAB_DRAFT" -eq 1 && "$ARG" =~ $draft_re ]]; do
             ARG="${ARG:${#BASH_REMATCH[0]}}"
-        fi
+        done
         check_subject "$ARG" "PR title"
         max=72
         if [[ -n "$PR_NUMBER" ]]; then

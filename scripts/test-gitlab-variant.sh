@@ -514,6 +514,126 @@ rc=0
 bash "$V" switch "$TMP/no.yml" 2>/dev/null || rc=$?
 if [[ "$rc" -eq 1 ]] && cmp -s "$TMP/no.yml" "$TMP/no.orig"; then pass "a refused file is not touched"; else fail "refused switch: rc $rc"; fi
 
+# A project's file without the include: everything the include needs comes
+# with it (cpf-gitlab-host.sh), and one mise image.
+S="$TMP/no include"
+mkdir -p "$S"
+printf '[tools]\nnode = "22"\njq = "1.8.2"\nshellcheck = "0.12.0"\n' >"$S/mise.toml"
+OWN="jdxcode/mise@sha256:$(printf 'b%.0s' $(seq 64))"
+printf 'default:\n  image: %s\ntest:\n  script: [make]\n' "$OWN" >"$S/.gitlab-ci.yml"
+cp "$S/.gitlab-ci.yml" "$TMP/before.yml"
+rc=0
+bash "$V" diff "$S/.gitlab-ci.yml" >"$TMP/sw.diff" 2>"$TMP/err" || rc=$?
+if [[ "$rc" -eq 0 ]] && cmp -s "$S/.gitlab-ci.yml" "$TMP/before.yml" \
+    && grep -q '^+  - local: /ci/gitlab/gitlab-ci-base.mise.yml$' "$TMP/sw.diff"; then
+    pass "diff of a project's file without the include shows the include"
+else
+    fail "diff of a project's file without the include: rc $rc, $(cat "$TMP/err")"
+fi
+rc=0
+(cd "$S" && bash "$V" switch .gitlab-ci.yml) 2>"$TMP/err" || rc=$?
+{ diff -u "$TMP/before.yml" "$S/.gitlab-ci.yml" || true; } | tail -n +3 >"$TMP/written"
+if [[ "$rc" -eq 0 ]] && cmp -s "$TMP/written" <(tail -n +3 "$TMP/sw.diff"); then
+    pass "switch writes that change"
+else
+    fail "switch of a project's file without the include: rc $rc, $(cat "$TMP/err")"
+fi
+expect 1 "$(grep -c '^[^#]*/mise[:@]' "$S/.gitlab-ci.yml")" "switch without the include: mise images in the file"
+printf 'include:\n  - project: group/ci\n    file: /ci/gitlab/gitlab-ci-base.yml\n' >"$S/.gitlab-ci.yml"
+rc=0
+bash "$V" switch "$S/.gitlab-ci.yml" 2>"$TMP/err" || rc=$?
+expect 1 "$rc" "the base of another project is still refused, exit"
+# With the include and no default image: the mise image that a job names.
+printf 'include:\n  - local: /ci/gitlab/gitlab-ci-base.yml\ntest:\n  image: jdxcode/mise:2026.1.0-debian@%s\n  script: [make]\n' "${OWN#*@}" >"$S/.gitlab-ci.yml"
+bash "$V" switch "$S/.gitlab-ci.yml"
+expect 1 "$(grep -oE 'jdxcode/mise[:@][^ ]*' "$S/.gitlab-ci.yml" | sort -u | grep -c .)" "switch with the include: mise versions in the file"
+expect 2 "$(grep -c '^[^#]*jdxcode/mise:2026.1.0' "$S/.gitlab-ci.yml")" "switch with the include: the job's image is the default one"
+printf 'include:\n  - local: /ci/gitlab/gitlab-ci-base.yml\ndefault:\n  image: jdxcode/mise:2026.1.0-debian@%s\n' "${OWN#*@}" >"$S/.gitlab-ci.yml"
+expect "" "$(bash "$V" switch "$S/.gitlab-ci.yml" 2>&1)" "a pinned mise image as the default: messages"
+
+echo ""
+echo "=== tools: the mise config provides what the mise base needs ==="
+# want_tools <label> <want: names, or -> : the project is $T.
+want_tools() {
+    local label="$1" want="$2" rc=0 out got=-
+    out="$(bash "$V" tools "$T" 2>&1)" || rc=$?
+    [[ -z "$out" ]] || got="$(sed -nE 's/^([a-z]+) = "[0-9]+\.[0-9]+\.[0-9]+"$/\1/p' <<<"$out" | tr '\n' ' ')"
+    got="${got% }"
+    [[ "$rc" -eq 0 && "$got" == - || "$rc" -eq 1 && "$got" != - ]] || got="$got, rc $rc"
+    expect "$want" "$got" "$label"
+}
+# tools_project <mise.toml text>
+tools_project() {
+    T="$TMP/tools project"
+    rm -rf "$T"
+    mkdir -p "$T"
+    printf '%s\n' "$1" >"$T/mise.toml"
+    git init -q "$T"
+}
+tools_project '[tools]
+node = "22"'
+want_tools "only node" "jq shellcheck"
+MSG="$(bash "$V" tools "$T")" || true
+expect 1 "$(grep -c 'below the \[tools\] line of mise.toml:' <<<"$MSG")" "says where the lines go"
+# Pasted where it says, they are enough.
+awk -v add="$(grep -E '^[a-z]+ = ' <<<"$MSG" | tr '\n' '|')" '{ print } /^\[tools\]/ { gsub(/[|]/, "\n", add); printf "%s", add }' "$T/mise.toml" >"$T/x"
+mv "$T/x" "$T/mise.toml"
+want_tools "the lines pasted" -
+tools_project '[env]
+A = "1"'
+want_tools "no [tools]" "node jq shellcheck"
+bash "$V" tools "$T" 2>/dev/null | grep -E '^\[tools\]|^[a-z]+ = ' >>"$T/mise.toml" || true
+want_tools "no [tools], the lines pasted at the end" -
+tools_project '[tools]
+"core:node" = "22"
+"aqua:jqlang/jq" = { version = "1.8.2" }
+"ubi:koalaman/shellcheck" = "0.12.0"'
+want_tools "names with a backend" -
+tools_project '[tools]
+nodejs = "22"
+"pipx:shellcheck-py" = "0.12.0.1"
+[tools.jq]
+version = "1.8.2"'
+want_tools "nodejs, shellcheck-py, a table" -
+tools_project '[tools]
+# jq = "1.8.2"
+node = "22"
+shellcheck = "0.12.0"'
+want_tools "jq only in a comment" jq
+printf 'jq 1.8.2\n' >"$T/.tool-versions"
+want_tools "jq in .tool-versions, which mise reads" -
+mkdir -p "$T/apps/a"
+touch "$T/apps/a/uv.lock"
+want_tools "a uv.lock below the root" uv
+expect "uv = \"$(sed -n 's/^ *uv_version=//p' "$SCAFFOLD_GITLAB/ci/gitlab/gitlab-ci-base.yml")\"" \
+    "$(bash "$V" tools "$T" 2>/dev/null | grep '^uv')" "the uv version of the default base"
+tools_project '[tools]
+jq = "1.8.2"'
+printf '[[package]]\nname = "shellcheck-py"\n' >"$T/uv.lock"
+want_tools "shellcheck-py in uv.lock" "node uv"
+expect "node = \"$(sed -n 's/^ *NODE_VERSION: //p' "$SCAFFOLD_GITLAB/ci/gitlab/gitlab-ci-base.yml")\"" \
+    "$(bash "$V" tools "$T" 2>/dev/null | grep '^node')" "the node version of the default base"
+printf 'v24.1.0\r\n' >"$T/.nvmrc"
+expect 'node = "24.1.0"' "$(bash "$V" tools "$T" 2>/dev/null | grep '^node')" "the project's own node version"
+want_tools ".nvmrc without the setting that makes mise read it" "node uv"
+printf '[settings]\nidiomatic_version_file_enable_tools = ["node"]\n' >>"$T/mise.toml"
+want_tools ".nvmrc with it" uv
+expect "shellcheck = \"$(sed -n 's/^shellcheck //p' "$REPO_ROOT/.tool-versions")\"" \
+    "$(rm "$T/uv.lock" && bash "$V" tools "$T" 2>/dev/null | grep '^shellcheck')" "the shellcheck version cpf tests with"
+# diff and switch say it, and change the file all the same.
+printf 'include:\n  - local: /ci/gitlab/gitlab-ci-base.yml\n' >"$T/.gitlab-ci.yml"
+for c in diff switch; do
+    rc=0
+    bash "$V" "$c" "$T/.gitlab-ci.yml" >/dev/null 2>"$TMP/err" || rc=$?
+    expect "0 1" "$rc $(grep -c '^shellcheck = ' "$TMP/err")" "$c names the missing tools"
+done
+printf 'test:\n  script: [make]\n' >"$T/.gitlab-ci.yml"
+for c in diff write; do
+    rc=0
+    bash "$REPO_ROOT/.claude-plugin/lib/cpf-gitlab-host.sh" "$c" "$T" mise >/dev/null 2>"$TMP/err" || rc=$?
+    expect "0 1" "$rc $(grep -c '^shellcheck = ' "$TMP/err")" "cpf-gitlab-host.sh $c names the missing tools"
+done
+
 echo ""
 echo "=== active: the base a host uses today ==="
 H="$TMP/host-default"
@@ -556,7 +676,7 @@ expect 2 "$rc" "unknown variant exits"
 rc=0
 bash "$V" detect >/dev/null 2>&1 || rc=$?
 expect 2 "$rc" "missing argument exits"
-for c in detect active; do
+for c in detect active tools; do
     for d in "" "$TMP/none"; do
         rc=0
         out="$(bash "$V" "$c" "$d" 2>/dev/null)" || rc=$?

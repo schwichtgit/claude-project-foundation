@@ -28,10 +28,10 @@ be found fails the job instead of being skipped.
 cpf ships each base at two feature levels, for the same path in the
 project. The header of the file names its level.
 
-| Level     | GitLab         | Difference                                                                                |
-| --------- | -------------- | ----------------------------------------------------------------------------------------- |
-| `safe`    | 14.0 or later  | Running `checks` of a merge request are never cancelled                                   |
-| `current` | 16.10 or later | A newer push cancels them (`rules:interruptible`); an older GitLab rejects the whole file |
+| Level     | GitLab         | Difference                                                                                   |
+| --------- | -------------- | -------------------------------------------------------------------------------------------- |
+| `safe`    | 14.0 or later  | Running `checks` of a merge request are never cancelled                                      |
+| `current` | 16.10 or later | A newer push can cancel them (`rules:interruptible`); an older GitLab rejects the whole file |
 
 Jobs, checks, history depth, and the meaning of `summary` are the same at
 both levels, and neither lets running checks on the default branch be
@@ -98,12 +98,23 @@ base its `image`. Other keywords, such as `tags`, `retry`, `timeout`, and
 
 In merge requests `commit-standards` is `interruptible`, and at the
 `current` level `checks` is too: with auto-cancel redundant pipelines, a
-newer push stops them. At the `safe` level a merge request pipeline runs to
-the end once its `checks` job has started. On the default branch and for
-tags nothing is interruptible: checks that have started run to the end.
-GitLab can still cancel a default-branch pipeline whose jobs are all waiting
-for a runner; to rule that out, switch "Auto-cancel redundant pipelines" off
-in the project's CI/CD settings.
+newer push stops them, unless one of your own jobs prevents it (see
+[Cancelling outdated pipelines](#cancelling-outdated-pipelines)). At the
+`safe` level a merge request pipeline runs to the end once its `checks` job
+has started. On the default branch and for tags nothing is interruptible:
+checks that have started run to the end. GitLab can still cancel a
+default-branch pipeline whose jobs are all waiting for a runner; to rule
+that out, switch "Auto-cancel redundant pipelines" off in the project's
+CI/CD settings.
+
+When a job fails, GitLab skips `summary` (it runs only after every job in
+its `needs` has passed) and the pipeline fails. So "skipped" there is not a
+pass: look at the job that failed.
+
+`checks` shows its results in the merge request (JUnit), and keeps them as
+artifacts for 30 days: `cpf-verify-report.json` and `cpf-verify-junit.xml`.
+When the results cannot be read, the JUnit report has one failing test case
+that says why; the job's own result does not change.
 
 The default base still defines `NODE_VERSION`, the node version of its
 image, for host jobs that read it. Changing it does not change the image.
@@ -123,7 +134,7 @@ which the runtime needs, not PnP. Without a declared version, pnpm, yarn
 | ------------------ | ------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `checks`           | lint    | MRs, default branch, tags | Installs the node linters (unpinned `prettier@3 markdownlint-cli2` without any lockfile), then runs `bash .cpf/runtime/verify.sh --boundary ci` and `pins.sh check` |
 | `commit-standards` | lint    | MRs only                  | Clones the full history (`GIT_DEPTH: 0`), runs `commit-check.sh --range` over the commits the MR adds and `--title` on the MR title                                 |
-| `summary`          | test    | MRs, default branch, tags | Terminal merge-gate job; `needs` the lint jobs (`optional: true`)                                                                                                   |
+| `summary`          | test    | MRs, default branch, tags | Runs last, when the lint jobs in its `needs` (`optional: true`) have passed; skipped when one fails                                                                 |
 | `release`          | release | tags matching `v*`        | Compares the tag with `.claude-plugin/plugin.json`; skips when no plugin manifest exists                                                                            |
 
 A `GIT_DEPTH` set in the project's CI/CD variables overrides the job's.
@@ -139,9 +150,11 @@ GitLab names no diff base, the job compares with the target branch of the
 MR's project, and fails when it cannot read it.
 
 The MR title is validated because GitLab uses it as the squash commit
-message. **GitLab starts no pipeline when only the title is edited**, so a
-title changed after a green pipeline is not checked again. After editing it,
-select "Run pipeline" in the Pipelines tab of the merge request.
+message. Draft prefixes (`Draft:`, `[Draft]`, `(Draft)`, `WIP:`, `[WIP]`)
+are left out first, also several of them. **GitLab starts no pipeline when
+only the title is edited**, so a title changed after a green pipeline is not
+checked again. After editing it, select "Run pipeline" in the Pipelines tab
+of the merge request.
 
 `release` only checks the version; it does not create a
 GitLab release.
@@ -246,8 +259,37 @@ summary:
 Jobs in the same stage as `summary` can be in its `needs` since GitLab
 14.2; on 14.0 and 14.1 put them in an earlier stage. An override replaces
 the whole `needs` list; re-check it after an upgrade adds jobs to the base.
+Do not give `summary` a `when: always`: it would then pass although one of
+those jobs failed.
 To add a stage, redefine the full `stages:` list in `.gitlab-ci.yml` (for
 example `lint, test, build, release`).
+
+### Cancelling outdated pipelines
+
+At the `current` level a newer push cancels the merge request pipeline that
+is still running, but only while no job that is not interruptible has
+started. That is GitLab's default (`workflow: auto_cancel: on_new_commit:
+conservative`), and it counts your jobs too: one started job without
+`interruptible: true` lets the old pipeline run to the end. Nothing is lost
+then but runner time. Upgrade names such jobs. Where a job may be stopped
+halfway (a deployment may not), say so for merge requests:
+
+```yaml
+lint:
+  stage: lint
+  script:
+    - make lint
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+      interruptible: true
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+```
+
+`rules: interruptible` needs GitLab 16.10. The base does not set
+`on_new_commit: interruptible` for you: GitLab then cancels every
+interruptible job of an older pipeline on the default branch as well, also
+one of yours that is protected today because `checks` has started. If none
+of your jobs is interruptible there, you can set it in your own `workflow:`.
 
 Projects that author their own Claude Code plugin can uncomment the
 `plugin-validation` example in `.gitlab-ci.yml`, and can extend
@@ -276,7 +318,9 @@ and markdownlint-cli2 when the policy has them.
 
 - The mise config must provide node, jq, and shellcheck, uv when there is
   a `uv.lock`, and go for a Go project. The image has bash, git, and
-  curl.
+  curl. A tool that your machine has by other means is still missing in
+  the pipeline, and `checks` fails and names it. Init, upgrade, and doctor
+  check the config (all but go) and print the lines to add.
 - A project that adds a mise config later keeps its base. Upgrade asks
   whether to switch, shows the `.gitlab-ci.yml` change, and on yes
   projects the mise base; the old base stays until you remove it. A
@@ -284,6 +328,10 @@ and markdownlint-cli2 when the policy has them.
   it (GitLab rejects both together): change it to a `jdxcode/mise` image.
   A file that cannot be switched safely is refused with the reason;
   change the include and the image by hand.
+- A `.gitlab-ci.yml` without the include gets it together with one image for
+  the cpf jobs, unless your default image is one of mise already: the mise
+  image that one of your jobs names, or else cpf's. It is written once, in
+  `.cpf-mise-image`.
 
 ## Renovate
 
@@ -310,8 +358,10 @@ still bumps the image in `.gitlab-ci.yml`:
 ## Merge Request Settings
 
 GitLab has no per-job required check: the merge gate is the pipeline
-result, and `summary` is its last job. Configure under **Settings >
-Merge requests**:
+result, and cannot be a single job. `summary` marks the end of a passing
+pipeline and is skipped in a failing one, so do not build an approval rule
+or a script on `summary` alone. Your own jobs count as well, with or without
+an entry in its `needs`. Configure under **Settings > Merge requests**:
 
 - Pipelines must succeed: enabled; "Skipped pipelines are considered
   successful": disabled

@@ -590,14 +590,16 @@ title_rc() {
 }
 for t in "Draft: feat: add login" "[Draft] fix: token expiry" \
     "(Draft) docs: usage" "draft:feat: lower case" "DRAFT: ci: upper case" \
-    "WIP: chore: old marker" "[WIP] test: old marker" "  Draft:   refactor: spaces"; do
+    "WIP: chore: old marker" "[WIP] test: old marker" "  Draft:   refactor: spaces" \
+    "Draft: Draft: feat: two prefixes" "Draft:Draft:feat: no spaces" \
+    "[Draft] WIP: (draft) DRAFT:  [wip] fix: any mix"; do
     if [[ "$(title_rc "$t")" -eq 0 ]]; then
         pass "draft title accepted: $t"
     else
         fail "draft title rejected: $t"
     fi
 done
-for t in "Draft: Draft: feat: two prefixes" "Draft feat: no colon" \
+for t in "Draft: Draft: added login" "Draft: Draft:" "Draft feat: no colon" \
     "Drafty: feat: not a prefix" "(WIP) feat: not a GitLab prefix" \
     "Draft: added login" "Draft: feat: seamless login"; do
     if [[ "$(title_rc "$t")" -ne 0 ]]; then
@@ -612,6 +614,11 @@ if [[ "$(title_rc "$DRAFT_LONG")" -eq 0 ]]; then
     pass "length is checked on the title without the draft prefix"
 else
     fail "draft prefix counted toward the title length"
+fi
+if bash "$CC" --title "[Draft] $DRAFT_LONG" --gitlab-draft >/dev/null 2>&1; then
+    pass "length is checked without any of several prefixes"
+else
+    fail "a second draft prefix counted toward the title length"
 fi
 if ! bash "$CC" --title "Draft: $LONG_TITLE" --pr 62 --gitlab-draft >/dev/null 2>&1; then
     pass "over-long title still fails behind a draft prefix"

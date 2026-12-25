@@ -65,6 +65,13 @@ for (const e of list(host.include)) {
 all = merge(all, host);
 const RESERVED = ['default', 'include', 'stages', 'types', 'variables', 'workflow', 'image', 'services',
   'cache', 'before_script', 'after_script', 'spec'];
+// extends: the template first, the job over it.
+for (const k of Object.keys(all))
+  if (isMap(all[k]) && typeof all[k].extends === 'string') {
+    const { extends: t, ...own } = all[k];
+    if (!all[t]) errors.push(k + ' extends the unknown ' + t);
+    all[k] = merge(all[t] || {}, own);
+  }
 const jobs = Object.fromEntries(Object.entries(all).filter(([k]) => !RESERVED.includes(k) && !k.startsWith('.')));
 for (const k of ['image', 'services', 'cache', 'before_script', 'after_script'])
   if (all[k] !== undefined && (all.default || {})[k] !== undefined)
@@ -101,8 +108,13 @@ if (mode === 'jobs') {
   for (const n of ['checks', 'commit-standards', 'summary', 'release']) {
     const got = { ...jobs[n] };
     if (base.includes('mise')) {
-      if (!/^jdxcode\/mise:[0-9.]+-debian@sha256:[0-9a-f]{64}$/.test(got.image)
-        && !/jdxcode\/mise/.test(String(all.image || (all.default || {}).image))) errors.push(n + ' has no mise image');
+      const text = (v) => {
+        const t = String((v || {}).name || v);
+        const m = /^\$\{?(\w+)\}?$/.exec(t);
+        return m ? String((all.variables || {})[m[1]]) : t;
+      };
+      if (!/^jdxcode\/mise:[0-9.]+-debian@sha256:[0-9a-f]{64}$/.test(text(got.image))
+        && !/\/mise[:@]/.test(text(all.image || (all.default || {}).image))) errors.push(n + ' has no mise image');
       delete got.image;
     }
     if (JSON.stringify(got) !== JSON.stringify(cpf[n])) errors.push(n + ' is not the job of cpf');
@@ -152,6 +164,7 @@ adds() {
             fail "$label, $v: does not say '$want': $ERR"
             continue
         fi
+        FIRST_ERR="$ERR"
         printf '%s\n' "$OUT" | tail -n +3 >"$WORK/shown"
         h write "$P" "$v"
         got="$(gitlab jobs "$P/.gitlab-ci.yml" "$base")"
@@ -338,6 +351,82 @@ unit:
   script: [make]
 EOF
 expect "a mise image of its own: no second one" "$(grep -c jdxcode "$P/.gitlab-ci.yml")" 1
+expect "a mise image of its own that has no digest: says so" "$(grep -c 'should be pinned by tag and digest' <<<"$FIRST_ERR")" 1
+PIN="jdxcode/mise:2026.1.0-debian@sha256:$(printf 'a%.0s' $(seq 64))"
+# one_image <label> <count>: the file on stdin; that many lines name mise.
+one_image() {
+    adds "$1" -
+    expect "$1: mise images in the file" "$(grep -cE '^[^#]*/mise[:@]' "$P/.gitlab-ci.yml")" "$2"
+    expect "$1: no other version" "$(grep -oE '[a-z./]+/mise[:@][^" ]*' "$P/.gitlab-ci.yml" | sort -u | grep -c .)" 1
+}
+one_image "a mise image of its own, digest only" 1 <<EOF
+default:
+  image: jdxcode/mise@${PIN#*@}
+unit:
+  script: [make]
+EOF
+one_image "a mise image of its own, a mapping" 1 <<EOF
+default:
+  tags: [docker]
+  image:
+    # ours
+    name: "$PIN"
+    entrypoint: [""]
+unit:
+  script: [make]
+EOF
+one_image "a mise image of its own, a mapping on one line" 1 <<EOF
+default: { image: { name: "$PIN", entrypoint: [""] }, tags: [a] }
+unit:
+  script: [make]
+EOF
+one_image "a mise image of its own, top level, a mapping" 1 <<EOF
+image:
+  name: $PIN
+unit:
+  script: [make]
+EOF
+one_image "a mise image of its own, from a variable" 1 <<EOF
+variables:
+  MISE_IMAGE: $PIN
+default:
+  image: \$MISE_IMAGE
+unit:
+  script: [make]
+EOF
+one_image "a mise image of its own, from an anchor" 1 <<EOF
+.image: &image $PIN
+default:
+  image: *image
+unit:
+  script: [make]
+EOF
+one_image "a mise image of its own, another registry" 1 <<'EOF'
+default:
+  image: registry.example/mirror/mise:2026.1.0-debian
+unit:
+  script: [make]
+EOF
+one_image "no default image, a job with a mise image" 2 <<EOF
+unit:
+  image: $PIN
+  script: [make]
+EOF
+one_image "another default image, a job with a mise image" 2 <<EOF
+default:
+  image: python:3.13
+unit:
+  image: { name: "$PIN" }
+  script: [make]
+EOF
+one_image "another default image, no mise image" 1 <<'EOF'
+default:
+  image: python:3.13
+  cache:
+    key: mise
+unit:
+  script: [make]
+EOF
 adds "include: a string" "other files" <<'EOF'
 include: '/ci/own/x.yml'
 unit:
@@ -543,12 +632,144 @@ else
     fail "the base of this version is installed: $RC $ERR"
 fi
 
+new_project <<'EOF'
+unit:
+  script: [npm test]
+EOF
+old_base
+h image-diff "$P"
+if [[ "$RC" -eq 0 && -z "$OUT" ]] && grep -q 'does not include the cpf base' <<<"$ERR" && ! grep -q 'sets no default image' <<<"$ERR"; then
+    pass "a file without the include: says that, not something about the base"
+else
+    fail "a file without the include: $RC $ERR"
+fi
+
+echo ""
+echo "=== jobs that keep a merge request pipeline from being cancelled ==="
+CURRENT="$CPF/scaffold/gitlab-current/ci/gitlab"
+# blocks <label> <jobs, or -> [level directory]: the file on stdin, without its include.
+blocks() {
+    local got
+    new_project < <(printf 'include:\n  - local: /ci/gitlab/gitlab-ci-base.yml\n'; cat)
+    cp "${3:-$CURRENT}"/*.yml "$P/ci/gitlab/"
+    h interruptible "$P"
+    got="$(sed -n 's/^These jobs of .gitlab-ci.yml are not interruptible: \(.*\)\. Once one.*/\1/p' <<<"$OUT")"
+    [[ -n "$OUT" ]] || got=-
+    cmp -s "$P/before.yml" "$P/.gitlab-ci.yml" || got="file written"
+    expect "$1" "$RC $got$ERR" "0 $2"
+}
+# shellcheck disable=SC2016  # GitLab variables
+MR_JOB='  script: [make]
+  rules:
+    - if: $CI_MERGE_REQUEST_IID'
+blocks "a job for merge requests" "lint, e2e" <<EOF
+lint:
+$MR_JOB
+e2e:
+  interruptible: false
+$MR_JOB
+unit:
+  interruptible: true
+$MR_JOB
+EOF
+blocks "the same at the safe level: nothing to say" - "$SAFE" <<EOF
+lint:
+$MR_JOB
+EOF
+blocks "interruptible on the rule, and from default:" one <<EOF
+default:
+  interruptible: true
+unit:
+$MR_JOB
+      interruptible: true
+lint:
+$MR_JOB
+one:
+  interruptible: false
+$MR_JOB
+EOF
+blocks "jobs that no merge request pipeline has, or that wait for a click" - <<EOF
+branch:
+  script: [make]
+main:
+  script: [make]
+  rules:
+    - if: \$CI_COMMIT_BRANCH == \$CI_DEFAULT_BRANCH
+old:
+  script: [make]
+  only: [main]
+click:
+$MR_JOB
+      when: manual
+click2:
+  when: manual
+$MR_JOB
+child:
+  trigger: group/other
+  rules:
+    - if: \$CI_MERGE_REQUEST_IID
+.template:
+$MR_JOB
+EOF
+blocks "only: merge_requests" old <<'EOF'
+old:
+  script: [make]
+  only:
+    - merge_requests
+EOF
+blocks "extends, a list of them, and anchors" "a, c, e" <<EOF
+.mr: &mr
+$MR_JOB
+.ok:
+  interruptible: true
+a:
+  extends: .mr
+b:
+  extends: [.mr, .ok]
+c:
+  extends:
+  - .ok
+  - .no
+.no:
+  extends: .mr
+  interruptible: false
+d:
+  <<: *mr
+  interruptible: true
+e:
+  <<: *mr
+EOF
+blocks "a template of another file" "a (?)" <<'EOF'
+a:
+  extends: .elsewhere
+b:
+  extends: .elsewhere
+  interruptible: true
+EOF
+if grep -q '(?): it takes settings from another file' <<<"$OUT"; then pass "says what (?) means"; else fail "(?) unexplained: $OUT"; fi
+for v in interruptible none; do
+    blocks "the project's own auto_cancel: $v" - <<EOF
+workflow:
+  auto_cancel:
+    on_new_commit: $v
+lint:
+$MR_JOB
+EOF
+done
+blocks "auto_cancel: conservative is the default" lint <<EOF
+workflow:
+  auto_cancel:
+    on_new_commit: conservative
+lint:
+$MR_JOB
+EOF
+
 echo ""
 echo "=== usage ==="
 rm -f "$P/.gitlab-ci.yml"
 h diff "$P" default
 expect "no .gitlab-ci.yml" "$RC" 0
-for a in "diff|" "diff|/" "image-diff|$WORK/none" "nothing|$P"; do
+for a in "diff|" "diff|/" "image-diff|$WORK/none" "interruptible|$WORK/none" "nothing|$P"; do
     h "${a%%|*}" "${a#*|}" default
     expect "'${a%%|*}' for '${a#*|}'" "$RC" 2
 done

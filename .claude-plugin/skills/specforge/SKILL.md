@@ -276,12 +276,23 @@ copy when the project has no `.cpf/runtime/verify.sh`.
      `.gitlab-ci.yml` yet, write it with the command below instead of
      copying the template: the include names the mise base, and
      `default: image:` is a `jdxcode/mise` image pinned by tag and digest.
-     Tell the user the mise config must provide node, jq, and shellcheck
-     (and uv when there is a `uv.lock`, go when there is a `go.mod`).
 
      ```bash
      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-variant.sh" host-ci "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/gitlab/.gitlab-ci.yml" >"${CLAUDE_PROJECT_DIR}/.gitlab-ci.yml"
      ```
+
+     The jobs take every tool from the mise config: node, jq, and
+     shellcheck, uv when there is a `uv.lock`, and go when there is a
+     `go.mod`. This checks all but go, and writes nothing:
+
+     ```bash
+     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-variant.sh" tools "${CLAUDE_PROJECT_DIR}"
+     ```
+
+     Exit 1 means that a tool is missing: show the lines it prints, and
+     offer to add them to the mise config. Without them the pipeline fails,
+     also when the checks pass on this machine. Say so in the summary when
+     they are not added.
 
    **GitLab feature level:** each base comes in two versions for the same
    path in the project: `safe`, for GitLab 14.0 or later, and `current`,
@@ -483,7 +494,13 @@ copy when the project has no `.cpf/runtime/verify.sh`.
       Exit 1 means it cannot be done safely, and nothing was written: relay
       each problem. The user solves them (a job of the same name must be
       renamed by the project), then run `diff` again. Until the include is
-      there, no cpf check runs in CI: say so in the summary.
+      there, no cpf check runs in CI: say so in the summary. For `mise`,
+      both commands also print what the mise config lacks: offer to add it.
+      Then relay what this prints, if anything:
+
+      ```bash
+      bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" interruptible "${CLAUDE_PROJECT_DIR}"
+      ```
 
     - If the existing file is identical to the scaffold version, skip it
       silently. For the workflows with a branch name (step 7), compare and
@@ -539,7 +556,9 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-prettier-config.sh" format "${CLAUDE_PROJECT_DIR}" ".cpf/policy.json" "<path>"
     ```
 
-    Run `chmod +x` on every copied `.sh` file that is not executable.
+    The `apply` command of step 6 sets the executable bit itself. Run
+    `chmod +x` only on another copied file whose scaffold copy has it:
+    libraries that are only sourced ship without.
 
 13. **Auto-run install-hooks.sh:**
 
@@ -931,6 +950,20 @@ not require a host-projected copy.
    GitLab version is not known: ask the question it prints, and record the
    answer with the `record` command of init step 7.
 
+   Then, when this prints `mise`:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-variant.sh" active "${CLAUDE_PROJECT_DIR}"
+   ```
+
+   check that the mise config has the tools the pipeline needs. Exit 1:
+   relay the lines to add. A tool that is on this machine by other means is
+   still missing in the pipeline.
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-variant.sh" tools "${CLAUDE_PROJECT_DIR}"
+   ```
+
 **Notes:**
 
 - Doctor can also be run directly from the terminal:
@@ -1190,8 +1223,10 @@ host).
    the reason, and an unanswered question in the summary.
 
    **A `.gitlab-ci.yml` without the include** (a project that is only now
-   moving to GitLab, or never added it): offer the change as in init step
-   10, with its `cpf-gitlab-host.sh` commands.
+   moving to GitLab, or never added it, or removed it): offer the change as
+   in init step 10, with its `cpf-gitlab-host.sh` commands. The variant is
+   what `detect` prints, and the base of that variant is the one step 9
+   manages. Do not ask about a switch of the base as well.
 
    The other base is not installed, not treated as a new file in step 14,
    and not reported as deprecated. A project without a mise config stays
@@ -1213,12 +1248,24 @@ host).
 
    (the user accepted that diff; `.gitlab-ci.yml` is otherwise skip tier).
    Relay any note it prints on stderr (the host already sets `image:`
-   or `default: image:`, which must then be a `jdxcode/mise` image), and
-   list `ci/gitlab/gitlab-ci-base.yml` in the summary as "no longer
-   included; remove after checking nothing else includes it". Do not
-   delete it. Exit 1 means it cannot switch this file safely and has
-   written nothing: stay on the current base, and relay its message, which
-   gives the reason and the change to make by hand.
+   or `default: image:`, which must then be a `jdxcode/mise` image; or the
+   mise config lacks a tool: offer to add the lines it prints), and list
+   `ci/gitlab/gitlab-ci-base.yml` in the summary as "no longer included;
+   remove after checking nothing else includes it". Do not delete it.
+   Exit 1 means it cannot switch this file safely and has written nothing:
+   stay on the current base, and relay its message, which gives the reason
+   and the change to make by hand.
+
+   **After step 9**, for a project on the mise base, run the `tools` command
+   of init step 7 and offer to add the lines it prints: without them the
+   pipeline fails. At both variants run this too, and relay what it prints,
+   if anything. It names the project's own jobs that keep GitLab from
+   cancelling an outdated merge request pipeline; change none of them
+   without asking:
+
+   ```bash
+   bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" interruptible "${CLAUDE_PROJECT_DIR}"
+   ```
 
    **Host jobs without an image.** Up to alpha.14 the default base set
    `default: image:` for the whole pipeline; it no longer does, since GitLab

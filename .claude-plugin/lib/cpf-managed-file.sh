@@ -36,7 +36,8 @@
 #             the cached baseline: nothing new to take, nothing to ask
 #   merged    host has every change of the new version, and local edits
 #   kept      the user has already chosen to keep the host file instead of
-#             this new version, and has not merged it yet: nothing to ask
+#             this new version (.cpf/kept-files.txt says so), and has not
+#             merged it yet: nothing to ask
 #   modified  host differs from the cached baseline (edited locally)
 #             and upstream has a new version
 #   unknown   no baseline cached, host differs from the new version, and
@@ -52,7 +53,7 @@
 # edited, so it reports `clean` and is upgraded without prompting.
 #
 # apply    missing|current|clean: host := new, cache := new.
-#          Restores a lost executable bit. merged: cache := new.
+#          Restores a lost executable bit, never takes one away. merged: cache := new.
 #          unchanged: only drops a leftover pending copy of another version.
 #          Exits 3 for every other state without touching anything.
 # preview  what is at stake, as text: the project's own changes, and what
@@ -63,7 +64,8 @@
 # keep     host unchanged; new version written to .cpf/pending/<relpath>
 #          for a manual merge, and recorded in .cpf/kept-files.txt. The
 #          baseline stays: the host still derives from that version, and a
-#          later merge needs it. It is renamed to <relpath>.base.
+#          later merge needs it. It is renamed to <relpath>.base. One that
+#          alpha.14 may have moved on without a merge is removed.
 # accept   host := new, cache := new, pending removed. Discards local edits
 #          and replaces a symlink with a file; only on explicit user choice.
 #          Exits 3 for blocked.
@@ -158,16 +160,20 @@ _cpf_mf_record_kept() {
     fi
 }
 
+# Before alpha.15 a kept file moved the baseline on although nothing was
+# merged: a pending copy of that version, without a record, shows it. The copy
+# can also be left from another branch (.cpf/pending/ is git-ignored), so it
+# only means that nobody knows: ask.
+_cpf_mf_unmerged_baseline() {
+    [[ -f "$MF_PENDING" && -z "$MF_SEEN" && -f "$MF_CACHE" ]] && cmp -s "$MF_PENDING" "$MF_CACHE"
+}
+
 # _cpf_mf_merged <out>: the three-way merge of MF_HOST and <new> on the
 # baseline. 0 clean, 1 conflicts, 2 no baseline or not a text file.
 _cpf_mf_merged() {
     local new="$1" out="$2" rc=0
     [[ -f "$MF_CACHE" && ! -L "$MF_HOST" ]] || return 2
-    # Before alpha.15 a kept file moved the baseline on although nothing was
-    # merged: a pending copy of that version, without a record, shows it.
-    if [[ -f "$MF_PENDING" && -z "$MF_SEEN" ]] && cmp -s "$MF_PENDING" "$MF_CACHE"; then
-        return 2
-    fi
+    ! _cpf_mf_unmerged_baseline || return 2
     git merge-file -p "$MF_HOST" "$MF_CACHE" "$new" >"$out" 2>/dev/null || rc=$?
     [[ "$rc" -eq 0 ]] && return 0
     [[ "$rc" -lt 128 ]] && return 1
@@ -183,17 +189,22 @@ _cpf_mf_has_all() {
     return "$rc"
 }
 
-# Copy src over dest, creating parents; dest is executable when src is, and
-# otherwise has the mode of any new file (src may come from a read-only
-# plugin directory). Replaces a symlink, never writes into a directory.
+# Copy src over dest, creating parents; dest is executable when src is or
+# dest was, and otherwise has the mode of any new file (src may come from a
+# read-only plugin directory). Replaces a symlink, never writes into a
+# directory.
+# dest keeps its executable bit: init up to alpha.15 rc.2 set it on every .sh
+# file, and a change of mode is a change in the project's git that nobody
+# asked for. status compares content only, so a second run agrees.
 _cpf_mf_install() {
-    local src="$1" dest="$2" tmp="$2.cpf-tmp.$$"
+    local src="$1" dest="$2" tmp="$2.cpf-tmp.$$" exec_bit=0
     if [[ -d "$dest" ]]; then
         echo "cpf-managed-file.sh: $dest is a directory" >&2
         return 1
     fi
+    if [[ -x "$src" || ( -f "$dest" && ! -L "$dest" && -x "$dest" ) ]]; then exec_bit=1; fi
     mkdir -p "$(dirname "$dest")" || return 1
-    if cat "$src" >"$tmp" && { [[ ! -x "$src" ]] || chmod +x "$tmp"; } && mv -f "$tmp" "$dest"; then
+    if cat "$src" >"$tmp" && { [[ "$exec_bit" -eq 0 ]] || chmod +x "$tmp"; } && mv -f "$tmp" "$dest"; then
         return 0
     fi
     rm -f "$tmp"
@@ -221,7 +232,7 @@ cpf_mf_status() {
         echo merged
     elif _cpf_mf_is_kept "$new"; then
         echo kept
-    elif [[ -f "$MF_CACHE" ]] && cmp -s "$MF_CACHE" "$new"; then
+    elif [[ -f "$MF_CACHE" ]] && cmp -s "$MF_CACHE" "$new" && ! _cpf_mf_unmerged_baseline; then
         echo unchanged
     elif [[ -L "$MF_HOST" ]]; then
         echo symlink
@@ -238,14 +249,10 @@ _cpf_mf_unedited() {
     _cpf_mf_is_known_upstream "$1" "$MF_HOST"
 }
 
-# The user has seen <new> and kept the host file. Before alpha.15 only the
-# pending copy tells.
+# The user has seen <new> and kept the host file: only the record tells, which
+# belongs to the branch. A pending copy alone may come from another one.
 _cpf_mf_is_kept() {
-    if [[ -n "$MF_SEEN" ]]; then
-        [[ "$MF_SEEN" == "$(_cpf_mf_sha256 "$1")" ]]
-    else
-        [[ -f "$MF_PENDING" ]] && cmp -s "$MF_PENDING" "$1"
-    fi
+    [[ -n "$MF_SEEN" && "$MF_SEEN" == "$(_cpf_mf_sha256 "$1")" ]]
 }
 
 # Host and new version are in step: move the baseline, drop the reminders.
@@ -315,6 +322,9 @@ cpf_mf_accept() {
 cpf_mf_keep() {
     local project_dir="$1" rel="$2" new="$3"
     _cpf_mf_paths "$project_dir" "$rel"
+    # Not the version the file was made from, perhaps: with the record there,
+    # nothing would tell any more, and a later merge would lose its changes.
+    if _cpf_mf_unmerged_baseline; then rm -f "$MF_CACHE" || return 1; fi
     _cpf_mf_record_kept "$project_dir" "$rel" "$(_cpf_mf_sha256 "$new")" || return 1
     # An old version of a script or a YAML file can fail the linters of today.
     # Under a name they do not look for it stays out of their way.
@@ -465,19 +475,6 @@ cpf_mf_kept() {
             done
             out+="$(_cpf_mf_kept_line "$project_dir" "$rel" "$new")"$'\n'
         done <"$project_dir/$CPF_MF_KEPT"
-    fi
-    # Kept before alpha.15: only the pending copy tells.
-    if [[ -d "$project_dir/.cpf/pending" ]]; then
-        while IFS= read -r rel; do
-            rel="${rel#./}"
-            [[ "$rel" != .gitignore && -z "$(_cpf_mf_kept_sha "$project_dir" "$rel")" ]] || continue
-            for f in "$scaffold"/*/"$rel"; do
-                if [[ -f "$f" ]] && cmp -s "$f" "$project_dir/.cpf/pending/$rel"; then
-                    out+="$(_cpf_mf_kept_line "$project_dir" "$rel" "$f")"$'\n'
-                    break
-                fi
-            done
-        done < <(cd "$project_dir/.cpf/pending" && find . -type f)
     fi
     grep . <<<"$out" || echo "No cpf file waits for a merge."
 }

@@ -584,6 +584,60 @@ P="$WORK/fx/nouv"
 expect "GitHub: no uv.lock: neither step runs" "$(uv_look)" "version=0.14.0 "
 
 echo ""
+echo "=== GitLab, mise base: a mise config without what the job needs ==="
+yget "$GL_MISE" 'd.checks.before_script.flat().find((s) => s.includes("does not provide"))' >"$WORK/need.sh"
+expect "it runs right after the mise setup" \
+    "$(yget "$GL_MISE" 'd.checks.before_script.flat().findIndex((s) => s.includes("does not provide"))')" \
+    "$(yget "$GL_MISE" 'd[".cpf-mise"].before_script.length')"
+expect "the default base, which installs them, does not have it" \
+    "$(yget "$SCAFFOLD/gitlab/ci/gitlab/gitlab-ci-base.yml" 'd.checks.before_script.flat().filter((s) => s.includes("does not provide")).length')" 0
+mkdir -p "$WORK/need-git" "$WORK/need-tools" "$WORK/need/apps/a"
+ln -s "$(command -v git)" "$WORK/need-git/git"
+for t in node jq uv; do printf '#!/bin/sh\n' >"$WORK/need-tools/$t"; done
+chmod +x "$WORK"/need-tools/*
+git init -q "$WORK/need"
+# needs <label> <tools that are there> <what the message names, or ->
+needs() {
+    local t rc=0 out got
+    rm -rf "$WORK/need-bin"
+    cp -R "$WORK/need-git" "$WORK/need-bin"
+    for t in $2; do cp "$WORK/need-tools/$t" "$WORK/need-bin/"; done
+    out="$(cd "$WORK/need" && env -i PATH="$WORK/need-bin" "$BASH" -eo pipefail "$WORK/need.sh" 2>&1)" || rc=$?
+    got="$(sed -n "s/^cpf: the project's mise config does not provide: \\([a-z ]*\\)[.] Add each.*mise.toml.*/\\1/p" <<<"$out")"
+    [[ "$rc" -eq 0 && -z "$out" ]] && got=-
+    [[ "$rc" -eq 1 || "$got" == - ]] || got="rc $rc: $out"
+    expect "$1" "$got" "$3"
+}
+needs "node and jq are there" "node jq" -
+needs "no jq: the job fails and names the configuration" node jq
+needs "neither" "" "node jq"
+touch "$WORK/need/apps/a/uv.lock"
+git -C "$WORK/need" add -A
+needs "a uv.lock and no uv" "node jq" uv
+needs "a uv.lock and uv" "node jq uv" -
+
+echo ""
+echo "=== GitLab: results, and what a failure does to the summary ==="
+for f in "$SCAFFOLD"/gitlab/ci/gitlab/*.yml "$SCAFFOLD"/gitlab-current/ci/gitlab/*.yml; do
+    n="${f#"$SCAFFOLD"/}"
+    expect "$n: JSON and JUnit can be downloaded" "$(yget "$f" 'd.checks.artifacts.paths.join() + " " + d.checks.artifacts.when')" \
+        "cpf-verify-report.json,cpf-verify-junit.xml always"
+    # A summary that always runs would be green although a job that the
+    # project added to its needs: failed.
+    expect "$n: the summary runs on success only" "$(yget "$f" '[d.summary.when || "on_success", ...d.summary.rules.map((x) => x.when || "on_success")].filter((x) => x !== "on_success").length')" 0
+    # It would replace or join the project's own workflow:, and cancel
+    # interruptible jobs of the project on the default branch.
+    expect "$n: no workflow:" "$(yget "$f" 'typeof d.workflow')" undefined
+    if grep -qi 'require only' "$f"; then fail "$n: says that GitLab can require one job"; else pass "$n: does not say that GitLab can require one job"; fi
+done
+# shellcheck disable=SC2016  # Markdown
+if grep -q 'GitLab skips `summary`' <<<"$(tr '\n' ' ' <"$SCAFFOLD/gitlab/ci/gitlab/gitlab-ci-guide.md")"; then
+    pass "the guide says that summary is skipped after a failure"
+else
+    fail "the guide does not say that summary is skipped after a failure"
+fi
+
+echo ""
 echo "=== commit standards see every commit ==="
 # A branch of 25 commits whose first one is invalid, checked by the script
 # each template runs, in the clone the platform would make.

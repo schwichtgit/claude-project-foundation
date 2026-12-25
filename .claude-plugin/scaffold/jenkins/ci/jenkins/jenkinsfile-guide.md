@@ -175,5 +175,5 @@ the tag (without the `v` prefix) differs from the `version` in
 | -------------------- | ---------------------- | ----------------------------- | ---------------- |
 | Linters (policy)     | `checks`               | `checks`                      | Install, Lint    |
 | Commits and PR title | `commit-standards`     | `commit-standards`            | Commit Standards |
-| Merge gate           | `summary`              | `summary`                     | Build result     |
+| Merge gate           | `summary`              | Pipeline result               | Build result     |
 | Tag/manifest version | `release.yml`          | `release`                     | Release          |

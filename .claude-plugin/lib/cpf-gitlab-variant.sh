@@ -29,16 +29,24 @@
 #       print <source_file> (a host .gitlab-ci.yml, or the scaffold
 #       template) switched to the mise base: the include names
 #       gitlab-ci-base.mise.yml, and the jobs get a pinned jdxcode/mise
-#       `default: image:`. When the file sets a default image itself
-#       (`image:` or `default: image:`; GitLab rejects both together) it is
-#       kept, with a note on stderr. A file that cannot be switched safely
+#       `default: image:`: the one its jobs name already, so that a project
+#       has one mise version, or else cpf's. When the file sets a default
+#       image itself (`image:` or `default: image:`; GitLab rejects both
+#       together) it is kept, with a note on stderr unless it is a pinned
+#       mise image. A file that cannot be switched safely
 #       is refused: exit 1, the reason on stderr, nothing on stdout. Never
 #       writes a file.
 #   cpf-gitlab-variant.sh diff <host_file>
 #       the change host-ci would make to a host .gitlab-ci.yml, as a
-#       unified diff; refuses like host-ci
+#       unified diff; refuses like host-ci. A project's .gitlab-ci.yml that
+#       does not include a cpf base gets the change of
+#       `cpf-gitlab-host.sh diff <project_dir> mise`, include and all.
 #   cpf-gitlab-variant.sh switch <host_file>
 #       write that change to the file; a refused file is not touched
+#   cpf-gitlab-variant.sh tools <project_dir>
+#       does the project's mise config provide what the mise base needs?
+#       Nothing and exit 0 when it does; else the lines to add, on stdout,
+#       and exit 1. diff and switch print them on stderr. Reads files only.
 
 set -euo pipefail
 
@@ -57,8 +65,15 @@ MISE_BASE="ci/gitlab/gitlab-ci-base.mise.yml"
 # and curl, which the jobs need.
 MISE_IMAGE="jdxcode/mise:2026.12.11-debian@sha256:9ff8707494aa2a3d718488d7a61f6329a2d21d6aad9681d5a16b43ed719e190e"
 
+# For a mise config that lacks a tool the mise base needs. node and uv are
+# the versions of the default base; test-gitlab-variant.sh compares them.
+NODE_PIN=22.24.0
+JQ_PIN=1.8.2
+SHELLCHECK_PIN=0.12.0
+UV_PIN=0.14.0
+
 usage() {
-    echo "usage: cpf-gitlab-variant.sh detect|active <project_dir> | base|other <default|mise> | image | host-ci|diff|switch <file>" >&2
+    echo "usage: cpf-gitlab-variant.sh detect|active|tools <project_dir> | base|other <default|mise> | image | host-ci|diff|switch <file>" >&2
     exit 2
 }
 
@@ -118,6 +133,85 @@ base_of() {
     esac
 }
 
+# Do the project's mise configs, or its .tool-versions (which mise reads as
+# well), provide a tool? A declaration for some systems only (os = [...])
+# counts: cpf does not judge the list. Args: <project_dir> <name>...
+provides() {
+    local dir="$1" name
+    shift
+    for name in "$@"; do
+        cpf_mise_declares "$name" && return 0
+        grep -qsE "^[[:space:]]*${name}[[:space:]]+[^#[:space:]]" "$dir/.tool-versions" && return 0
+    done
+    return 1
+}
+
+# The node version of .nvmrc or .node-version, when it is an exact one.
+node_file_version() {
+    local f v
+    for f in "$1/.node-version" "$1/.nvmrc"; do
+        [[ -f "$f" ]] || continue
+        v="$(awk 'NF { sub(/\r$/, ""); print $1; exit }' "$f")"
+        v="${v#v}"
+        if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# mise reads .nvmrc and .node-version only when a setting says so.
+node_file_enabled() {
+    local cfg
+    [[ -f "$1/.nvmrc" || -f "$1/.node-version" ]] || return 1
+    while IFS= read -r cfg; do
+        [[ -n "$cfg" ]] || continue
+        grep -qE '^[^#]*idiomatic_version_file_enable_tools.*["'\'']node["'\'']' "$1/$cfg" && return 0
+    done <<<"$(cpf_mise_configs)"
+    return 1
+}
+
+tools() {
+    local dir="$1" locks lines="" names="" cfg table=""
+    # shellcheck disable=SC2034  # read by cpf-mise.sh
+    CPF_PROJECT_ROOT="$dir"
+    # shellcheck source=../scaffold/common/.cpf/runtime/lib/cpf-mise.sh
+    # shellcheck disable=SC1091
+    source "$CPF_GV_LIB_DIR/../scaffold/common/.cpf/runtime/lib/cpf-mise.sh"
+    locks="$(git -C "$dir" -c core.quotePath=false ls-files --cached --others --exclude-standard uv.lock '*/uv.lock' 2>/dev/null || true)"
+    if [[ -z "$locks" && -f "$dir/uv.lock" ]]; then locks=uv.lock; fi
+
+    add() {
+        names+="${names:+, }$1"
+        lines+="$1 = \"$2\""$'\n'
+    }
+    provides "$dir" node nodejs || node_file_enabled "$dir" \
+        || add node "$(node_file_version "$dir" || echo "$NODE_PIN")"
+    provides "$dir" jq || add jq "$JQ_PIN"
+    # The linter can also come from the project's uv environment as well.
+    provides "$dir" shellcheck shellcheck-py || grep -qsE '^name = "shellcheck-py"' "$dir/uv.lock" \
+        || add shellcheck "$SHELLCHECK_PIN"
+    if [[ -n "$locks" ]]; then provides "$dir" uv || add uv "$UV_PIN"; fi
+    [[ -n "$lines" ]] || return 0
+
+    cfg="$(cpf_mise_configs)"
+    cfg="${cfg%%$'\n'*}"
+    cfg="${cfg:-mise.toml}"
+    if grep -qsE '^[[:space:]]*\[[[:space:]]*tools[[:space:]]*\]' "$dir/$cfg"; then
+        table="below the [tools] line of $cfg"
+    else
+        table="at the end of $cfg"
+        lines="[tools]"$'\n'"$lines"
+    fi
+    echo "The mise config does not provide $names. The GitLab jobs of cpf take every tool from it (a copy on this machine does not count) and fail without it. Add $table:"
+    echo ""
+    printf '%s' "$lines"
+    echo ""
+    echo "Then run: mise install (and commit mise.lock, if the project has one)."
+    return 1
+}
+
 host_ci() {
     local src="$1" out rc=0 status note
     [[ -f "$src" ]] || {
@@ -136,6 +230,11 @@ host_ci() {
                 if (is_key(L[i], "include")) { ninc++; inc = i }
                 if (is_key(L[i], "default")) { ndef++; def = i }
                 if (is_key(L[i], "image")) image = i
+            }
+            own = job_mise_image()
+            if (own != "") {
+                img = own
+                note = "The one that a job of this file names already"
             }
             if (ninc == 0) refuse("it has no top-level include:")
             if (ninc > 1) refuse("it has more than one top-level include:")
@@ -196,6 +295,10 @@ host_ci() {
                 }
             }
 
+            if (status != "added") {
+                own = default_image()
+                if (is_mise_debian(own) && image_value(own) ~ /@sha256:/) status = "ok"
+            }
             print status
             for (i = 1; i <= n; i++) {
                 print L[i]
@@ -204,7 +307,7 @@ host_ci() {
                 if (!def && i == inc_end) {
                     print eol
                     print "# The mise base names no image: its jobs run in this image." eol
-                    print "# " note ", pinned by tag and digest." eol
+                    print "# " note (own == "" ? ", pinned by tag and digest." : ".") eol
                     print "default:" eol
                     print "  image: " img eol
                     if (i < n && L[i + 1] !~ /^[ \t\r]*$/) print eol
@@ -222,27 +325,57 @@ host_ci() {
     fi
     status="${out%%$'\n'*}"
     printf '%s\n' "${out#*$'\n'}"
-    if [[ "$status" != added ]]; then
+    if [[ "$status" != added && "$status" != ok ]]; then
         echo "cpf-gitlab-variant.sh: $src already sets $status; it must be a jdxcode/mise *-debian image, e.g. $MISE_IMAGE" >&2
     fi
+}
+
+# A project's .gitlab-ci.yml that includes no cpf base: the include has to
+# come with everything cpf-gitlab-host.sh looks at.
+without_include() {
+    [[ -f "$1" && "${1##*/}" == .gitlab-ci.yml ]] || return 1
+    ! grep -qE '(^|[^A-Za-z0-9_.-])ci/gitlab/gitlab-ci-base(\.mise)?\.yml' <<<"$(code "$1")"
+}
+host_helper() { # <diff|write> <host_file>
+    local dir=.
+    [[ "$2" != */* ]] || dir="${2%/*}/"
+    "${BASH:-bash}" "$CPF_GV_LIB_DIR/cpf-gitlab-host.sh" "$1" "$dir" mise
+}
+
+# What the mise config lacks, on stderr: the switch is made all the same.
+note_tools() {
+    local dir=.
+    [[ "${1##*/}" == .gitlab-ci.yml ]] || return 0
+    [[ "$1" != */* ]] || dir="${1%/*}/"
+    (tools "$dir") >&2 || true
 }
 
 # The new text first, then the file: a redirect into the file that host-ci
 # reads would empty it before it is read.
 switch_host() {
     local text
+    if without_include "$1"; then
+        host_helper write "$1"
+        return
+    fi
     text="$(host_ci "$1" && echo x)" || exit 1
     if [[ -L "$1" ]]; then
         echo "cpf-gitlab-variant.sh: $1 is a symlink; not written" >&2
         exit 1
     fi
     printf '%s' "${text%x}" >"$1"
+    note_tools "$1"
 }
 
 diff_host() {
     local text
+    if without_include "$1"; then
+        host_helper diff "$1"
+        return
+    fi
     text="$(host_ci "$1" && echo x)" || exit 1
     printf '%s' "${text%x}" | diff -u "$1" - || [[ $? -eq 1 ]]
+    note_tools "$1"
 }
 
 if [[ $# -eq 1 && "$1" == image ]]; then
@@ -251,11 +384,12 @@ if [[ $# -eq 1 && "$1" == image ]]; then
 fi
 [[ $# -eq 2 ]] || usage
 case "$1" in
-    detect | active) cpf_require_project_dir cpf-gitlab-variant.sh "$2" || exit 2 ;;
+    detect | active | tools) cpf_require_project_dir cpf-gitlab-variant.sh "$2" || exit 2 ;;
 esac
 case "$1" in
     detect) detect "$2" ;;
     active) active "$2" ;;
+    tools) tools "$(cd -P -- "$2" && pwd -P)" ;;
     base) base_of "$2" ;;
     other)
         case "$2" in

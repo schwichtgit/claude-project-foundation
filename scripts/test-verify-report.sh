@@ -149,13 +149,39 @@ if python3 -c '
 import sys, xml.dom.minidom as m
 d = m.parse(sys.argv[1])
 t = d.getElementsByTagName("system-out")[0].firstChild.data
-sys.exit(0 if t == "bad [31m <&>\" end" else 1)' "$WORK/hostile.xml" 2>/dev/null; then
-    pass "junit: characters XML forbids (U+FFFE, U+FFFF, controls) are dropped"
+sys.exit(0 if t == "bad  <&>\" end" else 1)' "$WORK/hostile.xml" 2>/dev/null; then
+    pass "junit: characters XML forbids (U+FFFE, U+FFFF, controls) and colour codes are dropped"
 else
     fail "junit: hostile detail gives invalid or changed XML"
 fi
 
+# Colours, a cursor move, a link (OSC 8) and a sequence cut off at the end:
+# nothing of them is left in any format, and the text around them is.
+jq -n '"\u001b" as $e | ($e + "[1;31mred" + $e + "[0m " + $e + "[2K" + $e + "]8;;http://x.invalid" + $e + "\\link" + $e + "]8;;\u0007 [1] a[0m " + $e + "(Bend" + $e + "[3") as $t |
+  {runtime_version: "0", boundary: "ci", verdict: "fail", failed: 1, warnings: 0, duration_ms: 10,
+   gates: [{id: "a", title: ("T " + $t), verdict: "fail", failed: 1, duration_ms: 1, files: 1, tool_source: $t, detail: $t}]}
+' >"$WORK/ansi.json"
+for f in github junit text; do
+    OUT="$(bash "$RUNTIME_SRC/report.sh" "$f" "$WORK/ansi.json")"
+    if grep -qF 'redlink' <<<"${OUT//red link/redlink}" && grep -qE 'a(\\)?\[0m end' <<<"$OUT" \
+        && ! grep -qE $'\033|31m|2K|8;;|\\(B' <<<"$OUT"; then
+        pass "$f: no terminal escape sequence, all of the text"
+    else
+        fail "$f: escape sequences: $(cat -v <<<"$OUT")"
+    fi
+done
+
 # --- renderers: a report that cannot be used ---
+# one_failure <file>: valid XML with one test case, which fails and says why.
+one_failure() {
+    python3 -c '
+import sys, xml.dom.minidom as m
+d = m.parse(sys.argv[1])
+s = d.getElementsByTagName("testsuite")[0]
+f = d.getElementsByTagName("failure")
+ok = (s.getAttribute("tests"), s.getAttribute("failures")) == ("1", "1") and len(d.getElementsByTagName("testcase")) == 1
+sys.exit(0 if ok and len(f) == 1 and sys.argv[2] in f[0].getAttribute("message") and sys.argv[2] in f[0].firstChild.data else 1)' "$1" "$2" 2>/dev/null
+}
 # report.sh runs under if: always(); a broken record must not fail the job.
 head -c 200 "$WORK/bad.json" >"$WORK/truncated.json"
 echo 'not json' >"$WORK/text.json"
@@ -175,19 +201,51 @@ for f in truncated text array partial badgate double blank dir; do
     fi
     RC=0
     bash "$RUNTIME_SRC/report.sh" junit "$WORK/$f.json" >"$WORK/$f.xml" 2>/dev/null || RC=$?
-    if [[ "$RC" -eq 0 ]] && python3 -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$WORK/$f.xml" 2>/dev/null; then
-        pass "junit: $f report gives valid empty XML and exit 0"
+    if [[ "$RC" -eq 0 ]] && one_failure "$WORK/$f.xml" "No usable report"; then
+        pass "junit: $f report gives one failing test case that says so, and exit 0"
     else
         fail "junit: $f report: rc $RC"
     fi
     RC=0
-    OUT="$(bash "$RUNTIME_SRC/report.sh" text "$WORK/$f.json" 2>&1)" || RC=$?
-    if [[ "$RC" -eq 0 ]] && grep -q 'no usable report' <<<"$OUT"; then
+    OUT="$(bash "$RUNTIME_SRC/report.sh" text "$WORK/$f.json" 2>/dev/null)" || RC=$?
+    if [[ "$RC" -eq 0 ]] && grep -q 'No usable report' <<<"$OUT"; then
         pass "text: $f report gives a notice and exit 0"
     else
         fail "text: $f report: rc $RC, $OUT"
     fi
 done
+# Without jq, and without a report: the reason is in the output of each format.
+mkdir -p "$WORK/nojq"
+for d in /bin /usr/bin; do
+    for t in "$d"/*; do
+        [[ "${t##*/}" == jq || -e "$WORK/nojq/${t##*/}" ]] || ln -s "$t" "$WORK/nojq/${t##*/}"
+    done
+done
+# unread <label> <PATH> <file> <text>
+unread() {
+    local label="$1" path="$2" file="$3" want="$4" f rc
+    for f in github text junit; do
+        rc=0
+        PATH="$path" "$BASH" "$RUNTIME_SRC/report.sh" "$f" "$file" >"$WORK/unread" 2>"$WORK/unread.err" || rc=$?
+        if [[ "$rc" -ne 0 ]] || ! grep -qF "$want" "$WORK/unread"; then
+            fail "$f: $label: rc $rc, $(head -4 "$WORK/unread")"
+        elif [[ "$f" == junit ]] && ! { one_failure "$WORK/unread" "$want" && grep -qF "$want" "$WORK/unread.err"; }; then
+            fail "junit: $label: not one failing test case, or nothing in the log: $(cat "$WORK/unread" "$WORK/unread.err")"
+        else
+            pass "$f: $label: says why, exit 0"
+        fi
+    done
+}
+unread "no jq" "$WORK/nojq" "$WORK/bad.json" "jq not found"
+unread "no report" "$PATH" "$WORK/none.json" "No report found"
+echo '[]' >"$WORK/a <b> & \"c\".json"
+RC=0
+bash "$RUNTIME_SRC/report.sh" junit "$WORK/a <b> & \"c\".json" >"$WORK/unread" 2>/dev/null || RC=$?
+if [[ "$RC" -eq 0 ]] && one_failure "$WORK/unread" 'a <b> & "c".json'; then
+    pass "junit: a file name with XML characters in the reason"
+else
+    fail "junit: a file name with XML characters: rc $RC, $(cat "$WORK/unread")"
+fi
 expect "an unknown format is a usage error, report or not" \
     "$(bash "$RUNTIME_SRC/report.sh" html "$WORK/none.json" >/dev/null 2>&1; echo $?)" 2
 

@@ -47,8 +47,8 @@ new_project() {
 }
 
 status_is() {
-    local label="$1" dir="$2" new="$3" want="$4" got
-    got="$(bash "$MF" status "$dir" "$REL" "$new")"
+    local label="$1" dir="$2" new="$3" want="$4" rel="${5:-$REL}" got
+    got="$(bash "$MF" status "$dir" "$rel" "$new")"
     if [[ "$got" == "$want" ]]; then
         pass "$label: status $want"
     else
@@ -253,15 +253,52 @@ sed 's/^f: 1/f: ours/' "$WORKDIR/b1.yml" >"$P/$REL"
 mkdir -p "$P/.cpf/pending/.github/workflows"
 cp "$NEW" "$P/.cpf/pending/$REL"
 cp "$NEW" "$P/.cpf/upstream-cache/$REL"
-status_is "kept with alpha.14" "$P" "$NEW" kept
-if grep -q "^kept: $REL" <<<"$(bash "$MF" kept "$P" "$SC")"; then pass "kept with alpha.14: listed"; else fail "kept with alpha.14: not listed"; fi
+# Nobody knows whether the project saw this version: it is asked, not passed
+# over, and the answer is recorded.
+status_is "kept with alpha.14" "$P" "$NEW" modified
+bash "$MF" keep "$P" "$REL" "$NEW" >/dev/null
+status_is "kept with alpha.14, asked and kept again" "$P" "$NEW" kept
+if grep -q "^kept: $REL" <<<"$(bash "$MF" kept "$P" "$SC")"; then pass "kept with alpha.14, asked and kept again: listed"; else fail "kept with alpha.14: not listed"; fi
 sed 's/^d: 1/d: 2/' "$NEW" >"$WORKDIR/b4.yml"
 RC=0
 bash "$MF" merge "$P" "$REL" "$WORKDIR/b4.yml" >"$WORKDIR/out" 2>&1 || RC=$?
-if [[ "$RC" -eq 3 ]] && grep -q 'no baseline' "$WORKDIR/out" && ! grep -q 'd: 2' "$P/$REL"; then
+if [[ "$RC" -eq 3 ]] && grep -q 'cannot be merged (unknown)' "$WORKDIR/out" && ! grep -q 'd: 2' "$P/$REL"; then
     pass "kept with alpha.14: no merge on a baseline that never was merged"
 else
     fail "kept with alpha.14: merge rc $RC: $(cat "$WORKDIR/out")"
+fi
+# .cpf/pending/ is git-ignored: after a branch switch the copy of the other
+# branch is still there, and its record is not.
+kept_project branches
+git init -q -b kept "$P"
+git -C "$P" add -A
+git -C "$P" commit -q -m "chore: kept here"
+git -C "$P" checkout -q -b other
+git -C "$P" rm -q --cached .cpf/kept-files.txt ".cpf/upstream-cache/$REL.base"
+rm -f "$P/.cpf/kept-files.txt" "$P/.cpf/upstream-cache/$REL.base"
+cp "$WORKDIR/b1.yml" "$P/.cpf/upstream-cache/$REL"
+git -C "$P" add -A
+git -C "$P" commit -q -m "chore: never asked here"
+status_is "a pending copy of another branch, no record" "$P" "$NEW" modified
+OUT="$(bash "$MF" kept "$P" "$SC")"
+if [[ "$OUT" == "No cpf file waits for a merge." ]]; then pass "a pending copy of another branch: not listed as kept"; else fail "a pending copy of another branch: $OUT"; fi
+git -C "$P" checkout -q kept
+status_is "back on the branch with the record" "$P" "$NEW" kept
+# The same, but the first upgrade offers a newer version, which is kept.
+P="$(new_project old-keep-newer)"
+bash "$MF" apply "$P" "$REL" "$WORKDIR/b1.yml" >/dev/null
+sed 's/^f: 1/f: ours/' "$WORKDIR/b1.yml" >"$P/$REL"
+mkdir -p "$P/.cpf/pending/.github/workflows"
+cp "$NEW" "$P/.cpf/pending/$REL"
+cp "$NEW" "$P/.cpf/upstream-cache/$REL"
+bash "$MF" keep "$P" "$REL" "$WORKDIR/b4.yml" >/dev/null
+status_is "kept with alpha.14, a newer one kept now" "$P" "$WORKDIR/b4.yml" kept
+RC=0
+bash "$MF" merge "$P" "$REL" "$WORKDIR/b4.yml" >"$WORKDIR/out" 2>&1 || RC=$?
+if [[ "$RC" -eq 3 ]] && grep -q 'no baseline' "$WORKDIR/out" && ! grep -q 'd: 2' "$P/$REL"; then
+    pass "kept with alpha.14, a newer one kept now: no merge that loses the changes of the first"
+else
+    fail "kept with alpha.14, a newer one kept now: merge rc $RC: $(tr '\n' ' ' <"$P/$REL")"
 fi
 P="$(new_project record-link)"
 bash "$MF" apply "$P" "$REL" "$WORKDIR/b1.yml" >/dev/null
@@ -466,6 +503,30 @@ if [[ -x "$P/.cpf/scripts/hooks/pre-commit" ]] && grep -q 'restored the executab
 else
     fail "a current file stays without its executable bit: $OUT"
 fi
+# A library that ships without the bit, in a project where it has one (init
+# set it on every .sh file): no command changes it, and a second run is quiet.
+LIBREL=.cpf/runtime/lib/cpf-tools.sh
+printf 'echo 1\necho a\necho b\necho c\n' >"$WORKDIR/lib1"
+sed 's/echo 1/echo 2/' "$WORKDIR/lib1" >"$WORKDIR/lib2"
+for cmd in apply accept merge; do
+    P="$(new_project "modes-$cmd")"
+    bash "$MF" apply "$P" "$LIBREL" "$WORKDIR/lib1" >/dev/null
+    if [[ ! -x "$P/$LIBREL" ]]; then pass "$cmd: a new library is not executable"; else fail "$cmd: a new library is executable"; fi
+    chmod +x "$P/$LIBREL"
+    [[ "$cmd" == apply ]] || echo "echo ours" >>"$P/$LIBREL"
+    bash "$MF" "$cmd" "$P" "$LIBREL" "$WORKDIR/lib2" >/dev/null
+    first="$([[ -x "$P/$LIBREL" ]] && echo x)$(grep -c 'echo 2' "$P/$LIBREL")"
+    want=current
+    [[ "$cmd" != merge ]] || want=unchanged
+    status_is "$cmd: after the new version" "$P" "$WORKDIR/lib2" "$want" "$LIBREL"
+    bash "$MF" apply "$P" "$LIBREL" "$WORKDIR/lib2" >/dev/null
+    if [[ "$first" == x1 && -x "$P/$LIBREL" ]]; then
+        pass "$cmd: a file that is executable in the project stays so, also in a second run"
+    else
+        fail "$cmd: executable bit and content after the first run: $first"
+    fi
+done
+P="$(new_project modes-private)"
 # A plugin directory can be read-only or private; the project's copy is not.
 cp "$WORKDIR/v1.yml" "$WORKDIR/private.yml"
 chmod 0400 "$WORKDIR/private.yml"

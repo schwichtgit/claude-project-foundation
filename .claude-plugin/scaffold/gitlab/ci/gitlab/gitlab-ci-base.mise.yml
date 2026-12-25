@@ -3,8 +3,10 @@
 # (mise variant)
 # ---------------------------------------------------------------------------
 # Stages: lint -> test -> release
-# The `summary` job in the test stage is the single merge-gate check.
-# Require only `summary` in your protected-branch pipeline-success rules.
+# The `summary` job in the test stage runs when every cpf job has passed. If
+# one fails, GitLab skips `summary` and the pipeline fails. The merge gate is
+# the pipeline: GitLab cannot require a single job. Switch on "Pipelines must
+# succeed" (ci/gitlab/gitlab-ci-guide.md, Merge Request Settings).
 #
 # cpf projects this file instead of ci/gitlab/gitlab-ci-base.yml when the
 # project has a mise config (mise.toml or another name). Every tool comes from the
@@ -46,10 +48,26 @@ checks:
   stage: lint
   # On the default branch, checks that have started run to the end. In MRs
   # a newer pipeline may cancel them (auto-cancel redundant pipelines), at
-  # the current level only: rules:interruptible needs GitLab 16.10.
+  # the current level only: rules:interruptible needs GitLab 16.10. GitLab
+  # does so only while no job that is not interruptible has started, a job
+  # of the host file included.
   interruptible: false
   before_script:
     - *cpf_mise_setup
+    # What this job itself needs; the image has none of it. The runtime
+    # reports a linter that is missing.
+    - |
+      missing=""
+      for t in node jq; do
+        command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+      done
+      if [ -n "$(git -c core.quotePath=false ls-files uv.lock '*/uv.lock')" ] && ! command -v uv >/dev/null 2>&1; then
+        missing="$missing uv"
+      fi
+      if [ -n "$missing" ]; then
+        echo "cpf: the project's mise config does not provide:$missing. Add each with an exact version to [tools] in mise.toml (or the config the project has), run mise install, and commit. /cpf:specforge doctor prints the lines." >&2
+        exit 1
+      fi
     # Node linters come from the project's lockfile, installed with its own
     # package manager: npm, pnpm, yarn, or bun, at the version package.json
     # declares ("packageManager"), without lifecycle scripts. The lockfile
@@ -172,6 +190,7 @@ checks:
     expire_in: 30 days
     paths:
       - cpf-verify-report.json
+      - cpf-verify-junit.xml
     reports:
       junit: cpf-verify-junit.xml
   rules:
@@ -244,9 +263,10 @@ commit-standards:
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# Summary -- single merge-gate check
+# Summary -- the last job of a passing pipeline
 # ---------------------------------------------------------------------------
-# Require ONLY this job in protected-branch pipeline-success rules.
+# Skipped, not failed, when a job in its needs: fails. Do not make it run
+# always: it would be green although one of them failed.
 # ---------------------------------------------------------------------------
 summary:
   stage: test
@@ -304,6 +324,10 @@ release:
       if [ ! -f .claude-plugin/plugin.json ]; then
         echo "No plugin manifest: tag version check skipped."
         exit 0
+      fi
+      if ! command -v jq >/dev/null 2>&1; then
+        echo "cpf: the project's mise config does not provide jq. Add it with an exact version to [tools] in mise.toml." >&2
+        exit 1
       fi
       PLUGIN_VERSION=$(jq -r '.version' .claude-plugin/plugin.json)
       echo "Tag version:    $TAG_VERSION"

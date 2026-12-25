@@ -177,6 +177,7 @@ while IFS= read -r line; do
             git -C "$H" remote add old git@git14.example.invalid:g/p.git
             ;;
         *cpf-taskfile-detect.sh*) want="1" ;;
+        *'cpf-gitlab-variant.sh" tools '*) want="1" ;; # no mise config: every tool is missing
         *doctor.sh*) seed; want="0 1" ;; # 1: a required tool is missing here
         *) seed ;;
     esac
