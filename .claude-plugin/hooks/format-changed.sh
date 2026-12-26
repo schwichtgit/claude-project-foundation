@@ -31,6 +31,14 @@ SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/_runtime.sh"
 
+# The changed-file list and the paths formatted must come from the same
+# checkout. In a git worktree the session's shell can sit in a different
+# checkout than CLAUDE_PROJECT_DIR; mixing the two rewrites files in a
+# checkout the session never touched.
+PROJECT_ROOT="$(cpf_hook_project_root "$PWD" session)"
+# verify-quality.sh tells the user.
+cpf_hook_set_up "$PROJECT_ROOT" || exit 0
+
 INPUT_FILE="$(mktemp)" || exit 0
 trap 'rm -f "$INPUT_FILE"' EXIT
 cat >"$INPUT_FILE" 2>/dev/null || true
@@ -47,11 +55,6 @@ fi
 CPF_HOOK_LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 
-# The changed-file list and the paths formatted must come from the same
-# checkout. In a git worktree the session's shell can sit in a different
-# checkout than CLAUDE_PROJECT_DIR; mixing the two rewrites files in a
-# checkout the session never touched.
-PROJECT_ROOT="$(cpf_hook_project_root "$PWD" session)"
 export CLAUDE_PROJECT_DIR="$PROJECT_ROOT"
 
 # ADR-006 fallback decisions.

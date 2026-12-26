@@ -15,6 +15,7 @@
 #                                    when the project's runtime lacks it
 #   cpf_working_tool <jq|python3>    prints the first copy on PATH that runs
 #   cpf_hook_fields <file> <field>   prints a field of the hook's JSON input
+#   cpf_hook_set_up <project_root>   is this a project cpf was set up in?
 
 _CPF_HOOK_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 CPF_BUNDLED_RUNTIME="$_CPF_HOOK_DIR/../scaffold/common/.cpf/runtime"
@@ -36,8 +37,22 @@ cpf_hook_project_root() {
         source "$CPF_BUNDLED_RUNTIME/lib/cpf-tools.sh" 2>/dev/null \
             && declare -F cpf_find_project >/dev/null \
             && cpf_find_project "${1:-$PWD}" "${2:-}"
-    ) || printf '%s\n' "${CLAUDE_PROJECT_DIR:-${1:-$PWD}}"
+    ) || {
+        local dir="${CLAUDE_PROJECT_DIR:-${1:-$PWD}}" up
+        up="$dir"
+        while [[ -n "$up" && ! -d "$up/.cpf" ]]; do
+            [[ "$up" == */* ]] || up=""
+            up="${up%/*}"
+        done
+        printf '%s\n' "${up:-$dir}"
+    }
 }
+
+# The plugin is loaded in every project of its user. What runs at the end of a
+# turn, and the installs at the start of a session, are for the projects cpf was
+# set up in: those with a .cpf/. The guards (validate-bash, protect-files) work
+# everywhere.
+cpf_hook_set_up() { [[ -d "$1/.cpf" ]]; }
 
 cpf_runtime_dir() {
     local project_root="$1"

@@ -170,7 +170,7 @@ fi
 
 # --- testing_step 7: skip + subsequent hook emits INFRA-019 deprecation ---
 echo ""
-echo "=== skip + verify-quality deprecation notice ==="
+echo "=== skip: no .cpf/, so Stop checks nothing and says so ==="
 
 FIX_SKIP="$(make_fixture skip-answer)"
 CPF_MIGRATE_ANSWER=skip run_migrate "$FIX_SKIP" >/dev/null 2>&1
@@ -184,10 +184,10 @@ HOOK_OUT="$(printf '{"stop_hook_active":false}' \
     | env -u CLAUDE_PROJECT_DIR \
         CLAUDE_PROJECT_DIR="$FIX_SKIP" \
         bash "$VERIFY_HOOK" 2>&1 || true)"
-if grep -qF 'falling back to legacy walk' <<<"$HOOK_OUT"; then
-    pass "verify-quality emits INFRA-019 deprecation notice"
+if grep -qF 'has no .cpf/' <<<"$HOOK_OUT" && ! grep -qF 'Quality Gate' <<<"$HOOK_OUT"; then
+    pass "verify-quality checks nothing without .cpf/, and says so"
 else
-    fail "verify-quality did not emit deprecation notice: $HOOK_OUT"
+    fail "verify-quality without .cpf/: $HOOK_OUT"
 fi
 
 # --- no answer without a TTY: ask, exit 4, do not mark applied ---

@@ -875,8 +875,8 @@ fi
 rc=0
 out="$(cd "$H4" && printf '{"stop_hook_active":false}' \
     | CLAUDE_PROJECT_DIR="$H4" bash "$CPF/hooks/verify-quality.sh" 2>&1)" || rc=$?
-if [[ "$rc" -eq 0 ]] && grep -q 'Quality Gate (agent)' <<<"$out"; then
-    pass "s4: plugin Stop hook runs the bundled runtime and passes"
+if [[ "$rc" -eq 0 ]] && grep -q 'has no .cpf/' <<<"$out" && ! grep -q 'Quality Gate' <<<"$out"; then
+    pass "s4: the plugin's Stop hook checks nothing, and says so"
 else
     fail "s4: Stop hook on a plugin-only project (rc=$rc)"
     printf '%s\n' "$out" | tail -8 | indent

@@ -406,7 +406,7 @@ fi
 echo ""
 echo "=== bonus: ADR-006 fallback uses the default, fail ==="
 FIX="$WORKDIR/fix-fallback"
-mkdir -p "$FIX/svc-bare"
+mkdir -p "$FIX/svc-bare" "$FIX/.cpf"
 printf '[project]\nname="bare"\ndependencies=["pytest"]\n' >"$FIX/svc-bare/pyproject.toml"
 # Deliberately NO .cpf/policy.json -> ADR-006 fallback path.
 CPF_TEST_UV_PRESENT=0 run_hook "$FIX"

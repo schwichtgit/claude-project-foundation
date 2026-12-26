@@ -742,6 +742,58 @@ echo ""
 echo "=== verify-quality.sh ==="
 check "stop_hook_active true"         0 bash -c "echo '{\"stop_hook_active\": true}' | bash $HOOKS/verify-quality.sh"
 
+# A project cpf was not set up in: nothing at the end of a turn, and no
+# installs at the start of a session.
+NS="$(mktemp -d)"
+HOOKS_ABS="$(cd -P "$HOOKS" && pwd -P)"
+git init -q "$NS/p"
+git -C "$NS/p" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m "chore: x"
+mkdir "$NS/tmp"
+printf '#!/bin/bash\ncd /x\nrm y\n' >"$NS/p/bad.sh"
+printf '{"name": "p", "dependencies": {}}\n' >"$NS/p/package.json"
+printf '{"lockfileVersion": 3, "packages": {"": {}}}\n' >"$NS/p/package-lock.json"
+git -C "$NS/p" add -A
+stop_in() { # <hook> <json>
+    RC=0
+    OUT="$(cd "$NS/p" && TMPDIR="$NS/tmp" CLAUDE_PROJECT_DIR="$NS/p" bash "$HOOKS_ABS/$1" <<<"$2" 2>/dev/null)" || RC=$?
+}
+stop_in verify-quality.sh '{"session_id":"s-1","stop_hook_active":false}'
+check "no .cpf/: Stop passes" 0 test "$RC" -eq 0
+check "and shows the user one message" 0 grep -qx '{"systemMessage": "cpf: this project has no .cpf/.*specforge init"}' <<<"$OUT"
+stop_in verify-quality.sh '{"session_id":"s-1","stop_hook_active":false}'
+check "once per session" 0 test "$RC:$OUT" = "0:"
+stop_in verify-quality.sh '{"session_id":"s-2","stop_hook_active":true}'
+check "not after a block of another hook" 0 test "$RC:$OUT" = "0:"
+printf 'x\n' >"$NS/p/.specforge-version"
+stop_in verify-quality.sh '{"session_id":"s-3"}'
+check "a project of an old cpf: upgrade" 0 grep -q 'specforge upgrade' <<<"$OUT"
+stop_in format-changed.sh '{"session_id":"s-1"}'
+check "format-changed says and does nothing" 0 test "$RC:$OUT" = "0:"
+stop_in toolchain-session.sh "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$NS/p\"}"
+check "the start of a session installs nothing" 0 test "$RC:$OUT:$(ls -d "$NS/p/node_modules" 2>/dev/null)" = "0::"
+mkdir "$NS/p/.cpf"
+stop_in verify-quality.sh '{"session_id":"s-4","stop_hook_active":true}'
+check "with .cpf/: a stop that is let through after a block says it was not checked" 0 grep -q 'systemMessage.*this stop was not checked' <<<"$OUT"
+check "and passes" 0 test "$RC" -eq 0
+# A plugin with files missing must not pass for a project without cpf.
+mkdir -p "$NS/plugin/hooks" "$NS/p/sub"
+cp "$HOOKS_ABS/verify-quality.sh" "$NS/plugin/hooks/"
+broken_in() { # <directory>
+    RC=0
+    OUT="$(cd "$1" && env -u CLAUDE_PROJECT_DIR bash "$NS/plugin/hooks/verify-quality.sh" <<<"${2:-{\}}" 2>&1)" || RC=$?
+}
+broken_in "$NS/p"
+check "no _runtime.sh: Stop blocks and says reinstall" 0 test "$RC:$(grep -c 'reinstall the cpf plugin' <<<"$OUT")" = 2:1
+broken_in "$NS/p" '{"stop_hook_active":true}'
+check "but only once" 0 test "$RC" -eq 0
+cp "$HOOKS_ABS/_runtime.sh" "$NS/plugin/hooks/"
+broken_in "$NS/p/sub"
+check "no bundled runtime, from a subdirectory: the same" 0 test "$RC:$(grep -c 'reinstall the cpf plugin' <<<"$OUT")" = 2:1
+rm -rf "$NS/p/.cpf"
+NS_OUT="$(cd "$NS/p" && TMPDIR="$NS/none" CLAUDE_PROJECT_DIR="$NS/p" bash "$HOOKS_ABS/verify-quality.sh" <<<'{"session_id":"s-9"}' 2>/dev/null)"
+check "a TMPDIR that is not there: the message all the same" 0 grep -q 'has no .cpf/' <<<"$NS_OUT"
+rm -rf "$NS"
+
 # --- Summary ---
 echo ""
 echo "$PASS of $TOTAL tests passed."

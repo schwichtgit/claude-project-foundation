@@ -317,7 +317,7 @@ fi
 echo ""
 echo "=== ADR-006: missing policy falls back to legacy walk ==="
 FIX="$WORKDIR/no-policy"
-mkdir -p "$FIX/svc-py"
+mkdir -p "$FIX/svc-py" "$FIX/.cpf"
 printf '[project]\nname = "stub"\n' >"$FIX/svc-py/pyproject.toml"
 # Deliberately NO .cpf/policy.json. CPF_POLICY_FILE points at a missing file.
 run_hook "$FIX"

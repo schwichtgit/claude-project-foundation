@@ -107,6 +107,8 @@ PROJECT_ROOT="$(cpf_find_project "$CWD" session)"
 if [[ "$(top_of "$PROJECT_ROOT")" != "$CPF_TR_TOP" ]]; then
     cpf_trigger_checkout "$PROJECT_ROOT" || exit 0
 fi
+# Not a project cpf was set up in: nothing here needs its tools.
+[[ -d "$PROJECT_ROOT/.cpf" ]] || exit 0
 cpf_project_suffix "$PROJECT_ROOT"
 RECORD=""
 if [[ -f "$PROJECT_ROOT/.cpf/runtime/verify.sh" ]]; then
