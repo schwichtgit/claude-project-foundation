@@ -880,24 +880,41 @@ with_python status
 expect "another Python in the mise config, installed already: stale" "$RC" 1
 with_python ensure
 expect "and the sync takes it" "$(cat "$R/.venv/pyvenv.cfg")" "home = $PY/3.2/bin/python"
-# Without uv there is no verdict, and none that stays.
-echo "home = uv-own" >"$R/.venv/pyvenv.cfg"
-rm -f "$STAMP"
-mv "$PY/bin/uv" "$PY/uv.off"
-(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || true
-expect "without uv no stamp is written" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
-mv "$PY/uv.off" "$PY/bin/uv"
-mv "$PY/bin/mise" "$PY/mise.off"
-(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || true
-expect "nor without mise" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
-(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1) || true
-expect "not by a sync either" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
-RC=0
-(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || RC=$?
-expect "which does not leave the checkout stale" "$RC" 0
-mv "$PY/mise.off" "$PY/bin/mise"
-with_python status
-expect "and with uv the wrong Python is found" "$RC" 1
+# Without an answer from uv or mise the checkout is current, the stamp says that
+# the question is open, and the answer counts as soon as there is one.
+unknown() { grep -c '"python": "unknown"' "$STAMP" 2>/dev/null || true; }
+without() { # <uv|mise> <pins.sh arguments...>
+    mv "$PY/bin/$1" "$PY/$1.off"
+    RC=0
+    OUT="$(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh "$2" 2>&1)" || RC=$?
+    mv "$PY/$1.off" "$PY/bin/$1"
+}
+for t in uv mise; do
+    echo "home = uv-own" >"$R/.venv/pyvenv.cfg"
+    rm -f "$STAMP"
+    without "$t" status
+    expect "without $t: current, the Python unknown" "$RC $(unknown)" "0 1"
+    with_python status
+    expect "and with $t again the wrong Python is found" "$RC" 1
+done
+without mise ensure
+expect "a sync without mise: the same" "$RC $(unknown)" "0 1"
+# An older uv has no --check: only file times, and an edit that leaves nothing
+# to do keeps .venv older.
+cp "$PY/bin/uv" "$PY/uv.new"
+# shellcheck disable=SC2016  # the text of a script
+awk 'NR == 2 { print "case \" $* \" in *\" --check \"*) echo \"error: unexpected argument --check found\" >&2; exit 2 ;; esac" } { print }' \
+    "$PY/uv.new" | sed 's/^mkdir -p .venv \&\& echo.*/[ -d .venv ] || { mkdir -p .venv \&\& echo "home = $want" >.venv\/pyvenv.cfg; }/' >"$PY/bin/uv"
+touch -t 202001010000 "$R/.venv/pyvenv.cfg"
+printf '# a comment\n' >>"$R/pyproject.toml"
+without mise ensure
+for i in 1 2; do
+    without mise status
+    expect "an older uv, without mise: a sync is enough ($i)" "$RC" 0
+done
+mv "$PY/uv.new" "$PY/bin/uv"
+with_python ensure
+expect "with an answer nothing stays open" "$RC $(unknown) $(cat "$R/.venv/pyvenv.cfg")" "0 0 home = $PY/3.2/bin/python"
 # requires-python or .python-version rules it out: uv chooses, and the
 # checkout does not stay stale for good.
 REFUSES="$PY/3.2/bin/python"

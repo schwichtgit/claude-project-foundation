@@ -67,6 +67,8 @@
 #    "written_at": "<UTC>", "adopted": false, "commit": "<HEAD>",
 #    "steps": ["npm", ...], "entries": ["npm|src:package-lock.json=<hash>",
 #    "npm|mark:node_modules/.package-lock.json=<hash>", "steps=npm", ...]}
+# and "python": "unknown" when mise or uv gave no answer about the Python of the
+# mise config: the uv environments are then checked again until they do.
 # status: the cheap key (one `git hash-object` over the inputs and markers,
 # a bash compare; no jq, no tool) equal to the stamp's means current. When
 # a step's entries differ, an accurate check of that step decides:
@@ -829,20 +831,17 @@ _cpf_tc_mise_missing() {
 cpf_toolchain_write_stamp() {
     local adopted="${1:-false}" stamp version
     stamp="$(cpf_toolchain_stamp_file)"
-    if [[ "$_CPF_TC_UNSURE" -eq 1 ]]; then
-        rm -f "$stamp"
-        return 0
-    fi
     version="$(cat "$CPF_RUNTIME_DIR/VERSION" 2>/dev/null || echo unknown)"
     # The entries by stdin: an argument has a size limit.
     jq -Rs --arg version "$version" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
         --argjson adopted "$adopted" --arg commit "$(git -C "$CPF_TC_ROOT" rev-parse -q --verify HEAD 2>/dev/null || true)" \
-        --arg steps "${CPF_TC_STEPS[*]:-}" \
+        --arg steps "${CPF_TC_STEPS[*]:-}" --argjson unsure "$_CPF_TC_UNSURE" \
         '(split("\n") | map(select(length > 0))) as $entries
         | {schema: 2, key: ($entries | join("|")), runtime_version: $version, written_at: $at, adopted: $adopted,
           commit: $commit,
           steps: ($steps | split(" ") | map(select(length > 0))),
-          entries: $entries}' \
+          entries: $entries}
+          + (if $unsure == 1 then {python: "unknown"} else {} end)' \
         <<<"$CPF_TC_ENTRIES" >"$stamp.tmp" 2>/dev/null && mv -f "$stamp.tmp" "$stamp"
 }
 
@@ -1010,7 +1009,7 @@ _cpf_tc_uv_env() {
 # and groups cpf does not know about are not a reason to call the
 # environment stale (--inexact), and never removed by the sync.
 # Without an answer about the Python of the mise config (CPF_UV_PYTHON_UNSURE)
-# there is no verdict that a stamp may keep: _CPF_TC_UNSURE.
+# a stamp says that the question is open: _CPF_TC_UNSURE.
 _CPF_TC_UNSURE=0
 _cpf_tc_uv_installed() { # <dir>
     local at="$CPF_TC_ROOT/$1" v="$CPF_TC_ROOT/$1/.venv/pyvenv.cfg" out rc=0
@@ -1046,6 +1045,7 @@ CPF_TC_UV_STALE=""
 _cpf_tc_uv_all_installed() { # <names>
     local dir f check=() names=$'\n'"$1"$'\n'
     CPF_TC_UV_STALE=""
+    _CPF_TC_UNSURE=0
     for dir in "${CPF_TC_UV_DIRS[@]}"; do
         if [[ "$1" != "*" ]]; then
             f="$dir/.venv/pyvenv.cfg"
@@ -1339,6 +1339,18 @@ cpf_toolchain_status() {
                     return 1
                 fi
             fi
+            # Only an answer that is new counts. Without one the stamp holds: it
+            # is the proof that this was synced.
+            if [[ "$text" == *'"python": "unknown"'* && " ${CPF_TC_STEPS[*]} " == *" uv "* ]] \
+                && command -v mise >/dev/null 2>&1; then
+                if ! _cpf_tc_uv_all_installed "*" && [[ "$_CPF_TC_UNSURE" -eq 0 ]]; then
+                    CPF_TC_REASON="uv not installed as pinned"
+                    CPF_TC_STALE_STEPS="uv"
+                    return 1
+                elif [[ "$_CPF_TC_UNSURE" -eq 0 ]]; then
+                    cpf_toolchain_write_stamp "$([[ "$text" == *'"adopted": true'* ]] && echo true || echo false)" || true
+                fi
+            fi
             return 0
         fi
         old="$(jq -r 'if .schema == 2 then .entries[]? else empty end' "$stamp" 2>/dev/null)" || old=""
@@ -1366,6 +1378,7 @@ cpf_toolchain_status() {
         # Another mise config can mean another Python, and up to
         # 0.1.0-alpha.15.rc.3 a stamp did not say that it was the right one.
         [[ "$has_mise" -eq 0 || $'\n'"$old"$'\n' == *$'\n'"runtime=$(cpf_toolchain_runtime_version)"$'\n'* ]] || uv_all=1
+        [[ "$text" != *'"python": "unknown"'* ]] || uv_all=1
         if [[ "$uv_all" -eq 1 && " ${CPF_TC_STEPS[*]} " == *" uv "* && " $changed_steps " != *" uv "* ]]; then
             changed_steps+="uv "
         fi

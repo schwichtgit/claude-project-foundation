@@ -422,6 +422,7 @@ _cpf_tc_sync() {
     # not about what an editor or a branch switch makes of it meanwhile.
     _cpf_tc_reread || return 1
     before="$CPF_TC_PINS"
+    _CPF_TC_UNSURE=0
     _cpf_tc_no_shims
     export CLAUDE_PROJECT_DIR="$CPF_TC_ROOT"
     # A mise config without mise: the one warning, and no mise step.
