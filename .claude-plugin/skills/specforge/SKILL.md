@@ -1288,7 +1288,9 @@ host).
    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-gitlab-host.sh" image-write "${CLAUDE_PROJECT_DIR}"
    ```
 
-   On no, or after exit 1, name those jobs in the summary.
+   On no, or after exit 1, name those jobs in the summary. It exits 1, too,
+   when jobs take settings from another file or in a way that cpf does not
+   follow, so that it cannot tell whether they have an image: relay that line.
 
 10. **Review tier:** For each file in the "review" list, handle upgrade
     review. The `Jenkinsfile` entry has a dedicated flow (step 10a);

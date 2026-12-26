@@ -75,6 +75,8 @@ bash scripts/gen-known-upstream.sh   # after changing a managed scaffold file
   - UserPromptSubmit: `check-upgrade`.
 - `verify-quality` and `validate-pr` run the project's
   `.cpf/runtime/` (the bundled copy if the project has none).
+- Without a `.cpf/` in the project, the Stop and toolchain hooks do
+  nothing but show one message per session. The guards always run.
 
 ## Standards
 

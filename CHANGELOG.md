@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     SubagentStart hooks), in the background inside Claude Code. A branch
     switch, pull or rebase that changes the pins is reported;
     `toolchain.sync_on_switch` makes it sync.
+  - When the mise config pins Python, `.venv` is made with that Python, and
+    one made with another is stale and replaced. uv would prefer a Python of
+    its own. If `requires-python` or `.python-version` rules the pinned one
+    out, uv chooses. cpf does not apply the `[env]` section of a mise config.
   - Every uv project of the repository belongs to it, not only one at the
     root, each with its own extras and groups. Left out are dependencies,
     fixtures, ignored directories, projects below another cpf project, and
@@ -201,6 +205,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitLab with mise: init, upgrade and doctor check that the mise config
   provides node, jq, shellcheck and uv, and print the lines to add. The job
   names the config when one is missing. A project gets one mise image pin.
+- GitLab: before upgrade offers a default image for the project's own jobs, it
+  follows their `extends:` and anchors, and it never offers one on the mise
+  base.
 - GitLab: checks that have started on the default branch are not
   cancelled. The cpf jobs ignore the host's
   default `before_script` and `after_script`, and in the default base its
@@ -219,7 +226,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only where the project has a config for it.
 - Commit rules reject `Claude's`, `**Claude**` and "Generated with ..."
   lines, stars and flag emoji; a plain check mark is allowed. New PR titles
-  may have 65 characters, which leaves room for "(#N)".
+  on GitHub may have 65 characters, which leaves room for "(#N)". GitLab adds
+  no number: merge request titles may have 72.
+- In a project without a `.cpf/` directory the plugin checks, formats and
+  installs nothing any more at the end of a turn or the start of a session;
+  one message per session says so. Before, it linted the whole repository,
+  also one with another quality gate. Run `/cpf:specforge init` to get the
+  checks, or `upgrade` in a project set up before alpha.12. The guards
+  against dangerous commands and edits of sensitive files work everywhere.
+- After a Stop hook has blocked, the next stop is let through unchecked, as
+  before; a message now says so.
 - `cpf-policy.sh validate` rejects unknown top-level keys and wrong types,
   and accepts `test_failures`.
 - On main, commits with only deletions or renames are blocked too.
@@ -465,9 +481,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (which now runs the tests, not only compiles them), `npm test`, and
   pytest. A project can opt out with
   `"hooks": {"verify-quality": {"test_failures": "warn"}}` in
-  `.cpf/policy.json`, which counts a failing test run as a warning. A
-  project without `.cpf/` opts out with a `.cpf/policy.json` holding
-  only that key. Missing tests still follow `on_missing_tests`; lint and
+  `.cpf/policy.json`, which counts a failing test run as a warning.
+  Missing tests still follow `on_missing_tests`; lint and
   type checks are not affected.
 - A Go module with no packages (a `go.mod` that only pins tools) is
   skipped instead of failing `go vet ./...` with "matched no packages".

@@ -90,14 +90,20 @@ What runs:
 Other hooks block destructive shell commands and edits to sensitive
 files, format files on save, and point out a pending upgrade.
 
+Without a `.cpf/` directory cpf checks nothing at the end of a turn, and a
+message says so. The guards against dangerous commands and edits of
+sensitive files work there too, and files are formatted on save. After Stop
+has blocked once, Claude Code's next stop goes through unchecked, which a
+message says too.
+
 ### Toolchain
 
 Checks use the tool versions the project pins:
 
 - **Pins:** the npm, pnpm, yarn or bun lockfile, every `uv.lock` in the
   repository, `.tool-versions`, and the mise config if there is one. A tool
-  declared in the mise config always runs as the mise copy; without a mise
-  config, cpf never calls mise.
+  declared in the mise config always runs as the mise copy, and `.venv` is
+  made with its Python; without a mise config, cpf never calls mise.
 - **Missing or outdated tools fail.** A linter that has files to check but
   is not installed fails at every boundary. So do installed tools that no
   longer match the pins, at Stop and commit. The message names the fix.
