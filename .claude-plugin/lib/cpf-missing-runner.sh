@@ -195,8 +195,10 @@ RECOMMENDED=fail
 
 # Nor where the project keeps a CI file from before alpha.15, which does not
 # install what a uv.lock pins.
-if [[ "$RECOMMENDED" == fail ]] \
-    && git -C "$DIR" grep -qE '^name = "(ruff|black)"' -- uv.lock '*/uv.lock' 2>/dev/null; then
+# Without the locks of fixtures and dependencies (cpf_foreign_dir).
+if [[ "$RECOMMENDED" == fail && -n "$(git -C "$DIR" ls-files -- '*.py' '*.pyi' 2>/dev/null)" ]] \
+    && LOCKS="$(git -C "$DIR" grep -lE '^name = "(ruff|black)"' -- uv.lock '*/uv.lock' 2>/dev/null)" \
+    && grep -qvE '(^|/)(node_modules|vendor|testdata|fixtures|__fixtures__)/|^\.(cpf|claude)/' <<<"$LOCKS"; then
     OLD_CI=""
     for f in .github/workflows/ci-base.yml ci/gitlab/gitlab-ci-base.yml ci/gitlab/gitlab-ci-base.mise.yml Jenkinsfile; do
         if [[ -f "$DIR/$f" ]] && grep -q '\.cpf/runtime/verify\.sh' "$DIR/$f" \

@@ -614,6 +614,16 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     they are missing there, say so and give the command, for npm
     `npm install -D prettier markdownlint-cli2`.
 
+    Existing files can fail the new checks. Run them as CI does:
+
+    ```bash
+    cd "${CLAUDE_PROJECT_DIR}" && bash .cpf/runtime/verify.sh --boundary ci
+    ```
+
+    Exit 2 means that the first pull request would fail: name the files and
+    offer to fix their format. That may change the layout of `package.json`,
+    not its pins. On no, list them in the summary.
+
 15. **Version tracking:** Write the plugin version, which this
     prints, to `.specforge-version` at the project root. Write the selected
     CI platform to `.specforge-ci-platform`.

@@ -860,7 +860,7 @@ expect "and is current" "$RC" 0
 echo "home = uv-own" >"$R/.venv/pyvenv.cfg"
 with_python status
 expect "a .venv with another Python is stale, and the reason says so" \
-    "$RC $(grep -c 'stale (.venv was not made with the Python of the mise config)' <<<"$OUT")" "1 1"
+    "$RC $(grep -c 'stale (.venv not made with the Python of the mise config)' <<<"$OUT")" "1 1"
 # As a stamp of rc.3, which took it for current.
 STAMP="$R/.git/cpf-toolchain.stamp"
 with_python ensure

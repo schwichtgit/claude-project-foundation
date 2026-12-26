@@ -127,6 +127,11 @@ fi
 cp "$CPF/scaffold/github/.github/workflows/ci-base.yml" "$P/.github/workflows/ci-base.yml"
 ask
 if grep -q 'recommended: fail' <<<"$OUT"; then pass "with the new one: fail"; else fail "the new CI file: $OUT"; fi
+sed -i.bak '/uv sync/d' "$P/.github/workflows/ci-base.yml"
+mkdir -p "$P/tests/fixtures"
+git -C "$P" mv api tests/fixtures/x
+ask
+if grep -q 'recommended: fail' <<<"$OUT"; then pass "a uv.lock of a fixture does not count"; else fail "a fixture: $OUT"; fi
 
 echo ""
 echo "=== nothing to ask ==="

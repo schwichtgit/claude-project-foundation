@@ -1027,7 +1027,10 @@ _cpf_tc_uv_installed() { # <dir>
         if [[ "$rc" -eq 0 ]]; then
             # Another Python: "would replace", with status 0.
             if grep -qiE 'would (create|replace) ' <<<"$out"; then
-                [[ -z "$CPF_UV_PYTHON" ]] || CPF_TC_UV_WHY="$([[ "$1" == . ]] || echo "$1/").venv was not made with the Python of the mise config"
+                if [[ -n "$CPF_UV_PYTHON" ]]; then
+                    v="$1/.venv"
+                    CPF_TC_UV_WHY="${CPF_TC_UV_WHY:+${CPF_TC_UV_WHY%% not made with*}, }${v#./} not made with the Python of the mise config"
+                fi
                 return 1
             fi
             return 0
@@ -1322,7 +1325,7 @@ cpf_toolchain_status() {
     [[ "${#CPF_TC_STEPS[@]}" -gt 0 ]] || return 0
     _cpf_tc_state || return 0
     local stamp text="" key="" old="" have_stamp=0 s step_old step_new
-    local has_mise=0 uv_all=0 changed_steps="" stale_steps="" names="" reasons="" known=1 what
+    local others="" has_mise=0 uv_all=0 changed_steps="" stale_steps="" names="" reasons="" known=1 what
     for s in "${CPF_TC_STEPS[@]}"; do
         [[ "$s" == mise ]] && has_mise=1
     done
@@ -1398,8 +1401,11 @@ cpf_toolchain_status() {
             reasons+="${reasons:+; }mise tools not installed: $_CPF_TC_MISE_MISSING_LIST"
         elif [[ "$s" == uv && -n "$CPF_TC_UV_WHY" ]]; then
             reasons+="${reasons:+; }$CPF_TC_UV_WHY"
+        else
+            others+="${others:+, }$s"
         fi
     done
+    [[ -z "$reasons" || -z "$others" ]] || reasons+="; $others not installed as pinned"
     if [[ -z "$stale_steps" ]]; then
         local adopted=false
         if [[ "$have_stamp" -eq 0 ]]; then
