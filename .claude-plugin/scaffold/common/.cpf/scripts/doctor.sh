@@ -320,6 +320,8 @@ main() {
     echo "Registry not found: $REGISTRY_PATH" >&2; exit 1
   else
     registry="$(cat "$REGISTRY_PATH")"
+    [[ "$REGISTRY_PATH" != "$PROJECT_DIR/.cpf/overrides/"* ]] \
+      || echo "note: the tools and install hints come from this project's .cpf/overrides/.specify/doctor-registry.json, which hides cpf's own list; compare the two after an upgrade" >&2
   fi
   tool_count="$(echo "$registry" | jq '.tools | length')"
   local results="[]" passed=0 warnings=0 failures=0 missing_required=""

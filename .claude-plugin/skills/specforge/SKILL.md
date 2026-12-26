@@ -1062,7 +1062,7 @@ host).
    alpha.12 guide (key `0.1.0-alpha.12`) is `cpf-migrate-alpha12.sh`,
    without a dot; future versions get their own scripts named the same
    way. A project set up at or after that version needs no migration:
-   the script records it and prints one line. Run:
+   the script records it and prints one line, or nothing. Run:
 
    ```bash
    bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-migrate-alpha12.sh" --project-dir "${CLAUDE_PROJECT_DIR}"
@@ -1355,7 +1355,8 @@ host).
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-default-branch.sh" decline "${CLAUDE_PROJECT_DIR}" "<default branch>" "<workflow path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/github/<workflow path>"
     ```
 
-    For the other files (copy the template on yes):
+    For the other files (copy the template on yes). `review` and `diff` exit
+    1 when there is a difference or the file is missing: that is no error.
 
     ```bash
     bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-managed-file.sh" review "${CLAUDE_PROJECT_DIR}" "<path>" "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/scaffold/<src>/<path>"
@@ -1394,10 +1395,10 @@ host).
       needs an answer: show the user what it prints and ask "Change
       on_missing_runner to fail? [fail/warn]" with the recommendation it
       gives. That is `warn` when the project has Python linters that CI
-      cannot install; show the ways out too. Never say that nothing would
-      fail: this machine is not CI. Then rerun with the answer. It changes only
-      that value, and records either answer, so that later upgrades do not
-      ask again:
+      cannot install, also because it keeps an older CI file; show the ways
+      out too. Never say that nothing would fail: this machine is not CI. Then
+      rerun with the answer. It changes only that value, and records either
+      answer, so that later upgrades do not ask again:
 
       ```bash
       CPF_MISSING_RUNNER_ANSWER=<fail|warn> bash "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/lib/cpf-missing-runner.sh" "${CLAUDE_PROJECT_DIR}"
@@ -1456,7 +1457,8 @@ host).
     They are NOT deleted from the host project.
 16. **Prettier style, executable files:** When the `find` command of init
     step 6.2 prints `own` or `defaults`, format the files this run
-    accepted or added outside the overwrite tier, as in init step 12.
+    accepted or added outside the overwrite tier, as in init step 12. When
+    prettier is not installed yet, do it after the sync of step 17.
     The commands of step 9 set the executable bit themselves; run
     `chmod +x` only on another copied file whose scaffold copy has it.
 17. **Re-run install-hooks.sh** to copy the current
@@ -1475,7 +1477,9 @@ host).
     cd "${CLAUDE_PROJECT_DIR}" && bash .cpf/runtime/pins.sh status
     ```
 
-    When it reports the toolchain stale, tell the user the Stop hook and
+    When it reports the toolchain stale, run the report of step 20 first: a
+    `node.root` that is still to be set changes what a sync installs. Then
+    tell the user the Stop hook and
     pre-commit stop with one line until it is synced, and that the command is
     `bash .cpf/runtime/pins.sh ensure` (inside Claude Code it runs the
     sync in the background and waits; never run `npm ci`, `uv sync`, or

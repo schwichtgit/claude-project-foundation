@@ -5,7 +5,11 @@ All notable changes to the specforge plugin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0-alpha.15] - 2026-12-26
+
+A pinned toolchain for every worktree and branch, optional mise support, and
+GitLab CI for versions from 14.0. Several checks are stricter than in
+alpha.14: read "Changed" and "Upgrading" first.
 
 ### Added
 
@@ -253,7 +257,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into every policy: upgrade shows which tools are missing and offers to
   change it. Without an answer it stays. It recommends `warn` when CI cannot
   install the project's Python linters, because they are declared without
-  `uv.lock` or mise.
+  `uv.lock` or mise, or because the project keeps an older CI file.
 - The GitLab base pins every image by tag and digest instead of
   `node:22-slim` and `alpine:latest`. `NODE_VERSION` stays as a variable
   for host jobs but no longer selects the image.
@@ -578,8 +582,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrading
 
 - After upgrading, Stop and commit can be blocked where they passed
-  before: failing tests, a configured but missing linter, or tools that do
-  not match the lockfile. Each message names the fix.
+  before: a configured but missing linter, or tools that do not match the
+  lockfile. Failing tests block Stop only; neither the commit hook nor cpf's
+  CI job runs them. Each message names the fix.
 - `install-hooks.sh` keeps hooks other tools installed (git-lfs) and runs
   them first; it no longer overwrites them.
 - Projects that came from alpha.10 may still have the old copies

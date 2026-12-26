@@ -81,9 +81,10 @@ What runs:
   config whose name does not contain the linter's.
 - **Agent project checks:** the policy's orchestrator: a built-in walk
   that runs tests and type checks per language, `task lint` /
-  `task test`, or a custom command. Failing tests block; to only warn,
-  set `"test_failures": "warn"` under `hooks.verify-quality` in the
-  policy.
+  `task test`, or a custom command. They run at Stop only. A failing test
+  blocks Stop, not the commit, and cpf's CI job runs no tests: keep a test
+  job of your own in CI. To only warn, set `"test_failures": "warn"` under
+  `hooks.verify-quality` in the policy.
 - **Commit rules:** conventional commits; no emoji, AI-isms, or
   Co-Authored-By trailers.
 
@@ -122,7 +123,8 @@ bash .cpf/runtime/pins.sh report   # how each linter is pinned
 
 GitLab projects get one of two CI base versions: `current` for GitLab 16.10
 and later, `safe` for 14.0 and later or when the version is unknown.
-`.cpf/gitlab.json` records the choice.
+`.cpf/gitlab.json` records the choice. Merge request titles are checked in CI
+only; the hook for pull request titles knows `gh`, not `glab`.
 
 ### Project layout
 

@@ -110,6 +110,25 @@ ask fail
 if unchanged; then pass "an answer without a question changes nothing"; else fail "the recorded no was overruled"; fi
 
 echo ""
+echo "=== a kept CI file from before alpha.15 ==="
+project old-ci
+mkdir -p "$P/.github/workflows" "$P/api"
+printf 'x = 1\n' >"$P/api/a.py"
+printf 'version = 1\n\n[[package]]\nname = "ruff"\nversion = "0.6.0"\n' >"$P/api/uv.lock"
+printf '[project]\nname = "a"\n[project.optional-dependencies]\nlint = ["ruff"]\n' >"$P/api/pyproject.toml"
+printf 'jobs:\n  lint:\n    steps:\n      # no uv sync here\n      - run: bash .cpf/runtime/verify.sh --boundary ci\n' >"$P/.github/workflows/ci-base.yml"
+git -C "$P" add -A
+ask
+if grep -q 'recommended: warn' <<<"$OUT" && grep -q '^.github/workflows/ci-base.yml does not install the Python tools of uv.lock' <<<"$OUT"; then
+    pass "it recommends warn and names the file"
+else
+    fail "an old CI file: $OUT"
+fi
+cp "$CPF/scaffold/github/.github/workflows/ci-base.yml" "$P/.github/workflows/ci-base.yml"
+ask
+if grep -q 'recommended: fail' <<<"$OUT"; then pass "with the new one: fail"; else fail "the new CI file: $OUT"; fi
+
+echo ""
 echo "=== nothing to ask ==="
 for v in absent fail skip; do
     project "v-$v"

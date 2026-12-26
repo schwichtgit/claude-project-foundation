@@ -1011,6 +1011,8 @@ _cpf_tc_uv_env() {
 # Without an answer about the Python of the mise config (CPF_UV_PYTHON_UNSURE)
 # a stamp says that the question is open: _CPF_TC_UNSURE.
 _CPF_TC_UNSURE=0
+# Why an environment is stale, when it is there and only its Python is wrong.
+CPF_TC_UV_WHY=""
 _cpf_tc_uv_installed() { # <dir>
     local at="$CPF_TC_ROOT/$1" v="$CPF_TC_ROOT/$1/.venv/pyvenv.cfg" out rc=0
     [[ -f "$v" ]] || return 1
@@ -1024,7 +1026,10 @@ _cpf_tc_uv_installed() { # <dir>
             --check </dev/null 2>&1)" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
             # Another Python: "would replace", with status 0.
-            grep -qiE 'would (create|replace) ' <<<"$out" && return 1
+            if grep -qiE 'would (create|replace) ' <<<"$out"; then
+                [[ -z "$CPF_UV_PYTHON" ]] || CPF_TC_UV_WHY="$([[ "$1" == . ]] || echo "$1/").venv was not made with the Python of the mise config"
+                return 1
+            fi
             return 0
         fi
         # An older uv does not know --check; any other error (no Python to
@@ -1045,6 +1050,7 @@ CPF_TC_UV_STALE=""
 _cpf_tc_uv_all_installed() { # <names>
     local dir f check=() names=$'\n'"$1"$'\n'
     CPF_TC_UV_STALE=""
+    CPF_TC_UV_WHY=""
     _CPF_TC_UNSURE=0
     for dir in "${CPF_TC_UV_DIRS[@]}"; do
         if [[ "$1" != "*" ]]; then
@@ -1344,7 +1350,7 @@ cpf_toolchain_status() {
             if [[ "$text" == *'"python": "unknown"'* && " ${CPF_TC_STEPS[*]} " == *" uv "* ]] \
                 && command -v mise >/dev/null 2>&1; then
                 if ! _cpf_tc_uv_all_installed "*" && [[ "$_CPF_TC_UNSURE" -eq 0 ]]; then
-                    CPF_TC_REASON="uv not installed as pinned"
+                    CPF_TC_REASON="${CPF_TC_UV_WHY:-uv not installed as pinned}"
                     CPF_TC_STALE_STEPS="uv"
                     return 1
                 elif [[ "$_CPF_TC_UNSURE" -eq 0 ]]; then
@@ -1390,6 +1396,8 @@ cpf_toolchain_status() {
         stale_steps+="$s "
         if [[ "$s" == mise && -n "${_CPF_TC_MISE_MISSING_LIST:-}" ]]; then
             reasons+="${reasons:+; }mise tools not installed: $_CPF_TC_MISE_MISSING_LIST"
+        elif [[ "$s" == uv && -n "$CPF_TC_UV_WHY" ]]; then
+            reasons+="${reasons:+; }$CPF_TC_UV_WHY"
         fi
     done
     if [[ -z "$stale_steps" ]]; then

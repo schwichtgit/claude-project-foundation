@@ -193,6 +193,23 @@ set_fail() {
 RECOMMENDED=fail
 "${BASH:-bash}" "$CPF_MR_LIB_DIR/cpf-python-tools.sh" "$DIR" >"$TMP/python" || RECOMMENDED=warn
 
+# Nor where the project keeps a CI file from before alpha.15, which does not
+# install what a uv.lock pins.
+if [[ "$RECOMMENDED" == fail ]] \
+    && git -C "$DIR" grep -qE '^name = "(ruff|black)"' -- uv.lock '*/uv.lock' 2>/dev/null; then
+    OLD_CI=""
+    for f in .github/workflows/ci-base.yml ci/gitlab/gitlab-ci-base.yml ci/gitlab/gitlab-ci-base.mise.yml Jenkinsfile; do
+        if [[ -f "$DIR/$f" ]] && grep -q '\.cpf/runtime/verify\.sh' "$DIR/$f" \
+            && ! grep -qE '^[^#]*(^|[^A-Za-z0-9_-])uv (sync|run|pip)' "$DIR/$f"; then
+            OLD_CI+="${OLD_CI:+, }$f"
+        fi
+    done
+    if [[ -n "$OLD_CI" ]]; then
+        RECOMMENDED=warn
+        echo "$OLD_CI does not install the Python tools of uv.lock, so CI cannot find them and \"fail\" would turn it red. Merge the new version of that file first (.cpf/pending/, or run upgrade again), then change $KEY to \"fail\"." >"$TMP/python"
+    fi
+fi
+
 ANSWER="${CPF_MISSING_RUNNER_ANSWER:-}"
 if [[ -z "$ANSWER" ]]; then
     echo "$KEY is \"warn\": a tool the checks need but cannot find only warns, at Stop and in CI."

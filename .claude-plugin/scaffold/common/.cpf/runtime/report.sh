@@ -48,7 +48,7 @@ notice() {
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
   <testsuite name="cpf checks" tests="1" failures="1">
-    <testcase classname="cpf" name="cpf report"><failure message="$xml">$xml The job log has the results of the checks.</failure></testcase>
+    <testcase classname="cpf" name="cpf report"><failure message="$xml">$xml See the job log.</failure></testcase>
   </testsuite>
 </testsuites>
 XML

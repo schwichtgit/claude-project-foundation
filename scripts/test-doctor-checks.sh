@@ -46,6 +46,14 @@ doctor() {
     bash "$DOCTOR" --registry "$REGISTRY" --project-dir "$1" "${@:2}" 2>&1
 }
 
+H="$(host shadow none true)"
+mkdir -p "$H/.cpf/overrides/.specify"
+cp "$REGISTRY" "$H/.cpf/overrides/.specify/doctor-registry.json"
+if CLAUDE_PLUGIN_ROOT="$REPO_ROOT" bash "$DOCTOR" --project-dir "$H" 2>&1 | grep 'hides cpf.s own list' >/dev/null; then
+    pass "a tool list in .cpf/overrides/ is mentioned"
+else
+    fail "a tool list in .cpf/overrides/ is not mentioned"
+fi
 H="$(host dup task 'cd frontend && task lint && task test')"
 OUT="$(doctor "$H")"
 if grep -q 'WARN: a project Stop hook also runs task lint/test' <<<"$OUT" \
