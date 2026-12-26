@@ -314,6 +314,7 @@ _cpf_tc_run_step() { # <step> [dir]
             unset VIRTUAL_ENV
             _cpf_tc_uv_flags "$dir"
             cpf_uv_python "$CPF_TC_ROOT/$dir"
+            [[ "$CPF_UV_PYTHON_UNSURE" -eq 0 ]] || _CPF_TC_UNSURE=1
             [[ -z "$CPF_UV_PYTHON" ]] || echo "cpf: with the Python of the mise config: $CPF_UV_PYTHON"
             _cpf_tc_uv_env _cpf_tc_exec "$CPF_TC_ROOT/$dir" uv sync --frozen --inexact \
                 ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} || rc=$?

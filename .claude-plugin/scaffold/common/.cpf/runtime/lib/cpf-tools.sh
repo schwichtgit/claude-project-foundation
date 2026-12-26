@@ -68,8 +68,15 @@ cpf_jq_works() {
         CPF_JQ_PROBLEM="jq does not run: $at is a version manager's shim, and no jq version is set here; checks cannot run."
         # A config that mise was told to ignore says nothing: no "not trusted".
         if [[ "$at" == */mise/shims/* ]] && cpf_mise_declares jq; then
-            if (cd "$CPF_PROJECT_ROOT" && jq -n .) >/dev/null 2>&1 </dev/null; then
-                CPF_JQ_PROBLEM="jq does not run here: it comes from the project's mise config, which counts only inside the project; run this again after: cd $(printf '%q' "$CPF_PROJECT_ROOT")"
+            # Above the project (a commit hook starts at the top of the
+            # repository) the shim does not see that config.
+            if cpf_mise_which jq; then
+                PATH="${CPF_MISE_PATH%/*}:$PATH"
+                export PATH
+                ! jq -n . >/dev/null 2>&1 || { CPF_JQ_PROBLEM="" && return 0; }
+            fi
+            if cpf_mise_broken; then
+                CPF_JQ_PROBLEM="$CPF_MISE_ERROR (jq comes from mise; checks cannot run without it)"
             else
                 CPF_JQ_PROBLEM+=" The project's mise config has jq, but mise does not use that config; review it, then run: cd $(printf '%q' "$CPF_PROJECT_ROOT") && mise trust $(printf '%q' "$(cpf_mise_config)") && mise install"
             fi
@@ -708,12 +715,20 @@ _cpf_quietly() {
 # would take a Python of its own before any on PATH. Empty when mise has none
 # to give, and when uv says that the project cannot use it (requires-python, a
 # .python-version): uv's choice stands then. Needs cpf_mise_path_setup.
+# CPF_UV_PYTHON_UNSURE=1: the config declares a Python, but without uv, or
+# without an answer from mise (not installed, config not trusted), nobody can
+# say which one .venv should have.
 CPF_UV_PYTHON=""
+CPF_UV_PYTHON_UNSURE=0
 cpf_uv_python() {
     local found
     CPF_UV_PYTHON=""
-    command -v uv >/dev/null 2>&1 && cpf_mise_active && cpf_mise_declares python || return 0
-    cpf_mise_which python || return 0
+    CPF_UV_PYTHON_UNSURE=0
+    cpf_mise_declares python || return 0
+    if ! command -v uv >/dev/null 2>&1 || ! cpf_mise_active || ! cpf_mise_which python; then
+        CPF_UV_PYTHON_UNSURE=1
+        return 0
+    fi
     found="$(
         cd "$1" 2>/dev/null || exit 0
         unset VIRTUAL_ENV UV_PYTHON

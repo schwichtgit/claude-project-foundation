@@ -887,6 +887,15 @@ mv "$PY/bin/uv" "$PY/uv.off"
 (cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || true
 expect "without uv no stamp is written" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
 mv "$PY/uv.off" "$PY/bin/uv"
+mv "$PY/bin/mise" "$PY/mise.off"
+(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || true
+expect "nor without mise" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
+(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh ensure >/dev/null 2>&1) || true
+expect "not by a sync either" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
+RC=0
+(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || RC=$?
+expect "which does not leave the checkout stale" "$RC" 0
+mv "$PY/mise.off" "$PY/bin/mise"
 with_python status
 expect "and with uv the wrong Python is found" "$RC" 1
 # requires-python or .python-version rules it out: uv chooses, and the

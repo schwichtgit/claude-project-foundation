@@ -28,6 +28,12 @@ INPUT="$(cat 2>/dev/null || echo "{}")"
 # shellcheck disable=SC1091
 source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/_runtime.sh" || {
     [[ ! "$INPUT" =~ \"stop_hook_active\"[[:space:]]*:[[:space:]]*true ]] || exit 0
+    DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
+    while [[ ! -d "$DIR/.cpf" ]]; do
+        # Not a project cpf was set up in.
+        [[ "$DIR" == */?* ]] || exit 0
+        DIR="${DIR%/*}"
+    done
     echo "cpf: the plugin is incomplete; checks cannot run (reinstall the cpf plugin)" >&2
     exit 2
 }

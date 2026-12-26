@@ -829,6 +829,10 @@ _cpf_tc_mise_missing() {
 cpf_toolchain_write_stamp() {
     local adopted="${1:-false}" stamp version
     stamp="$(cpf_toolchain_stamp_file)"
+    if [[ "$_CPF_TC_UNSURE" -eq 1 ]]; then
+        rm -f "$stamp"
+        return 0
+    fi
     version="$(cat "$CPF_RUNTIME_DIR/VERSION" 2>/dev/null || echo unknown)"
     # The entries by stdin: an argument has a size limit.
     jq -Rs --arg version "$version" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" \
@@ -1005,17 +1009,18 @@ _cpf_tc_uv_env() {
 # uv, or an older uv without --check (usage error), the marker rule. Extras
 # and groups cpf does not know about are not a reason to call the
 # environment stale (--inexact), and never removed by the sync.
-# Without uv nobody can tell whether .venv has the Python of the mise config:
-# no verdict that a stamp may keep (_CPF_TC_UNSURE).
+# Without an answer about the Python of the mise config (CPF_UV_PYTHON_UNSURE)
+# there is no verdict that a stamp may keep: _CPF_TC_UNSURE.
 _CPF_TC_UNSURE=0
 _cpf_tc_uv_installed() { # <dir>
     local at="$CPF_TC_ROOT/$1" v="$CPF_TC_ROOT/$1/.venv/pyvenv.cfg" out rc=0
     [[ -f "$v" ]] || return 1
     # uv itself can come from the mise config.
     cpf_mise_path_setup
+    cpf_uv_python "$at"
+    [[ "$CPF_UV_PYTHON_UNSURE" -eq 0 ]] || _CPF_TC_UNSURE=1
     if command -v uv >/dev/null 2>&1; then
         _cpf_tc_uv_flags "$1"
-        cpf_uv_python "$at"
         out="$(cd "$at" && export UV_PYTHON_DOWNLOADS=never && _cpf_tc_uv_env uv sync --frozen --inexact ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} \
             --check </dev/null 2>&1)" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
@@ -1023,10 +1028,9 @@ _cpf_tc_uv_installed() { # <dir>
             grep -qiE 'would (create|replace) ' <<<"$out" && return 1
             return 0
         fi
-        # 2 is an older uv without --check, or no Python here to check with.
-        [[ "$rc" -eq 2 ]] && ! grep -qiE 'no interpreter|python download' <<<"$out" || return 1
-    elif cpf_mise_declares python; then
-        _CPF_TC_UNSURE=1
+        # An older uv does not know --check; any other error (no Python to
+        # check with, for example) is for the sync to show.
+        [[ "$rc" -eq 2 && "$out" == *"unexpected argument"* ]] || return 1
     fi
     [[ "$v" -nt "$at/uv.lock" ]] || return 1
     if [[ -f "$at/pyproject.toml" ]]; then
@@ -1382,7 +1386,7 @@ cpf_toolchain_status() {
         elif [[ "$text" == *'"adopted": true'* ]]; then
             adopted=true
         fi
-        [[ "$_CPF_TC_UNSURE" -eq 1 ]] || cpf_toolchain_write_stamp "$adopted" || true
+        cpf_toolchain_write_stamp "$adopted" || true
         return 0
     fi
     CPF_TC_STALE_STEPS="${stale_steps% }"

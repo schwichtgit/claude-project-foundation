@@ -786,6 +786,9 @@ broken_in "$NS/p"
 check "no _runtime.sh: Stop blocks and says reinstall" 0 test "$RC:$(grep -c 'reinstall the cpf plugin' <<<"$OUT")" = 2:1
 broken_in "$NS/p" '{"stop_hook_active":true}'
 check "but only once" 0 test "$RC" -eq 0
+mkdir "$NS/plain"
+broken_in "$NS/plain"
+check "and not in a project without .cpf/" 0 test "$RC" -eq 0
 cp "$HOOKS_ABS/_runtime.sh" "$NS/plugin/hooks/"
 broken_in "$NS/p/sub"
 check "no bundled runtime, from a subdirectory: the same" 0 test "$RC:$(grep -c 'reinstall the cpf plugin' <<<"$OUT")" = 2:1

@@ -734,7 +734,7 @@ case "$CMD" in
         [[ -n "$jobs" ]] || exit 0
         echo "These jobs of .gitlab-ci.yml are not interruptible: $jobs. Once one of them has started, a newer push does not cancel the merge request pipeline any more: it runs to the end. No check is lost, only runner time. If a job may be stopped halfway (a deployment may not), add \"interruptible: true\" to its rule for merge requests."
         if [[ "$jobs" == *"(?)"* ]]; then
-            echo "(?): it takes settings from another file, which cpf does not look into."
+            echo "(?): it takes settings from another file, or in a way that cpf does not follow."
         fi
         ;;
     *)
