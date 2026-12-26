@@ -59,7 +59,7 @@ XML
 }
 
 if ! command -v jq >/dev/null 2>&1; then
-    notice "No usable report: jq not found, which report.sh reads the results with."
+    notice "No usable report: this job has no jq, which the checks need. The job log says what to add."
 fi
 
 if [[ ! -s "$REPORT" ]]; then

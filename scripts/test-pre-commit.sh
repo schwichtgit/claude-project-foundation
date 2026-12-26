@@ -396,12 +396,17 @@ printf '%s' "-----BEGIN RSA PRIV" >"$R/many/f600.txt"
 printf '%s\n' "ATE KEY-----" >"$R/many/f601.txt"
 git -C "$R" add many
 stock_hook
-if [[ "$LAST_RC" -ne 0 && "$(grep -c SECRET <<<"$LAST_OUT")" -eq 3 ]] \
+if [[ "$LAST_RC" -ne 0 && "$(grep -c 'SECRET:' <<<"$LAST_OUT")" -eq 3 ]] \
     && grep -q 'in many/f0.txt' <<<"$LAST_OUT" && grep -q 'in many/f500.txt' <<<"$LAST_OUT" \
     && grep -q 'in many/f999.txt' <<<"$LAST_OUT"; then
     pass "three secrets in 1000 files are found, each in its file"
 else
     fail "three secrets in 1000 files (rc=$LAST_RC): $LAST_OUT"
+fi
+if grep -q 'Pre-commit failed: 3 finding(s) marked SECRET or BLOCKED above' <<<"$LAST_OUT"; then
+    pass "the last line says that the linters' summary does not count them"
+else
+    fail "the last line of a refused commit: $(tail -3 <<<"$LAST_OUT")"
 fi
 git -C "$R" rm -rqf --cached many >/dev/null 2>&1
 rm -rf "$R/many"

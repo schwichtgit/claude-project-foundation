@@ -588,6 +588,13 @@ title_rc() {
     bash "$CC" --title "$1" --gitlab-draft >/dev/null 2>&1 || rc=$?
     echo "$rc"
 }
+GL_OUT="$(bash "$CC" --title "no type" --gitlab-draft 2>&1)" || true
+GH_OUT="$(bash "$CC" --title "no type" 2>&1)" || true
+if [[ "$GL_OUT" == *"Merge request title"* && "$GH_OUT" == *"PR title"* ]]; then
+    pass "GitLab says merge request title, GitHub PR title"
+else
+    fail "the name of the title: $GL_OUT; $GH_OUT"
+fi
 for t in "Draft: feat: add login" "[Draft] fix: token expiry" \
     "(Draft) docs: usage" "draft:feat: lower case" "DRAFT: ci: upper case" \
     "WIP: chore: old marker" "[WIP] test: old marker" "  Draft:   refactor: spaces" \

@@ -313,7 +313,9 @@ _cpf_tc_run_step() { # <step> [dir]
             # Of the shell that started this; uv warns that it is not .venv.
             unset VIRTUAL_ENV
             _cpf_tc_uv_flags "$dir"
-            _cpf_tc_exec "$CPF_TC_ROOT/$dir" uv sync --frozen --inexact \
+            cpf_uv_python "$CPF_TC_ROOT/$dir"
+            [[ -z "$CPF_UV_PYTHON" ]] || echo "cpf: with the Python of the mise config: $CPF_UV_PYTHON"
+            _cpf_tc_uv_env _cpf_tc_exec "$CPF_TC_ROOT/$dir" uv sync --frozen --inexact \
                 ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} || rc=$?
             if [[ "$rc" -ne 0 ]] && ! (cd "$CPF_TC_ROOT/$dir" && UV_PYTHON_DOWNLOADS=never uv python find) </dev/null >/dev/null 2>&1; then
                 echo "cpf: uv finds no Python that $([[ "$dir" == . ]] || echo "$dir/")pyproject.toml or .python-version accepts; run: $([[ "$dir" == . ]] && echo "uv python install" || echo "(cd $(printf '%q' "$dir") && uv python install)")" >&2
@@ -446,7 +448,7 @@ _cpf_tc_sync() {
     out="$(jq '([.tools[] | select(.source == "none") | .tool]) as $absent
         | .absent = [.findings[] | select(.kind == "broken" and (.subject | IN($absent[])))]
         | .findings -= .absent' <<<"$out" 2>/dev/null)" || out=""
-    jq -r '.absent[]? | "cpf: note: \(.subject): \(.message) (not something a sync installs)"' <<<"$out" 2>/dev/null || true
+    jq -r '.absent[]? | "cpf: note: \(.subject): \(.message) (not something a sync installs). Fix: \(.fix)"' <<<"$out" 2>/dev/null || true
     broken="$(jq '[.findings[] | select(.kind == "broken")] | length' <<<"$out" 2>/dev/null || echo 1)"
     [[ "$broken" =~ ^[0-9]+$ ]] || broken=1
     if [[ "$broken" != 0 ]]; then

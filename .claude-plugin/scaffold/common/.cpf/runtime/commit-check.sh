@@ -587,7 +587,9 @@ case "$MODE" in
         while [[ "$GITLAB_DRAFT" -eq 1 && "$ARG" =~ $draft_re ]]; do
             ARG="${ARG:${#BASH_REMATCH[0]}}"
         done
-        check_subject "$ARG" "PR title"
+        what="PR title"
+        [[ "$GITLAB_DRAFT" -eq 0 ]] || what="Merge request title"
+        check_subject "$ARG" "$what"
         max=72
         if [[ -n "$PR_NUMBER" ]]; then
             suffix=" (#${PR_NUMBER})"
@@ -595,7 +597,7 @@ case "$MODE" in
         fi
         length="$(_char_count "$ARG")"
         if [[ "$length" -gt "$max" ]]; then
-            msg="PR title is $length chars; max $max so the squash subject stays within 72."
+            msg="$what is $length chars; max $max so the squash subject stays within 72."
             # GitHub and git write Revert titles around the original one.
             if [[ "$TITLE_LENGTH" == warn || "$ARG" =~ $REVERT_RE ]]; then
                 warn "$msg"
@@ -603,7 +605,7 @@ case "$MODE" in
                 err "$msg"
             fi
         fi
-        check_prose "$(_own_subject "$ARG")" "PR title"
+        check_prose "$(_own_subject "$ARG")" "$what"
         ;;
     --text-file)
         # Read first: a failing cat inside the argument would be ignored.

@@ -191,6 +191,33 @@ if [[ "$(jq -r '.gates[] | select(.id == "project") | .detail' "$P/.git/cpf-veri
 else
     fail "the record lacks the first error"
 fi
+# "error" in the name of a test that passes or of a package is none.
+cat >"$P/long.sh" <<'EOF'
+i=0; while [ "$i" -lt 12 ]; do
+    echo "test error::tests::test_error_$i ... ok"
+    echo "   Compiling thiserror v2.0.$i"
+    echo "tests/test_a.py::test_error_$i PASSED [ 10%]"
+    echo "--- PASS: TestError$i (0.00s)"
+    i=$((i + 1))
+done
+echo "=== FAILURES ==="
+echo "1 failed, 2 errors, 3 passed"
+echo "error[E0308]: the real one"
+echo "FAILED tests/test_a.py::test_b - AssertionError: 3 tests were skipped"
+echo "E   TypeError: pkg::load() error: argument not passed"
+echo "Building foo v1.2.3: error: cannot find module"
+echo "Downloading foo v1.2.3 failed: 404"
+echo "✓ 3 passed, ✗ 1 failed"
+i=0; while [ "$i" -lt 40 ]; do echo "end $i"; i=$((i + 1)); done
+exit 1
+EOF
+verify agent
+want "names of passing tests and packages are no errors" 2 "=== FAILURES ===" "1 failed, 2 errors, 3 passed" "error[E0308]: the real one" \
+    "3 tests were skipped" "argument not passed" "cannot find module" "failed: 404" "✗ 1 failed"
+not_in_out "a passing cargo test" "test_error_3 ... ok"
+not_in_out "a package" "thiserror"
+not_in_out "a passing pytest" "PASSED"
+not_in_out "a passing go test" "PASS: TestError"
 # Only places in files, no line that says "error": those then.
 # shellcheck disable=SC2016  # expanded by the script it writes
 printf 'i=0; while [ "$i" -lt 50 ]; do echo "a$i.sh:1:1: note: quote"; i=$((i + 1)); done; exit 1\n' >"$P/long.sh"
@@ -291,6 +318,12 @@ for b in agent git ci; do
     TEST_PATH="$WORK/nojq:$SYS" verify "$b"
     want "$b: a shim without a version says so" 2 "no jq version is set here" "mise use -g jq"
 done
+# mise was told to ignore the config: it does not say "not trusted" then.
+mkdir -p "$WORK/ignored/mise/shims"
+cp "$WORK/nojq/jq" "$WORK/ignored/mise/shims/jq"
+printf '[tools]\njq = "1.8.1"\n' >"$P/mise.toml"
+TEST_PATH="$WORK/ignored/mise/shims:$WORK/nojq:$SYS" verify agent
+want "a mise config with jq that mise does not use: mise trust" 2 "no jq version is set here" "run: cd $P && mise trust $P/mise.toml && mise install"
 printf '[tools]\n' >"$P/mise.toml"
 stub "$WORK/nojq/jq" <<<"echo 'mise ERROR Config files in $P/mise.toml are not trusted.' >&2; exit 1"
 for b in agent git ci; do

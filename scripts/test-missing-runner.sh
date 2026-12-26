@@ -105,7 +105,7 @@ if unchanged; then pass "the policy is untouched"; else fail "the policy changed
 printf '0.1.0-alpha.12\n%s\n' "$MARK" >"$P/.specforge-migrations-applied"
 ask
 expect "a later upgrade does not ask" "$RC" 0
-if unchanged && grep -q 'as answered before' <<<"$OUT"; then pass "and says why"; else fail "later upgrade: $OUT"; fi
+if unchanged && grep -q 'as answered before. To change it: set hooks.verify-quality.on_missing_runner' <<<"$OUT"; then pass "and says why"; else fail "later upgrade: $OUT"; fi
 ask fail
 if unchanged; then pass "an answer without a question changes nothing"; else fail "the recorded no was overruled"; fi
 

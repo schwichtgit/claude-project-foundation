@@ -236,7 +236,7 @@ unread() {
         fi
     done
 }
-unread "no jq" "$WORK/nojq" "$WORK/bad.json" "jq not found"
+unread "no jq" "$WORK/nojq" "$WORK/bad.json" "this job has no jq"
 unread "no report" "$PATH" "$WORK/none.json" "No report found"
 echo '[]' >"$WORK/a <b> & \"c\".json"
 RC=0

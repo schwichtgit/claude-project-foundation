@@ -809,6 +809,95 @@ rm -rf "$R/.venv"
 shimmed "$R"
 expect "no Python for uv: the command to run" "$RC $(grep -c 'cpf: uv finds no Python .*run: uv python install$' <<<"$OUT")" "1 1"
 
+# --- the Python of the mise config ---
+# uv prefers a Python of its own to those on PATH: it must be told. The stand-in
+# keeps what made .venv, and answers "python find" with the first on PATH that
+# FAKE_UV_REFUSES does not name.
+PY="$WORK/mise-python"
+mkdir -p "$PY/bin" "$PY/3.1/bin" "$PY/3.2/bin"
+printf '#!/bin/sh\nexit 0\n' | tee "$PY/3.1/bin/python" >"$PY/3.2/bin/python"
+cat >"$PY/bin/mise" <<SH
+#!/bin/sh
+v="\$(sed -n 's/^python = "\(.*\)"/\1/p' mise.toml)"
+case "\$1 \$2" in
+    "which python") echo "$PY/\$v/bin/python" ;;
+    "which "*) exit 1 ;;
+    bin-paths*) echo "$PY/\$v/bin" ;;
+    ls*) case " \$* " in *" --missing "*) echo '{}' ;; *) echo "{\"python\": [{\"version\": \"\$v\", \"installed\": true}]}" ;; esac ;;
+esac
+SH
+cat >"$PY/bin/uv" <<SH
+#!/bin/sh
+echo "uv \$* | \${UV_PYTHON:-none}" >>"$LOG"
+if [ "\$1" = python ]; then
+    p="\$(command -v python)"
+    [ "\$p" != "\${FAKE_UV_REFUSES:-}" ] || p=/bin/sh
+    echo "\$p"
+    exit 0
+fi
+want="\${UV_PYTHON:-uv-own}"
+case " \$* " in
+    *" --check "*)
+        [ -f .venv/pyvenv.cfg ] || exit 1
+        grep -qxF "home = \$want" .venv/pyvenv.cfg || [ "\$want" = uv-own ] || echo "Would replace project environment at: .venv"
+        exit 0
+        ;;
+esac
+mkdir -p .venv && echo "home = \$want" >.venv/pyvenv.cfg
+SH
+chmod +x "$PY"/bin/* "$PY"/3.*/bin/*
+R="$(new_repo mise-python uv)"
+printf '[tools]\npython = "3.1"\n' >"$R/mise.toml"
+with_python() { # <pins.sh arguments...>
+    RC=0
+    OUT="$(cd "$R" && env PATH="$PY/bin:$PATH" FAKE_UV_REFUSES="${REFUSES:-}" bash .cpf/runtime/pins.sh "$@" 2>&1)" || RC=$?
+}
+REFUSES=""
+with_python ensure
+expect "a sync makes .venv with the Python of the mise config" "$(cat "$R/.venv/pyvenv.cfg")" "home = $PY/3.1/bin/python"
+with_python status
+expect "and is current" "$RC" 0
+echo "home = uv-own" >"$R/.venv/pyvenv.cfg"
+with_python status
+expect "a .venv with another Python is stale" "$RC" 1
+# As a stamp of rc.3, which took it for current.
+STAMP="$R/.git/cpf-toolchain.stamp"
+with_python ensure
+cp "$R/.cpf/runtime/VERSION" "$WORK/version.bak"
+for v in the-same another; do
+    echo "home = uv-own" >"$R/.venv/pyvenv.cfg"
+    (cd "$R" && env PATH="$PY/bin:$PATH" CPF_PROJECT_ROOT="$R" CPF_RUNTIME_DIR="$R/.cpf/runtime" \
+        bash -c '. .cpf/runtime/lib/cpf-tools.sh; . .cpf/runtime/lib/cpf-toolchain.sh
+            cpf_toolchain_init; _cpf_tc_state; cpf_toolchain_write_stamp false')
+    [[ "$v" != another ]] || printf '9.9.9-test\n' >"$R/.cpf/runtime/VERSION"
+    with_python status
+    expect "a stamp over a wrong .venv, by $v runtime version" "$RC" "$([[ "$v" == another ]] && echo 1 || echo 0)"
+done
+with_python ensure
+cp "$WORK/version.bak" "$R/.cpf/runtime/VERSION"
+printf '[tools]\npython = "3.2"\n' >"$R/mise.toml"
+with_python status
+expect "another Python in the mise config, installed already: stale" "$RC" 1
+with_python ensure
+expect "and the sync takes it" "$(cat "$R/.venv/pyvenv.cfg")" "home = $PY/3.2/bin/python"
+# Without uv there is no verdict, and none that stays.
+echo "home = uv-own" >"$R/.venv/pyvenv.cfg"
+rm -f "$STAMP"
+mv "$PY/bin/uv" "$PY/uv.off"
+(cd "$R" && PATH="$PY/bin:$SH/sys" bash .cpf/runtime/pins.sh status >/dev/null 2>&1) || true
+expect "without uv no stamp is written" "$([[ -e "$STAMP" ]] && echo stamp || echo none)" none
+mv "$PY/uv.off" "$PY/bin/uv"
+with_python status
+expect "and with uv the wrong Python is found" "$RC" 1
+# requires-python or .python-version rules it out: uv chooses, and the
+# checkout does not stay stale for good.
+REFUSES="$PY/3.2/bin/python"
+rm -rf "$R/.venv" "$STAMP"
+with_python ensure
+expect "a Python the project cannot use is not forced on uv" "$RC $(cat "$R/.venv/pyvenv.cfg")" "0 home = uv-own"
+with_python status
+expect "and that is current" "$RC" 0
+
 # A Stop that waits for a sync uses the mise tools it installed.
 R="$(new_repo mise-wait none)"
 printf '[tools]\nshfmt = "3.10.0"\n' >"$R/mise.toml"

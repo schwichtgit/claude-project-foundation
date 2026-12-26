@@ -309,7 +309,7 @@ check_shellcheck() {
         else
             add_tool shellcheck broken "$CPF_TOOL_SOURCE" "$expected" "${running:-unknown}"
             add_finding broken shellcheck "pinned $expected ($CPF_TOOL_SOURCE) but ${running:-an unknown version} runs" \
-                "reinstall the pinned version (mise install, uv sync --frozen --inexact, or clear the cpf-dev-tools cache)"
+                "reinstall the pinned version (mise install, bash .cpf/runtime/pins.sh ensure, or clear the cpf-dev-tools cache)"
         fi
         return 0
     fi
@@ -333,7 +333,7 @@ check_shellcheck() {
                 "make the pinned version installable: add its release checksums to .cpf/shellcheck-checksums (<version> <os>.<arch> <sha256>), or check that the release download works from here"
         else
             add_finding broken shellcheck "$CPF_TOOL_PIN_ERROR" \
-                "create the environment (uv sync --frozen --inexact) or set up uv in this job"
+                "create the environment (bash .cpf/runtime/pins.sh ensure) or set up uv in this job"
         fi
         return 0
     fi

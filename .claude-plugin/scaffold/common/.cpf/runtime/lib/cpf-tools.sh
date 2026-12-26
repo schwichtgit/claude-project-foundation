@@ -65,7 +65,17 @@ cpf_jq_works() {
         cpf_mise_untrusted "$err"
         CPF_JQ_PROBLEM="$CPF_MISE_ERROR (jq comes from mise; checks cannot run without it)"
     elif grep -qiE 'no version is set|not currently active' <<<"$err"; then
-        CPF_JQ_PROBLEM="jq does not run: $at is a version manager's shim, and no jq version is set here; checks cannot run. Set one (for example: mise use -g jq) or install jq"
+        CPF_JQ_PROBLEM="jq does not run: $at is a version manager's shim, and no jq version is set here; checks cannot run."
+        # A config that mise was told to ignore says nothing: no "not trusted".
+        if [[ "$at" == */mise/shims/* ]] && cpf_mise_declares jq; then
+            if (cd "$CPF_PROJECT_ROOT" && jq -n .) >/dev/null 2>&1 </dev/null; then
+                CPF_JQ_PROBLEM="jq does not run here: it comes from the project's mise config, which counts only inside the project; run this again after: cd $(printf '%q' "$CPF_PROJECT_ROOT")"
+            else
+                CPF_JQ_PROBLEM+=" The project's mise config has jq, but mise does not use that config; review it, then run: cd $(printf '%q' "$CPF_PROJECT_ROOT") && mise trust $(printf '%q' "$(cpf_mise_config)") && mise install"
+            fi
+        else
+            CPF_JQ_PROBLEM+=" Set one (for example: mise use -g jq) or install jq"
+        fi
     else
         # The first line that is not blank.
         err="${err#"${err%%[![:space:]]*}"}"
@@ -693,6 +703,26 @@ _cpf_quietly() {
     wait "$!"
 }
 
+# The Python the environment of the uv project in <dir> has to be made with, as
+# CPF_UV_PYTHON: that of the project's mise config, when it declares one. uv
+# would take a Python of its own before any on PATH. Empty when mise has none
+# to give, and when uv says that the project cannot use it (requires-python, a
+# .python-version): uv's choice stands then. Needs cpf_mise_path_setup.
+CPF_UV_PYTHON=""
+cpf_uv_python() {
+    local found
+    CPF_UV_PYTHON=""
+    command -v uv >/dev/null 2>&1 && cpf_mise_active && cpf_mise_declares python || return 0
+    cpf_mise_which python || return 0
+    found="$(
+        cd "$1" 2>/dev/null || exit 0
+        unset VIRTUAL_ENV UV_PYTHON
+        PATH="${CPF_MISE_PATH%/*}:$PATH" UV_PYTHON_DOWNLOADS=never \
+            uv python find --system --python-preference only-system </dev/null 2>/dev/null
+    )" || found=""
+    [[ -z "$found" || ! "$found" -ef "$CPF_MISE_PATH" ]] || CPF_UV_PYTHON="$CPF_MISE_PATH"
+}
+
 # Resolve a pinned Python tool for a service directory. Sets CPF_TOOL_CMD.
 # A tool the mise config declares comes from mise; when mise has no install
 # of it, CPF_TOOL_PIN_ERROR is set and there is no other source.
@@ -724,11 +754,16 @@ cpf_python_tool() {
         CPF_TOOL_CMD=("$lock_dir/.venv/bin/$tool")
         return 0
     fi
+    command -v uv >/dev/null 2>&1 || return 1
+    # uv makes the environment when there is none.
+    local run=(uv run --frozen --project "$svc_dir")
+    if [[ ! -e "$lock_dir/.venv" ]]; then
+        cpf_uv_python "$lock_dir"
+        [[ -z "$CPF_UV_PYTHON" ]] || run+=(--python "$CPF_UV_PYTHON")
+    fi
     # shellcheck disable=SC2016  # expanded by the inner shell
-    if command -v uv >/dev/null 2>&1 \
-        && _cpf_quietly uv run --frozen --project "$svc_dir" \
-            sh -c '[ -x "$VIRTUAL_ENV/bin/$1" ]' sh "$tool"; then
-        CPF_TOOL_CMD=(uv run --frozen --project "$svc_dir" "$tool")
+    if _cpf_quietly "${run[@]}" sh -c '[ -x "$VIRTUAL_ENV/bin/$1" ]' sh "$tool"; then
+        CPF_TOOL_CMD=("${run[@]}" "$tool")
         return 0
     fi
     return 1

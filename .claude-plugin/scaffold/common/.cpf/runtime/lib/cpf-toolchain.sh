@@ -29,7 +29,8 @@
 #           --extra/--group for each extra or group that holds a linter or
 #           test tool cpf runs, or that is installed already
 #           (_cpf_tc_uv_flags). --inexact: nothing the project installed
-#           another way is removed
+#           another way is removed. With the Python of the mise config, if
+#           it declares one the project can use (cpf_uv_python)
 # A checkout with no step has nothing to sync and is always current.
 #
 # Each step depends only on its own inputs (go.sum and Cargo.lock belong to
@@ -84,14 +85,16 @@
 #   package.json)
 #   So an edit of package.json that leaves the dependencies alone is not
 #   stale, and a dependency that the lockfile lacks is.
-#   uv      for each uv project whose entries differ, the sync command with
+#   uv      for each uv project whose entries differ, or every one when the
+#           mise configs differ, the sync command with
 #           --check and a .venv (an older uv without --check: the marker
 #           exists and is newer than uv.lock and pyproject.toml)
 #   mise    nothing the config declares is missing (`mise ls --missing`;
 #           an untrusted config or a failed listing is no verdict, as in
 #           the mise gate)
 #   custom  none: a changed input is stale
-# Passing re-stamps. With no stamp yet the same checks adopt an install
+# With a mise config, a stamp of another version of this runtime is not proof
+# that the .venv has the Python of that config: uv is asked. Passing re-stamps. With no stamp yet the same checks adopt an install
 # made another way ("adopted": true).
 #
 # Synced commits: $(git rev-parse --git-common-dir)/cpf-toolchain-synced,
@@ -611,6 +614,11 @@ _cpf_tc_step_markers() {
     esac
 }
 
+cpf_toolchain_runtime_version() {
+    ! _cpf_tc_read "$CPF_RUNTIME_DIR/VERSION" || { printf '%s\n' "${_CPF_TC_TEXT%$'\n'}" && return 0; }
+    echo unknown
+}
+
 # Compute CPF_TC_ENTRIES (the stamp key) and CPF_TC_PINS (its part that is
 # not about the installed state). One git hash-object over every file that exists.
 _cpf_tc_state() {
@@ -673,8 +681,7 @@ _cpf_tc_state() {
     done <<<"$hashes"
     CPF_TC_ENTRIES+="$missing"
     steps="${CPF_TC_STEPS[*]:-}"
-    version=unknown
-    ! _cpf_tc_read "$CPF_RUNTIME_DIR/VERSION" || version="${_CPF_TC_TEXT%$'\n'}"
+    version="$(cpf_toolchain_runtime_version)"
     CPF_TC_ENTRIES+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'"runtime=$version"$'\n'
     CPF_TC_PINS+="steps=$steps"$'\n'"node-root=$CPF_TC_NODE_ROOT"$'\n'
     if [[ -n "$CPF_TC_SUB" ]]; then
@@ -985,22 +992,41 @@ cpf_toolchain_uv_flags() {
     [[ "${#CPF_TC_UV_FLAGS[@]}" -eq 0 ]] || printf '%s\n' "${CPF_TC_UV_FLAGS[*]}"
 }
 
+# Run a command with the Python of CPF_UV_PYTHON for uv, if there is one.
+_cpf_tc_uv_env() {
+    if [[ -n "$CPF_UV_PYTHON" ]]; then
+        UV_PYTHON="$CPF_UV_PYTHON" "$@"
+    else
+        "$@"
+    fi
+}
+
 # uv: the sync command with --check (no changes made) and a .venv; without
 # uv, or an older uv without --check (usage error), the marker rule. Extras
 # and groups cpf does not know about are not a reason to call the
 # environment stale (--inexact), and never removed by the sync.
+# Without uv nobody can tell whether .venv has the Python of the mise config:
+# no verdict that a stamp may keep (_CPF_TC_UNSURE).
+_CPF_TC_UNSURE=0
 _cpf_tc_uv_installed() { # <dir>
     local at="$CPF_TC_ROOT/$1" v="$CPF_TC_ROOT/$1/.venv/pyvenv.cfg" out rc=0
     [[ -f "$v" ]] || return 1
+    # uv itself can come from the mise config.
+    cpf_mise_path_setup
     if command -v uv >/dev/null 2>&1; then
         _cpf_tc_uv_flags "$1"
-        out="$(cd "$at" && uv sync --frozen --inexact ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} \
+        cpf_uv_python "$at"
+        out="$(cd "$at" && export UV_PYTHON_DOWNLOADS=never && _cpf_tc_uv_env uv sync --frozen --inexact ${CPF_TC_UV_FLAGS[@]+"${CPF_TC_UV_FLAGS[@]}"} \
             --check </dev/null 2>&1)" || rc=$?
         if [[ "$rc" -eq 0 ]]; then
-            grep -qi 'would create' <<<"$out" && return 1
+            # Another Python: "would replace", with status 0.
+            grep -qiE 'would (create|replace) ' <<<"$out" && return 1
             return 0
         fi
-        [[ "$rc" -eq 2 ]] || return 1
+        # 2 is an older uv without --check, or no Python here to check with.
+        [[ "$rc" -eq 2 ]] && ! grep -qiE 'no interpreter|python download' <<<"$out" || return 1
+    elif cpf_mise_declares python; then
+        _CPF_TC_UNSURE=1
     fi
     [[ "$v" -nt "$at/uv.lock" ]] || return 1
     if [[ -f "$at/pyproject.toml" ]]; then
@@ -1286,7 +1312,7 @@ cpf_toolchain_status() {
     [[ "${#CPF_TC_STEPS[@]}" -gt 0 ]] || return 0
     _cpf_tc_state || return 0
     local stamp text="" key="" old="" have_stamp=0 s step_old step_new
-    local has_mise=0 changed_steps="" stale_steps="" names="" reasons="" known=1 what
+    local has_mise=0 uv_all=0 changed_steps="" stale_steps="" names="" reasons="" known=1 what
     for s in "${CPF_TC_STEPS[@]}"; do
         [[ "$s" == mise ]] && has_mise=1
     done
@@ -1330,11 +1356,19 @@ cpf_toolchain_status() {
         if [[ "$has_mise" -eq 1 && " $changed_steps " != *" mise "* ]]; then
             # Unchanged inputs, but mise installs may still be missing.
             changed_steps+="mise "
+        elif [[ "$has_mise" -eq 1 ]]; then
+            uv_all=1
+        fi
+        # Another mise config can mean another Python, and up to
+        # 0.1.0-alpha.15.rc.3 a stamp did not say that it was the right one.
+        [[ "$has_mise" -eq 0 || $'\n'"$old"$'\n' == *$'\n'"runtime=$(cpf_toolchain_runtime_version)"$'\n'* ]] || uv_all=1
+        if [[ "$uv_all" -eq 1 && " ${CPF_TC_STEPS[*]} " == *" uv "* && " $changed_steps " != *" uv "* ]]; then
+            changed_steps+="uv "
         fi
     fi
     for s in $changed_steps; do
         what="*"
-        [[ "$known" -eq 0 ]] || what="$names"
+        [[ "$known" -eq 0 || "$s$uv_all" == uv1 ]] || what="$names"
         _cpf_tc_step_installed "$s" "$what" && continue
         stale_steps+="$s "
         if [[ "$s" == mise && -n "${_CPF_TC_MISE_MISSING_LIST:-}" ]]; then
@@ -1348,7 +1382,7 @@ cpf_toolchain_status() {
         elif [[ "$text" == *'"adopted": true'* ]]; then
             adopted=true
         fi
-        cpf_toolchain_write_stamp "$adopted" || true
+        [[ "$_CPF_TC_UNSURE" -eq 1 ]] || cpf_toolchain_write_stamp "$adopted" || true
         return 0
     fi
     CPF_TC_STALE_STEPS="${stale_steps% }"

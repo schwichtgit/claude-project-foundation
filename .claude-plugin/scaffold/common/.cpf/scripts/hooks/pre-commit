@@ -200,6 +200,8 @@ if [[ "${#OBJECTS[@]}" -gt 0 ]]; then
     scan_objects 0 "$((${#OBJECTS[@]} - 1))"
 fi
 
+BLOCKED="$ERRORS"
+
 # Lint: the cpf checks runtime (the same checks the Stop hook and CI run),
 # on staged content.
 while IFS= read -r PROJECT; do
@@ -220,7 +222,12 @@ fi
 
 if [[ "$ERRORS" -gt 0 ]]; then
     echo "" >&2
-    echo "Pre-commit failed: $ERRORS issue(s) found." >&2
+    if [[ "$BLOCKED" -gt 0 ]]; then
+        echo "Pre-commit failed: $BLOCKED finding(s) marked SECRET or BLOCKED above, which the summary of the linters does not count." >&2
+        [[ "$ERRORS" -eq "$BLOCKED" ]] || echo "The linters failed too." >&2
+    else
+        echo "Pre-commit failed: see above." >&2
+    fi
     exit 1
 fi
 

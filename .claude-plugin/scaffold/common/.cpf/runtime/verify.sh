@@ -442,6 +442,12 @@ _cpf_excerpt() {
             gsub(/\033\[[0-9;]*[A-Za-z]/, "", s)
             s = tolower(s)
             gsub(/(^|[^0-9.])(0|no) (errors?|failures?|failed|problems?)/, "", s)
+            # A test that passes, a package that is built: "error" is a name.
+            if (s ~ /^test .* \.\.\. (ok|ignored)[ \t]*$/ \
+                || s ~ /^[^ \t]+\.py::.* (passed|skipped|xfail)([ \t]+\[ *[0-9]+%\])?[ \t]*$/ \
+                || s ~ /^[ \t]*(--- (pass|skip): |=== (run|pause|cont|name) |ok [0-9]+ )/ \
+                || (s ~ /^[ \t]*(✓|✔|√) / && s !~ /(✗|✖|✕|×|✘|[1-9][0-9]* (failed|failures?|errors?))/) \
+                || s ~ /^[ \t]*(compiling|checking|building|documenting|downloading|downloaded|fresh) [a-z0-9_-]+ v[0-9][^ \t:]*([ \t]+\([^)]*\))?[ \t]*$/) return 0
             if (s ~ /(^|[^a-z])(errors?|fail|failed|failure|failures|fatal|panic|exception|traceback|cannot|can.t|undefined|unresolved)([^a-z]|$)/ \
                 || s ~ /[a-z](error|exception)([^a-z]|$)/) return 2
             if (s !~ /^[^ \t:]*[a-z][^ \t:]*:[0-9]+(:[0-9]+)?:/ && s !~ /^ *--> [^ ]+:[0-9]+/) return 0
@@ -2281,6 +2287,8 @@ _cpf_python_why() {
     else
         IFS=$'\x1f' read -r kind key pkg <<<"$(_cpf_uv_holder "$tool" "$lock/uv.lock")" || true
         _CPF_RUN="uv sync --frozen --inexact${pkg:+ --package $pkg}"
+        cpf_uv_python "$lock"
+        [[ -z "$CPF_UV_PYTHON" ]] || _CPF_RUN+=" --python $(printf '%q' "$CPF_UV_PYTHON")"
         [[ "$kind" != extra && "$kind" != group ]] || _CPF_RUN+=" --$kind $key"
         if [[ ! -e "$at/.venv" ]]; then
             _CPF_WHY="there is no $env (${name:+$name/}uv.lock lists it)"

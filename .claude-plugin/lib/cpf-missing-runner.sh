@@ -77,7 +77,7 @@ case "$VALUE" in
         ;;
 esac
 if grep -qsFx -- "$MARK" "$APPLIED"; then
-    echo "$KEY: stays \"warn\", as answered before."
+    echo "$KEY: stays \"warn\", as answered before. To change it: set hooks.verify-quality.on_missing_runner to \"fail\" in .cpf/policy.json."
     exit 0
 fi
 
