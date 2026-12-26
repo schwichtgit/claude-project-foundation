@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     one made with another is stale and replaced. uv would prefer a Python of
     its own. If `requires-python` or `.python-version` rules the pinned one
     out, uv chooses. cpf does not apply the `[env]` section of a mise config.
+    A uv too old for `uv sync --check` makes `.venv` with the pinned Python,
+    but cpf cannot tell with it that an existing one has another.
   - Every uv project of the repository belongs to it, not only one at the
     root, each with its own extras and groups. Left out are dependencies,
     fixtures, ignored directories, projects below another cpf project, and
