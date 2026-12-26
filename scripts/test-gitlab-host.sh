@@ -619,6 +619,88 @@ default: { tags: [docker] }
 unit:
   script: [npm test]
 EOF
+image_case "an image through an anchor, extends: and both" nothing <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+.setup: &setup
+  image: foo:1
+.more:
+  extends: .setup
+lint:
+  <<: *setup
+  script: [lint]
+unit:
+  extends: .more
+  script: [npm test]
+EOF
+image_case "an anchor and extends: without an image" added <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+.setup: &setup
+  before_script: [x]
+lint:
+  <<: *setup
+  script: [lint]
+unit:
+  extends: .setup
+  script: [npm test]
+EOF
+image_case "a job name with a colon" added <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+"build:mac":
+  image: foo:1
+  script: [x]
+build:linux:
+  script: [x]
+EOF
+image_case "a list of anchors" nothing <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+.a: &a
+  before_script: [x]
+.b: &b
+  image: foo:1
+unit:
+  <<:
+    - *a
+    - *b
+  script: [npm test]
+EOF
+image_case "a job on one line" refused <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+unit: { script: [npm test] }
+EOF
+image_case "extends: over several lines" refused <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+.a:
+  image: foo:1
+unit:
+  extends: [
+    .a
+  ]
+  script: [npm test]
+EOF
+image_case "extends: out of the file: cannot tell, nothing written" refused <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.yml
+  - local: /other.yml
+unit:
+  extends: .elsewhere
+  script: [npm test]
+EOF
+if grep -q 'cannot tell whether these jobs name an image.*: unit\.' <<<"$ERR"; then pass "and names the job"; else fail "cannot tell: $ERR"; fi
+new_project <<'EOF'
+include:
+  - local: /ci/gitlab/gitlab-ci-base.mise.yml
+unit:
+  script: [npm test]
+EOF
+old_base
+h image-diff "$P"
+if [[ "$RC" -eq 0 && -z "$OUT" ]] && grep -q 'on the mise base' <<<"$ERR"; then pass "on the mise base no node image is offered"; else fail "mise base: $RC $ERR"; fi
 new_project <<'EOF'
 include:
   - local: /ci/gitlab/gitlab-ci-base.yml

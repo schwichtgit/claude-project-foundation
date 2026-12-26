@@ -326,7 +326,7 @@ host_ci() {
     status="${out%%$'\n'*}"
     printf '%s\n' "${out#*$'\n'}"
     if [[ "$status" != added && "$status" != ok ]]; then
-        echo "cpf-gitlab-variant.sh: $src already sets $status; it must be a jdxcode/mise *-debian image, e.g. $MISE_IMAGE" >&2
+        echo "cpf-gitlab-variant.sh: $src already sets $status, which cpf leaves alone: jobs of the project may need it. The jobs of the mise base run in it too and need a jdxcode/mise *-debian image. By hand: give the project's own jobs that image as their image:, then set default: image: $MISE_IMAGE" >&2
     fi
 }
 

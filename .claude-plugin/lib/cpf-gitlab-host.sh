@@ -437,6 +437,103 @@ MERGE_AWK='
     }
 '
 
+# awk functions: where a job gets a key from, itself or through extends: and
+# anchors.
+# shellcheck disable=SC2016  # awk
+RESOLVE_AWK='
+    # The key of a top-level line ("" for none); a job name can hold a colon.
+    function top_key(s) {
+        if (s !~ /^[^ \t\r#{}[-]/ || !match(s, /:([ \t\r]|$)/)) return ""
+        return unquote(substr(s, 1, RSTART - 1))
+    }
+    # The keys of the block of top-level key k into K[k, name] = line.
+    function read_block(k,   j, line, ind, name) {
+        ind = -1
+        for (j = at[k] + 1; j <= stop[k]; j++) {
+            if (!is_content(L[j])) continue
+            line = uncomment(L[j])
+            match(line, /^[ \t]*/)
+            if (ind < 0) ind = RLENGTH
+            if (RLENGTH != ind) continue
+            line = substr(line, ind + 1)
+            if (line !~ /^["\047]?[a-z_<]+["\047]?[ \t]*:/) continue
+            name = line
+            sub(/[ \t]*:.*$/, "", name)
+            name = unquote(name)
+            if (name == "<<" && (k, name) in K) twice[k] = 1
+            K[k, name] = j
+        }
+    }
+    function rest_of(j,   line) {
+        line = uncomment(L[j])
+        sub(/^[^:]*:[ \t]*/, "", line)
+        return line
+    }
+    # The value of a key as a list: a scalar, [a, b], or one item per line.
+    # "?" for what goes on over several lines.
+    function items(k, name,   j, m, line, ind, list) {
+        list = ""
+        if ((k, name) in K) {
+            j = K[k, name]
+            list = rest_of(j)
+            if (list ~ /^\[/ && list !~ /\]/) return "?"
+            match(L[j], /^[ \t]*/)
+            ind = RLENGTH
+            for (m = j + 1; list == "" || m > j + 1; m++) {
+                if (m > stop[k]) break
+                if (!is_content(L[m])) continue
+                line = uncomment(L[m])
+                match(line, /^[ \t]*/)
+                if (RLENGTH < ind || line !~ /^[ \t]*-[ \t]/) break
+                sub(/^[ \t]*-[ \t]+/, "", line)
+                list = list "," line
+            }
+        }
+        return list
+    }
+    # The blocks that k takes keys from, last one first, into P[k, 1..].
+    function parents(k,   m, list, a, x) {
+        if (k in NP) return NP[k]
+        NP[k] = 0
+        list = items(k, "extends") "," items(k, "<<") (k in twice ? ",?" : "")
+        gsub(/[][ \t"\047]/, "", list)
+        m = split(list, a, ",")
+        for (x = m; x >= 1; x--) if (a[x] != "") P[k, ++NP[k]] = a[x]
+        return NP[k]
+    }
+    # The block that sets one of the names (a|b|c) for k: k itself, or what it
+    # extends. "" for none, "?" when that is not in this file.
+    function setter(k, names, depth,   a, x, np, r, p) {
+        if (depth > 9) return "?"
+        np = split(names, a, "|")
+        for (x = 1; x <= np; x++) if ((k, a[x]) in K) return k
+        np = parents(k)
+        for (x = 1; x <= np; x++) {
+            p = P[k, x]
+            if (p ~ /^[*]/) p = (substr(p, 2) in anchor) ? anchor[substr(p, 2)] : "?"
+            r = (p in at) ? setter(p, names, depth + 1) : "?"
+            if (r != "") return r
+        }
+        return ""
+    }
+    # Every top-level block of L[1..n], for the functions above.
+    function read_file(   i, x, key) {
+        for (i = 1; i <= n; i++) {
+            key = top_key(L[i])
+            if (key == "") continue
+            at[key] = i
+            stop[key] = block_end(i)
+            order[++nkeys] = key
+            if (match(uncomment(L[i]), /:[ \t]+&[^ \t]+/)) {
+                key = substr(L[i], RSTART, RLENGTH)
+                sub(/^.*&/, "", key)
+                anchor[key] = order[nkeys]
+            }
+        }
+        for (x = 1; x <= nkeys; x++) read_block(order[x])
+    }
+'
+
 # The jobs of the host file that name no image; then the text with a
 # default image. Refuses what it cannot change.
 # shellcheck disable=SC2016  # awk
@@ -444,24 +541,24 @@ IMAGE_AWK='
     { L[++n] = $0 }
     END {
         eol = (L[1] ~ /\r$/) ? "\r" : ""
+        read_file()
         for (i = 1; i <= n; i++) {
-            if (L[i] !~ /^["\047A-Za-z_.][^:]*:([ \t\r]|$)/) continue
-            key = L[i]
-            sub(/:([ \t\r].*)?$/, "", key)
-            gsub(/["\047]/, "", key)
+            key = top_key(L[i])
+            if (key == "") continue
             last = block_end(i)
             if (key == "image") has = 1
             if (key == "include") inc = last
             if (key == "default") { def = i; def_end = last }
             if (is_reserved(key) || key ~ /^([.]|checks$|commit-standards$|summary$|release$)/) continue
-            job = 0
-            img_line = 0
-            for (j = i; j <= last; j++) {
-                line = uncomment(L[j])
-                if (line ~ /^[ \t]+["\047]?(script|run|extends)["\047]?[ \t]*:/) job = 1
-                if (line ~ /^[ \t]+["\047]?(image|trigger)["\047]?[ \t]*:/) img_line = 1
-            }
-            if (job && !img_line) jobs = jobs (jobs == "" ? "" : ", ") key
+            line = uncomment(L[i])
+            match(line, /:([ \t\r]|$)/)
+            line = substr(line, RSTART + 1)
+            # A job on one line, or an alias of one.
+            if (line ~ /^[ \t]*[{*]/) from = line ~ /(^|[ \t{,])["\047]?(image|trigger)["\047]?[ \t]*:/ ? key : "?"
+            else if (setter(key, "script|run|extends|<<", 0) == "") continue
+            else from = setter(key, "image|trigger", 0)
+            if (from == "") jobs = jobs (jobs == "" ? "" : ", ") key
+            if (from == "?") unsure = unsure (unsure == "" ? "" : ", ") key
         }
         if (def) {
             rest = uncomment(L[def])
@@ -478,7 +575,9 @@ IMAGE_AWK='
             if (rest != "" || (ind != "" && child !~ /^["\047]?[A-Za-z_]+["\047]?[ \t]*:/)) unclear = 1
             if (ind == "") ind = "  "
         }
-        if (has || jobs == "") { print "nothing"; exit }
+        if (has || jobs unsure == "") { print "nothing"; exit }
+        if (unsure != "") print (jobs == "" ? "problem" : "note") ": cpf cannot tell whether these jobs name an image, they take settings from another file, or are written in a way cpf does not follow: " unsure ". The new CI base no longer sets a default image (it was `" img "`): give them one if they have none"
+        if (jobs == "") { print "==text=="; exit }
         print "note: the new CI base no longer sets a default image. These jobs name none and ran in that one: " jobs
         if (unclear || !inc) print "problem: cpf cannot add it safely; add `default: image: " img "`, or an image: to those jobs"
         print "==text=="
@@ -502,85 +601,9 @@ IMAGE_AWK='
 # click. "?": an extends: or an anchor leads out of the file.
 # shellcheck disable=SC2016  # awk
 INTERRUPTIBLE_AWK='
-    # The keys of the block of top-level key k into K[k, name] = line.
-    function read_block(k,   j, line, ind, name) {
-        ind = -1
-        for (j = at[k] + 1; j <= stop[k]; j++) {
-            if (!is_content(L[j])) continue
-            line = uncomment(L[j])
-            match(line, /^[ \t]*/)
-            if (ind < 0) ind = RLENGTH
-            if (RLENGTH != ind) continue
-            line = substr(line, ind + 1)
-            if (line !~ /^["\047]?[a-z_<]+["\047]?[ \t]*:/) continue
-            name = line
-            sub(/[ \t]*:.*$/, "", name)
-            K[k, unquote(name)] = j
-        }
-    }
-    function rest_of(j,   line) {
-        line = uncomment(L[j])
-        sub(/^[^:]*:[ \t]*/, "", line)
-        return line
-    }
-    # The blocks that k takes keys from, last one first, into P[k, 1..].
-    function parents(k,   j, m, line, ind, list, a, x) {
-        if (k in NP) return NP[k]
-        NP[k] = 0
-        list = ""
-        if ((k, "extends") in K) {
-            j = K[k, "extends"]
-            list = rest_of(j)
-            match(L[j], /^[ \t]*/)
-            ind = RLENGTH
-            for (m = j + 1; list == "" || m > j + 1; m++) {
-                if (m > stop[k]) break
-                if (!is_content(L[m])) continue
-                line = uncomment(L[m])
-                match(line, /^[ \t]*/)
-                if (RLENGTH < ind || line !~ /^[ \t]*-[ \t]/) break
-                sub(/^[ \t]*-[ \t]+/, "", line)
-                list = list "," line
-            }
-        }
-        if ((k, "<<") in K) list = list "," rest_of(K[k, "<<"])
-        gsub(/[][ \t"\047]/, "", list)
-        m = split(list, a, ",")
-        for (x = m; x >= 1; x--) if (a[x] != "") P[k, ++NP[k]] = a[x]
-        return NP[k]
-    }
-    # The block that sets one of the names (a|b|c) for k: k itself, or what it
-    # extends. "" for none, "?" when that is not in this file.
-    function setter(k, names, depth,   a, x, np, r, p) {
-        if (depth > 9) return "?"
-        np = split(names, a, "|")
-        for (x = 1; x <= np; x++) if ((k, a[x]) in K) return k
-        np = parents(k)
-        for (x = 1; x <= np; x++) {
-            p = P[k, x]
-            if (p ~ /^[*]/) p = (substr(p, 2) in anchor) ? anchor[substr(p, 2)] : "?"
-            r = (p in at) ? setter(p, names, depth + 1) : "?"
-            if (r != "") return r
-        }
-        return ""
-    }
     { L[++n] = $0 }
     END {
-        for (i = 1; i <= n; i++) {
-            if (L[i] !~ /^["\047A-Za-z_.][^:]*:([ \t\r]|$)/) continue
-            key = L[i]
-            sub(/:([ \t\r].*)?$/, "", key)
-            key = unquote(key)
-            at[key] = i
-            stop[key] = block_end(i)
-            order[++nkeys] = key
-            if (match(uncomment(L[i]), /:[ \t]+&[^ \t]+/)) {
-                key = substr(L[i], RSTART, RLENGTH)
-                sub(/^.*&/, "", key)
-                anchor[key] = order[nkeys]
-            }
-        }
-        for (x = 1; x <= nkeys; x++) read_block(order[x])
+        read_file()
         # The project has decided about it, for the whole pipeline.
         if ("workflow" in at)
             for (i = at["workflow"]; i <= stop["workflow"]; i++)
@@ -707,7 +730,7 @@ case "$CMD" in
         includes_base || exit 0
         base="$DIR/$(variant base "$(variant active "$DIR")")"
         grep -qs '^# Feature level: current' "$base" || exit 0
-        jobs="$(LC_ALL=C awk "$CPF_GITLAB_AWK$RULES_AWK$INTERRUPTIBLE_AWK" "$HOST")"
+        jobs="$(LC_ALL=C awk "$CPF_GITLAB_AWK$RULES_AWK$RESOLVE_AWK$INTERRUPTIBLE_AWK" "$HOST")"
         [[ -n "$jobs" ]] || exit 0
         echo "These jobs of .gitlab-ci.yml are not interruptible: $jobs. Once one of them has started, a newer push does not cancel the merge request pipeline any more: it runs to the end. No check is lost, only runner time. If a job may be stopped halfway (a deployment may not), add \"interruptible: true\" to its rule for merge requests."
         if [[ "$jobs" == *"(?)"* ]]; then
@@ -717,6 +740,10 @@ case "$CMD" in
     *)
         installed="$DIR/$(variant base default)"
         image=""
+        if [[ "$(variant active "$DIR")" == mise ]]; then
+            say "the project is on the mise base, whose image .gitlab-ci.yml names itself: nothing to change"
+            exit 0
+        fi
         if ! includes_base; then
             say "$HOST does not include the cpf base, so none of its jobs gets an image from there: nothing to change"
             exit 0
@@ -728,7 +755,7 @@ case "$CMD" in
             say "the installed base sets no default image: nothing to change"
             exit 0
         fi
-        if ! compute "$IMAGE_AWK" -v img="$image"; then
+        if ! compute "$RESOLVE_AWK$IMAGE_AWK" -v img="$image"; then
             exit 1
         fi
         if [[ -z "$TEXT" ]]; then
