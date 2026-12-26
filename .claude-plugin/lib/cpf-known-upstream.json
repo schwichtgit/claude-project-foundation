@@ -4,7 +4,7 @@
     "18cf9154b53b2ff297b0c7a9be0c68bc87431359c4a304298e3be174a891138f"
   ],
   ".cpf/runtime/VERSION": [
-    "a7eeeb9930072657c4ba33d8646794b9b1531bf19bbfad5f30e90e973b958644",
+    "59e5b66d8787e63ab8377d205c772e79370f9a239b1c1fb6efaf5fa53e656b39",
     "f42aa323cd0630932d71ff1fefc517cf2364238dbdbe1c7d49970abcc5582fe1"
   ],
   ".cpf/runtime/commit-check.sh": [
@@ -32,7 +32,7 @@
     "cd4bf540e2b6529cc046995408873f1b0b08194741c6e4e3bc8bf55faacc1023"
   ],
   ".cpf/runtime/lib/cpf-toolchain.sh": [
-    "4eccd6ecadce89fd84e60739c6d7fbd2ce70a20aa73a3d7b7bff9a09def590dc"
+    "8d4f24668d9cf395ae0ed180255d1677b86118718b796a55b758e33e808638e3"
   ],
   ".cpf/runtime/lib/cpf-tools.sh": [
     "309d008053d006dbdbfc0f7e9ad58d2dbc419d6e9876c7dec8ac276e083a18af",
@@ -45,7 +45,7 @@
     "45c56c738888b21689cea5228960ee875e5253339cad3d1818d9ad176275e467"
   ],
   ".cpf/runtime/report.sh": [
-    "5cda3f8fdff4e9fc3206185880358371e5c9632999d90ec348ca2ce94fa1fceb"
+    "e0ed15f24d7235e45a3ec716d1123ac21034aff276a41f513b8a8d61d5364b74"
   ],
   ".cpf/runtime/verify.sh": [
     "4ec37fa066e6bcbd55da1fdee9b7d0d332ad7a7f87d79b3fc1fbbc3b87e02ed2",
@@ -53,8 +53,8 @@
   ],
   ".cpf/scripts/doctor.sh": [
     "4068507cdac7440c8364ad930e68bc6452cfbdcabdc654212de9cd4df011a3b5",
-    "6a1e1bed2ba3e24271b8bc2c0750ec09f6bfdb17498f34197379e8bbdc3d023d",
     "7b80a75aef69112ed09491cf14c2f3055212ff0a39c07ca927e4c49678db3b80",
+    "a897af148b610be26dc4cba08c06a53d285344fd9d6323fa460abda356363f3b",
     "c3f4c869a866cc6fbc76bdbcdc81618d7eda6e5859ef7a36f72fc283a574f5fd"
   ],
   ".cpf/scripts/hooks/commit-msg": [
