@@ -658,6 +658,7 @@ check "a policy without a prettier include formats nothing" 0 test -z "$(args_fo
 rm "$FMT/.prettierrc"
 # ruff and black: the project's settings, and the oldest Python it supports.
 PYP="$FMT/py"
+mkdir -p "$PYP/.cpf"
 mkdir -p "$PYP/.venv/bin" "$PYP/svc" "$FMT/xdg/ruff"
 # shellcheck disable=SC2016  # expanded by the stub
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$FMT_LOG"\n' >"$PYP/.venv/bin/ruff"
@@ -771,7 +772,19 @@ stop_in format-changed.sh '{"session_id":"s-1"}'
 check "format-changed says and does nothing" 0 test "$RC:$OUT" = "0:"
 stop_in toolchain-session.sh "{\"hook_event_name\":\"SessionStart\",\"cwd\":\"$NS/p\"}"
 check "the start of a session installs nothing" 0 test "$RC:$OUT:$(ls -d "$NS/p/node_modules" 2>/dev/null)" = "0::"
+# shellcheck disable=SC2016  # expanded by the stub
+printf '#!/bin/bash\nprintf formatted >"${@: -1}"\n' >"$NS/gofmt"
+chmod +x "$NS/gofmt"
+echo x >"$NS/p/a.go"
+edit_in() { # an edit of a.go
+    (cd "$NS/p" && CLAUDE_PROJECT_DIR="$NS/p" PATH="$NS:$PATH" bash "$HOOKS_ABS/post-edit.sh" \
+        <<<"{\"tool_input\":{\"file_path\":\"$NS/p/a.go\"}}") >/dev/null 2>&1
+}
+edit_in
+check "an edited file is left as it is" 0 test "$(cat "$NS/p/a.go")" = x
 mkdir "$NS/p/.cpf"
+edit_in
+check "with .cpf/ it is formatted" 0 test "$(cat "$NS/p/a.go")" = formatted
 stop_in verify-quality.sh '{"session_id":"s-4","stop_hook_active":true}'
 check "with .cpf/: a stop that is let through after a block says it was not checked" 0 grep -q 'systemMessage.*this stop was not checked' <<<"$OUT"
 check "and passes" 0 test "$RC" -eq 0

@@ -6,7 +6,8 @@ set -uo pipefail
 
 # PostToolUse hook for Write/Edit. Auto-formats the edited file using the
 # shared formatter dispatch, if it is a file of the project that the checks
-# cover: see _formatter-dispatch.sh.
+# cover: see _formatter-dispatch.sh. Without a .cpf/ in the file's project it
+# does nothing.
 #
 # INFRA-019:
 #   - Sources cpf-policy.sh so the dispatch consults per-tool exclude lists
@@ -29,6 +30,7 @@ cat >"$INPUT_FILE"
 RC=0
 FILE_PATH="$(cpf_hook_fields "$INPUT_FILE" file_path)" || RC=$?
 if [[ "$RC" -eq 3 ]]; then
+    cpf_hook_set_up "$(cpf_hook_project_root "$PWD" session)" || exit 0
     cpf_hook_user_note "no working jq or python3; the edited file was not formatted (run /cpf:specforge doctor)"
     exit 0
 fi
@@ -44,6 +46,7 @@ POLICY_LIB="$CPF_HOOK_LIB_DIR/cpf-policy.sh"
 # edited file, which in a git worktree is not CLAUDE_PROJECT_DIR.
 CLAUDE_PROJECT_DIR="$(cpf_hook_project_root "$(dirname -- "$FILE_PATH")")"
 export CLAUDE_PROJECT_DIR
+cpf_hook_set_up "$CLAUDE_PROJECT_DIR" || exit 0
 
 # REMOVE AT v0.2.0
 LEGACY_MODE=0

@@ -60,9 +60,9 @@ if ! cpf_hook_set_up "$PROJECT_ROOT"; then
         mkdir "$SHOWN" 2>/dev/null || [[ ! -d "$SHOWN" ]] || exit 0
     fi
     if [[ -f "$PROJECT_ROOT/.specforge-version" ]]; then
-        cpf_hook_user_note "this project was set up with an old cpf and has no .cpf/, so nothing is checked at the end of a turn. To get the checks: /cpf:specforge upgrade"
+        cpf_hook_user_note "this project was set up with an old cpf and has no .cpf/, so cpf checks and formats nothing here; only its guards are active. To get the checks: /cpf:specforge upgrade"
     else
-        cpf_hook_user_note "this project has no .cpf/, so cpf checks nothing at the end of a turn. To set the checks up: /cpf:specforge init"
+        cpf_hook_user_note "this project has no .cpf/, so cpf checks and formats nothing here; only its guards are active. To set the checks up: /cpf:specforge init"
     fi
     exit 0
 fi

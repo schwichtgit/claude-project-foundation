@@ -231,11 +231,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on GitHub may have 65 characters, which leaves room for "(#N)". GitLab adds
   no number: merge request titles may have 72.
 - In a project without a `.cpf/` directory the plugin checks, formats and
-  installs nothing any more at the end of a turn or the start of a session;
-  one message per session says so. Before, it linted the whole repository,
-  also one with another quality gate. Run `/cpf:specforge init` to get the
-  checks, or `upgrade` in a project set up before alpha.12. The guards
-  against dangerous commands and edits of sensitive files work everywhere.
+  installs nothing any more: not after an edit, not at the end of a turn, not
+  at the start of a session. One message per session says so. Before, it linted
+  the whole repository and reformatted edited files, also in a project with
+  another quality gate. Run `/cpf:specforge init` to get the checks, or
+  `upgrade` in a project set up before alpha.12. The guards against dangerous
+  commands and edits of sensitive files, and the pull request rules, work
+  everywhere.
 - After a Stop hook has blocked, the next stop is let through unchecked, as
   before; a message now says so.
 - `cpf-policy.sh validate` rejects unknown top-level keys and wrong types,

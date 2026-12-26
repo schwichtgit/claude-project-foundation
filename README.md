@@ -90,9 +90,9 @@ What runs:
 Other hooks block destructive shell commands and edits to sensitive
 files, format files on save, and point out a pending upgrade.
 
-Without a `.cpf/` directory cpf checks nothing at the end of a turn, and a
-message says so. The guards against dangerous commands and edits of
-sensitive files work there too, and files are formatted on save. After Stop
+Without a `.cpf/` directory cpf checks, formats and installs nothing, and a
+message says so once per session. Only the guards against dangerous commands
+and edits of sensitive files and the pull request rules work there. After Stop
 has blocked once, Claude Code's next stop goes through unchecked, which a
 message says too.
 

@@ -48,10 +48,9 @@ cpf_hook_project_root() {
     }
 }
 
-# The plugin is loaded in every project of its user. What runs at the end of a
-# turn, and the installs at the start of a session, are for the projects cpf was
-# set up in: those with a .cpf/. The guards (validate-bash, protect-files) work
-# everywhere.
+# The plugin is loaded in every project of its user. The checks, the formatting
+# and the installs are for the projects cpf was set up in: those with a .cpf/.
+# The guards (validate-bash, protect-files) and validate-pr work everywhere.
 cpf_hook_set_up() { [[ -d "$1/.cpf" ]]; }
 
 cpf_runtime_dir() {
