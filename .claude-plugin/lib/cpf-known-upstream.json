@@ -35,7 +35,7 @@
     "8584846728c979c7689fa58d50926467c146201979a5c54855c2aa6986860222"
   ],
   ".cpf/runtime/lib/cpf-tools.sh": [
-    "309d008053d006dbdbfc0f7e9ad58d2dbc419d6e9876c7dec8ac276e083a18af",
+    "a3cbccbecd615ddbaf252fcc38e876e5ed74c7c5dc38a943151b2c3f74c9caf5",
     "e0f7f229d78b4c009c7f80296caafef60c0191864c3d651ed178f03571e2624c"
   ],
   ".cpf/runtime/lib/cpf-trigger.sh": [
@@ -48,7 +48,7 @@
     "e0ed15f24d7235e45a3ec716d1123ac21034aff276a41f513b8a8d61d5364b74"
   ],
   ".cpf/runtime/verify.sh": [
-    "4ec37fa066e6bcbd55da1fdee9b7d0d332ad7a7f87d79b3fc1fbbc3b87e02ed2",
+    "bfcdbb7c46dfc6cd4809624aa0a33774cf796f081d5f17e43ed05cd6fac9948c",
     "e440534dcc7fcc8ed4b981dfcf59cb5fd46f9ca3ca83fd062cf292e72a102937"
   ],
   ".cpf/scripts/doctor.sh": [
