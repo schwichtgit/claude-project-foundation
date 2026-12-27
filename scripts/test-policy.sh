@@ -406,6 +406,23 @@ fi
 # Brace alternatives are expanded by the loader; what it cannot expand, the
 # validator rejects.
 echo ""
+echo "=== globs: /**/ is any number of directories, also none ==="
+glob_case() { # <yes|no> <path> <glob>
+    local got=no
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    ! bash -c '. "$1/lib/cpf-tools.sh"; cpf_path_matches_any "$2" "$3"' _ \
+        "$REPO_ROOT/.claude-plugin/scaffold/common/.cpf/runtime" "$2" "$3" || got=yes
+    if [[ "$got" == "$1" ]]; then pass "$3 and $2: $1"; else fail "$3 and $2: $got, not $1"; fi
+}
+glob_case yes src/a.js 'src/**/*.js'
+glob_case yes src/x/y/a.js 'src/**/*.js'
+glob_case no lib/src/a.js 'src/**/*.js'
+glob_case yes a/b/x/c 'a/**/b/**/c'
+glob_case yes a/x/b/c 'a/**/b/**/c'
+glob_case no a/c 'a/**/b/**/c'
+glob_case yes src/a.js '**/src/**/*.js'
+glob_case no ab 'a/**/b'
+echo ""
 echo "=== braces in globs ==="
 braces() { # <glob as JSON string text> <expected list, comma separated, or "invalid">
     local file got

@@ -410,14 +410,21 @@ _cpf_descendants() {
 # --- Glob matching ----------------------------------------------------------
 
 # Match a path against one glob with bash `[[ == ]]` (`*` crosses `/`).
-# `**/x` also matches top-level `x`; `dir/**` also matches `dir` itself.
+# `**/x` also matches top-level `x`, `dir/**/x` also `dir/x`; `dir/**` also
+# matches `dir` itself.
 cpf_glob_match() {
-    local path="$1" glob="$2"
+    local path="$1" glob="$2" pre
     [[ -z "$glob" ]] && return 1
     # shellcheck disable=SC2053  # intentional unquoted glob pattern
     if [[ $path == $glob ]]; then
         return 0
     fi
+    # Each /**/ in turn as one slash.
+    pre="$glob"
+    while [[ "$pre" == */\*\*/* ]]; do
+        pre="${pre%/\*\*/*}"
+        ! cpf_glob_match "$path" "$pre/${glob#"$pre"/\*\*/}" || return 0
+    done
     if [[ "$glob" == */\*\* ]]; then
         local trimmed="${glob%/\*\*}"
         # shellcheck disable=SC2053

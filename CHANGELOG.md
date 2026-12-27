@@ -160,6 +160,11 @@ alpha.14: read "Changed" and "Upgrading" first.
 - mypy, pytest and cargo run in the service's directory, so its own
   configuration applies. ESLint configs in a directory without a
   `package.json` are used.
+- `src/**/*.js` in a policy selects `src/a.js` too. Files directly in `src/`
+  were skipped without a word, so new findings can show up.
+- ESLint runs with its own default settings: a suppressions file counts only
+  where ESLint looks for it by itself. Exclude files with old findings in the
+  `eslint` section of the policy.
 - Policy globs accept `{a,b}`; they matched nothing before. A range or an
   unclosed brace is refused.
 - The built-in walk names nested projects whose tests it does not run, and
@@ -245,7 +250,8 @@ alpha.14: read "Changed" and "Upgrading" first.
 - After a Stop hook has blocked, the next stop is let through unchecked, as
   before; a message now says so.
 - `cpf-policy.sh validate` rejects unknown top-level keys and wrong types,
-  and accepts `test_failures`.
+  and accepts `test_failures`. The checks warn about unknown fields and wrong
+  values in the policy: a misspelled `include` could turn a linter off.
 - On main, commits with only deletions or renames are blocked too.
 - A linter that `.cpf/policy.json` turns on, with files to check but no
   installed copy, fails at Stop and commit as it already did in CI. Before,

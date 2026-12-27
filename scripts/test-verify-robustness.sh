@@ -160,6 +160,21 @@ if [[ "$OUT" != *"a ::error::x"* ]]; then
 else
     pass "carriage returns are replaced in tool output"
 fi
+# A typo in the policy is no silent one; a section without a severity is fine.
+new_project typo '{"shellcheck": {"severity": "eror", "inclued": ["x"]}, "verify-quality": {"severity": "error", "orchestrator": "none"}}'
+for b in agent git ci; do
+    verify "$b"
+    want "$b: a typo in the policy warns" 0 "WARN: .cpf/policy.json has settings cpf does not know" \
+        'invalid severity "eror"' 'unknown field "inclued"'
+done
+if [[ "$(jq -r '.gates[] | select(.id == "policy") | .verdict' "$P/.git/cpf-verify-report.json")" == warn ]]; then
+    pass "and is in the record"
+else
+    fail "the record lacks the policy warning: $(jq -c '.gates' "$P/.git/cpf-verify-report.json")"
+fi
+new_project nosev '{"verify-quality": {"test_failures": "warn"}}'
+verify agent
+not_in_out "a section without a severity is fine" "does not know"
 # A long output: the first errors and the end, and where the rest is.
 new_project long '{"verify-quality": {"severity": "error", "orchestrator": "custom", "custom_command": "bash long.sh"}}'
 cat >"$P/long.sh" <<'EOF'

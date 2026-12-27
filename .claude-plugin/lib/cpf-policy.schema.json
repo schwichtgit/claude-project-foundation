@@ -103,7 +103,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Glob patterns selecting files in scope. `*` also matches `/`. Alternatives in braces (**/*.{json,yml}) are expanded; ranges ({1..3}) and unclosed braces are rejected. The file sets hold at every boundary."
+          "description": "Glob patterns selecting files in scope. `*` also matches `/`, and `/**/` also a single slash: src/**/*.js selects src/a.js. Alternatives in braces (**/*.{json,yml}) are expanded; ranges ({1..3}) and unclosed braces are rejected. The file sets hold at every boundary."
         },
         "exclude": {
           "type": "array",

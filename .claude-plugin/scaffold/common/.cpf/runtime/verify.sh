@@ -2897,10 +2897,12 @@ run_language_lint() {
 # Run setup
 # ---------------------------------------------------------------------------
 
-# Stop when .cpf/policy.json exists but cannot be used. Checks the shape
-# the runtime reads; pins.sh and init validate the values.
+# Stop when .cpf/policy.json exists but cannot be used. A wrong value or an
+# unknown field only warns: a wrong value counts as the strict default, but a
+# misspelled "include" can turn a linter off. A section without a severity is
+# fine.
 _cpf_check_policy_file() {
-    local file="${CPF_POLICY_FILE:-$PROJECT_ROOT/.cpf/policy.json}" problem
+    local file="${CPF_POLICY_FILE:-$PROJECT_ROOT/.cpf/policy.json}" problem line
     [[ -e "$file" || -L "$file" ]] || return 0
     # bad_glob: unsupported braces in a glob, which would match nothing.
     # shellcheck source=lib/cpf-policy.sh
@@ -2926,6 +2928,17 @@ _cpf_check_policy_file() {
         CHECKS_RUN=$((CHECKS_RUN + 1))
         _cpf_abort "$file cannot be used; fix it, no linter can be read from it" "$problem"
     fi
+    declare -F cpf_validate_policy >/dev/null || return 0
+    # Under pipefail the status is that of the validator, too.
+    problem="$(cpf_validate_policy "$file" 2>&1 | grep '^  - ' | grep -v 'missing required field "severity"')" || true
+    [[ -n "$problem" ]] || return 0
+    _cpf_gate_begin policy "Policy file"
+    CHECKS_RUN=$((CHECKS_RUN + 1))
+    WARNINGS=$((WARNINGS + 1))
+    _CPF_GATE_LOG="WARN: .cpf/policy.json has settings cpf does not know"$'\n'"$problem"$'\n'
+    _cpf_say "  WARN: .cpf/policy.json has settings cpf does not know; they have no effect:" >&2
+    while IFS= read -r line; do _cpf_say "  $line"; done <<<"$problem" >&2
+    _cpf_gate_end
 }
 
 # Settings of the verify-quality section that hold at every boundary.
