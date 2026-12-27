@@ -3,8 +3,8 @@
   "name": "claude-project-foundation",
   "description": "Development tooling for the Claude Project Foundation scaffold.",
   "devDependencies": {
-    "markdownlint-cli2": "0.24.2",
-    "prettier": "3.10.2"
+    "markdownlint-cli2": "0.25.0",
+    "prettier": "3.10.3"
   },
   "scripts": {
     "format": "bash scripts/lint.sh --fix prettier markdownlint",
