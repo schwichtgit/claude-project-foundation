@@ -162,6 +162,9 @@ scan_case() {
 while read -r want name value; do
     scan_case "$want" "$name" "$value"
 done <<'CASES'
+clean passwd root:x:0:0:root:/root:/sbin/nologin\nnobody:x:65534:65534:
+found passwd root:$6$c5lGnd4f$8Hqk2:0:0:root:/root:/bin/sh
+found passwd x9Rd83ndRQq
 clean T test-T-12345
 clean T T-1234567890
 clean T my-T-1234
@@ -403,6 +406,17 @@ if [[ "$LAST_RC" -ne 0 && "$(grep -c 'SECRET:' <<<"$LAST_OUT")" -eq 3 ]] \
 else
     fail "three secrets in 1000 files (rc=$LAST_RC): $LAST_OUT"
 fi
+printf '%s = "%s"\n' "$kw" "s3cr3tvalue9" >"$R/made-up.py"
+git -C "$R" add made-up.py
+stock_hook
+if grep -q 'A made-up value passes when it says so' <<<"$LAST_OUT"; then
+    pass "a credential assignment: the message has a way out for made-up values"
+else
+    fail "no way out for made-up values: $LAST_OUT"
+fi
+git -C "$R" rm -qf --cached made-up.py
+rm -f "$R/made-up.py"
+stock_hook
 if grep -q 'Pre-commit failed: 3 finding(s) marked SECRET or BLOCKED above' <<<"$LAST_OUT"; then
     pass "the last line says that the linters' summary does not count them"
 else

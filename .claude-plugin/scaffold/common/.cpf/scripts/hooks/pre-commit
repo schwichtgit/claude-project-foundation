@@ -151,7 +151,10 @@ scan_objects() {
         return 0
     fi
     case "$rc" in
-        0) echo "  SECRET: $kind in ${NAMES[first]}" >&2 ;;
+        0)
+            echo "  SECRET: $kind in ${NAMES[first]}" >&2
+            [[ "$kind" != *assignment* ]] || ASSIGNED=1
+            ;;
         3) echo "BLOCKED: cannot read the staged content of ${NAMES[first]}" >&2 ;;
         *) echo "  SECRET: ${NAMES[first]} could not be scanned (exit $rc)" >&2 ;;
     esac
@@ -162,6 +165,7 @@ scan_objects() {
 echo "Pre-commit: checking staged files..."
 OBJECTS=()
 NAMES=()
+ASSIGNED=0
 
 while IFS= read -r -d '' record && IFS= read -r -d '' file; do
     # A file name may hold control characters: one line per message.
@@ -222,6 +226,9 @@ fi
 
 if [[ "$ERRORS" -gt 0 ]]; then
     echo "" >&2
+    if [[ "$ASSIGNED" -eq 1 ]]; then
+        echo "A made-up value passes when it says so (it contains example, dummy or placeholder). A real one belongs outside the repository." >&2
+    fi
     if [[ "$BLOCKED" -gt 0 ]]; then
         echo "Pre-commit failed: $BLOCKED finding(s) marked SECRET or BLOCKED above, which the summary of the linters does not count." >&2
         [[ "$ERRORS" -eq "$BLOCKED" ]] || echo "The linters failed too." >&2

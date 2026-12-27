@@ -1042,6 +1042,23 @@ if [[ ! -e "$R/.git/hooks/pre-commit.cpf-chained" ]] && ! grep -q chained <<<"$O
 else
     fail "legacy pre-commit: $OUT"
 fi
+# A cpf hook with a rule of the project's own.
+printf '# our own rule\n' >>"$R/.git/hooks/pre-commit"
+cp "$R/.git/hooks/pre-commit" "$WORK/edited-hook"
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)"
+if cmp -s "$WORK/edited-hook" "$R/.git/hooks/pre-commit.cpf-previous" \
+    && cmp -s "$R/.cpf/scripts/hooks/pre-commit" "$R/.git/hooks/pre-commit" \
+    && grep -q 'Installed: pre-commit (the one before is kept as pre-commit.cpf-previous)' <<<"$OUT"; then
+    pass "an edited cpf hook is replaced, kept and reported"
+else
+    fail "an edited cpf hook: $OUT"
+fi
+OUT="$(cd "$R" && bash .cpf/scripts/install-hooks.sh 2>&1)"
+if cmp -s "$WORK/edited-hook" "$R/.git/hooks/pre-commit.cpf-previous" && ! grep -q previous <<<"$OUT"; then
+    pass "running it again leaves the kept one alone"
+else
+    fail "installed again: $OUT"
+fi
 
 # --- 7. SessionStart / CwdChanged plugin hook -----------------------------------------
 echo "=== session hook ==="

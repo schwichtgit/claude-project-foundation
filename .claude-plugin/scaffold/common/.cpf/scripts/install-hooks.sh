@@ -406,6 +406,12 @@ for hook in "${HOOKS[@]}"; do
     if [[ -e "$chained" ]] && is_cpf_hook "$dst.legacy" && [[ "$(kind_of "$chained")" == pre-commit ]]; then
         rm -f "$dst.legacy"
     fi
+    # An older cpf hook, or one the project has edited: nobody can tell here.
+    # In the repository's own tree git has it.
+    if [[ "$PLACE" != tree ]] && is_cpf_hook "$dst" && ! cmp -s "$HOOKS_DIR/$hook" "$dst"; then
+        cp -p "$dst" "$dst.cpf-previous"
+        note+=" (the one before is kept as $hook.cpf-previous)"
+    fi
     install_copy "$hook" "$dst"
     if [[ "$PLACE" == tree ]]; then
         note+=" (in $GIT_HOOKS_DIR: commit it)"

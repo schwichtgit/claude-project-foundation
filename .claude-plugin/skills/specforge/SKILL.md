@@ -558,7 +558,8 @@ copy when the project has no `.cpf/runtime/verify.sh`.
 
     The `apply` command of step 6 sets the executable bit itself. Run
     `chmod +x` only on another copied file whose scaffold copy has it:
-    libraries that are only sourced ship without.
+    libraries that are only sourced ship without. When the command says that
+    prettier is not installed, run it again after the toolchain is synced.
 
 13. **Auto-run install-hooks.sh:**
 
@@ -620,9 +621,13 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     cd "${CLAUDE_PROJECT_DIR}" && bash .cpf/runtime/verify.sh --boundary ci
     ```
 
-    Exit 2 means that the first pull request would fail: name the files and
-    offer to fix their format. That may change the layout of `package.json`,
-    not its pins. On no, list them in the summary.
+    Exit 2 means that the first pull request would fail: give the number of
+    findings per tool, name the files and offer to fix their format. That may
+    change the layout of `package.json`, not its pins. For a tool with many
+    findings that the project never used before, offer `"severity": "warning"`
+    in its section of `.cpf/policy.json` as the start. On no, list them in the
+    summary. Say that these fixes belong in the same commit as the files of
+    init: the commit hook checks every file of a linter whose policy changed.
 
 15. **Version tracking:** Write the plugin version, which this
     prints, to `.specforge-version` at the project root. Write the selected
@@ -632,7 +637,11 @@ copy when the project has no `.cpf/runtime/verify.sh`.
     jq -r .version "${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json"
     ```
 
-16. **Summary:** Print file counts (copied, skipped), the
+16. **Summary:** Name old copies of cpf that the project still has and
+    nothing uses any more (`scripts/hooks/`, `scripts/install-hooks.sh`,
+    `scripts/doctor.sh`, `prompts/`, `ci/principles/`, `CLAUDE.md.template`),
+    if there are any. Say that the old `scripts/install-hooks.sh` would replace
+    the new git hooks; delete nothing. Print file counts (copied, skipped), the
     selected CI platform, and next steps including:
     "Run `/cpf:specforge constitution` to define your
     project principles."

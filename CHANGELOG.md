@@ -180,8 +180,8 @@ alpha.14: read "Changed" and "Upgrading" first.
 - `pins.sh report` scans only the CI files of the project's platform
   (`.specforge-ci-platform`), and names the directory to set as `node.root`
   when the node linters are pinned below the root.
-- `golangci-lint` runs only where the project configures it
-  (`.golangci.*` or mise), and fails per `on_missing_runner` when it is
+- `golangci-lint` runs only where the project configures it (`.golangci.*` or
+  mise, not `.tool-versions`), and fails per `on_missing_runner` when it is
   configured but missing. Otherwise `go vet` runs.
 - Lockfiles written by npm, pnpm, yarn and bun are no longer
   format-checked, formatted, or parsed as YAML, unless a policy include
@@ -586,7 +586,8 @@ alpha.14: read "Changed" and "Upgrading" first.
   lockfile. Failing tests block Stop only; neither the commit hook nor cpf's
   CI job runs them. Each message names the fix.
 - `install-hooks.sh` keeps hooks other tools installed (git-lfs) and runs
-  them first; it no longer overwrites them.
+  them first; it no longer overwrites them. A cpf hook it replaces is kept as
+  `<hook>.cpf-previous`: move rules of your own out of it.
 - Projects that came from alpha.10 may still have the old copies
   `scripts/hooks/`, `scripts/install-hooks.sh` and `scripts/doctor.sh`.
   cpf no longer uses them, and shellcheck 0.12 reports the old

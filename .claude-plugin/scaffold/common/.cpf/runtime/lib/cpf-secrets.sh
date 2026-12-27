@@ -109,6 +109,8 @@ _cpf_secret_kind() {
             if (v ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// && v !~ /:[^\/@]+@/) return 0
             if (v ~ /^[.~@]*\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]*$/) return 0
             if (wordy(v)) return 0
+            # A line of /etc/passwd without a password hash.
+            if (v ~ /^[a-z_][a-z0-9_-]*:[x*!]*:[0-9]+:[0-9]*:/ && v !~ /[$]/) return 0
             # The value repeats the name; "password1!" is still a password.
             name = tolower(substr(hit, 1, RSTART - 1))
             name = name ~ /^passw/ ? "passw" : name ~ /^token/ ? "token" : name ~ /^secret[^_a-z-]/ ? "secret" : "key"
