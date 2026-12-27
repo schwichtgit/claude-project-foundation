@@ -5,5 +5,6 @@
 #
 # shellcheck: installed from the upstream release by scripts/shellcheck.sh
 # (checksums live there), never from apt/brew. 0.9.0 and 0.11.0 disagree
-# on findings (SC2317 vs SC2329).
-shellcheck 0.11.0
+# on findings (SC2317 vs SC2329); 0.12.0 adds SC2337 (grep -q under
+# pipefail), the check that downstream projects now run.
+shellcheck 0.12.0

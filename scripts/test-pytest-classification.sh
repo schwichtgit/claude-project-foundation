@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-026: pytest-exit-code-classification acceptance tests. Each of the
 # 7 testing_steps from feature_list.json maps to one or more assertions
 # below. Fixtures live in a single mktemp_d workdir. Real pytest is never
@@ -10,8 +14,11 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Pinned shellcheck (.tool-versions); never the OS binary.
 SHELLCHECK="$REPO_ROOT/scripts/shellcheck.sh"
-HOOK="$REPO_ROOT/.claude-plugin/hooks/verify-quality.sh"
-POLICY_LIB="$REPO_ROOT/.claude-plugin/lib/cpf-policy.sh"
+# CPF_TEST_PLUGIN=<dir>: another copy of .claude-plugin (to see a test fail
+# on an older runtime).
+PLUGIN="${CPF_TEST_PLUGIN:-$REPO_ROOT/.claude-plugin}"
+HOOK="$PLUGIN/hooks/verify-quality.sh"
+POLICY_LIB="$PLUGIN/lib/cpf-policy.sh"
 
 PASSED=0
 FAILED=0
@@ -106,18 +113,18 @@ echo "=== step 1: exit 0 -> PASS ==="
 FIX="$(make_fixture fix-pass)"
 run_hook "$FIX" CPF_TEST_PYTEST_EXIT=0
 
-if echo "$LAST_OUT" | grep -q '\[check\] Pytest (svc)'; then
+if grep -q '\[check\] Pytest (svc)' <<<"$LAST_OUT"; then
     pass "step 1: pytest check labeled"
 else
     fail "step 1: pytest check label missing"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
 # Ensure the pytest block contains PASS and NOT FAIL/INTERNAL/SKIP/WARN.
-if echo "$LAST_OUT" | grep -q 'FAIL: Pytest (svc)'; then
+if grep -q 'FAIL: Pytest (svc)' <<<"$LAST_OUT"; then
     fail "step 1: unexpected FAIL line for pytest"
-elif echo "$LAST_OUT" | grep -q 'INTERNAL: Pytest (svc)'; then
+elif grep -q 'INTERNAL: Pytest (svc)' <<<"$LAST_OUT"; then
     fail "step 1: unexpected INTERNAL line for pytest"
-elif echo "$LAST_OUT" | grep -qE '(SKIP|WARN): no tests'; then
+elif grep -qE '(SKIP|WARN): no tests' <<<"$LAST_OUT"; then
     fail "step 1: unexpected SKIP/WARN for pytest"
 else
     pass "step 1: no FAIL/INTERNAL/no-tests markers for pytest"
@@ -138,7 +145,7 @@ echo "=== step 2: exit 1 -> FAIL ==="
 FIX="$(make_fixture fix-fail)"
 run_hook "$FIX" CPF_TEST_PYTEST_EXIT=1
 
-if echo "$LAST_OUT" | grep -q 'FAIL: Pytest (svc)'; then
+if grep -q 'FAIL: Pytest (svc)' <<<"$LAST_OUT"; then
     pass "step 2: FAIL: Pytest (svc) emitted"
 else
     fail "step 2: missing FAIL line"
@@ -149,7 +156,7 @@ if [[ "$LAST_RC" -eq 2 ]]; then
 else
     fail "step 2: expected rc=2, got $LAST_RC"
 fi
-if echo "$LAST_OUT" | grep -q 'INTERNAL:'; then
+if grep -q 'INTERNAL:' <<<"$LAST_OUT"; then
     fail "step 2: FAIL should not surface as INTERNAL"
 else
     pass "step 2: FAIL line does not use INTERNAL prefix"
@@ -166,7 +173,7 @@ for code in 2 3 4; do
     FIX="$(make_fixture "fix-internal-$code")"
     run_hook "$FIX" CPF_TEST_PYTEST_EXIT="$code"
 
-    if echo "$LAST_OUT" | grep -q "INTERNAL: Pytest (svc) rc=$code"; then
+    if grep -q "INTERNAL: Pytest (svc) rc=$code" <<<"$LAST_OUT"; then
         pass "step 3: exit $code -> INTERNAL: Pytest (svc) rc=$code"
     else
         fail "step 3: missing INTERNAL line for exit $code"
@@ -190,7 +197,7 @@ echo "=== step 4: exit 5 + default policy -> SKIP ==="
 FIX="$(make_fixture fix-skip-default)"
 run_hook "$FIX" CPF_TEST_PYTEST_EXIT=5
 
-if echo "$LAST_OUT" | grep -q 'SKIP: no tests (svc)'; then
+if grep -q 'SKIP: no tests (svc)' <<<"$LAST_OUT"; then
     pass "step 4: SKIP: no tests (svc) emitted"
 else
     fail "step 4: missing SKIP line"
@@ -201,13 +208,13 @@ if [[ "$LAST_RC" -eq 0 ]]; then
 else
     fail "step 4: expected rc=0, got $LAST_RC"
 fi
-if echo "$LAST_OUT" | grep -qE '(FAIL|INTERNAL|WARN): (Pytest|no tests)'; then
+if grep -qE '(FAIL|INTERNAL|WARN): (Pytest|no tests)' <<<"$LAST_OUT"; then
     fail "step 4: SKIP path emitted unexpected FAIL/INTERNAL/WARN"
 else
     pass "step 4: no FAIL/INTERNAL/WARN for no-tests"
 fi
 # The "Failed: 0" line confirms FAILED was not incremented.
-if echo "$LAST_OUT" | grep -qE '^Failed: 0$'; then
+if grep -qE '^Failed: 0$' <<<"$LAST_OUT"; then
     pass "step 4: Failed counter stayed at 0"
 else
     fail "step 4: Failed counter was incremented"
@@ -230,7 +237,7 @@ write_policy "$FIX" '{
   }
 }'
 run_hook "$FIX" CPF_TEST_PYTEST_EXIT=5
-if echo "$LAST_OUT" | grep -q 'SKIP: no tests (svc)'; then
+if grep -q 'SKIP: no tests (svc)' <<<"$LAST_OUT"; then
     pass "step 4: explicit on_missing_tests=\"skip\" matches default"
 else
     fail "step 4: explicit skip did not emit SKIP line"
@@ -257,13 +264,13 @@ write_policy "$FIX" '{
 }'
 run_hook "$FIX" CPF_TEST_PYTEST_EXIT=5
 
-if echo "$LAST_OUT" | grep -q 'WARN: no tests (svc)'; then
+if grep -q 'WARN: no tests (svc)' <<<"$LAST_OUT"; then
     pass "step 5: WARN: no tests (svc) emitted"
 else
     fail "step 5: missing WARN line"
     printf '    %s\n' "${LAST_OUT//$'\n'/$'\n    '}"
 fi
-if echo "$LAST_OUT" | grep -q 'SKIP: no tests'; then
+if grep -q 'SKIP: no tests' <<<"$LAST_OUT"; then
     fail "step 5: warn path should NOT emit SKIP"
 else
     pass "step 5: no SKIP line under warn"
@@ -273,7 +280,7 @@ if [[ "$LAST_RC" -eq 0 ]]; then
 else
     fail "step 5: expected rc=0, got $LAST_RC"
 fi
-if echo "$LAST_OUT" | grep -qE '^Warnings: [1-9][0-9]*$'; then
+if grep -qE '^Warnings: [1-9][0-9]*$' <<<"$LAST_OUT"; then
     pass "step 5: Warnings counter incremented"
 else
     fail "step 5: Warnings counter not incremented"
@@ -301,8 +308,7 @@ write_policy "$FIX" '{
 # shellcheck disable=SC1091
 source "$POLICY_LIB"
 ERR_OUT="$(cpf_validate_policy "$FIX/.cpf/policy.json" 2>&1 || true)"
-if echo "$ERR_OUT" \
-    | grep -q 'verify-quality: invalid on_missing_tests "bogus"'; then
+if grep -q 'verify-quality: invalid on_missing_tests "bogus"' <<<"$ERR_OUT"; then
     pass "step 6: validator rejects bogus on_missing_tests"
 else
     fail "step 6: validator did not reject: $ERR_OUT"

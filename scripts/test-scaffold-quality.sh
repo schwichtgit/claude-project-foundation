@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # TEST-007: Scaffold Quality Gate Test
 # Validates quality of scaffold files: syntax, linting, non-empty content.
 
@@ -27,7 +31,7 @@ assert_exit() {
 assert_contains() {
   local name="$1" haystack="$2" needle="$3"
   TOTAL=$((TOTAL + 1))
-  if echo "$haystack" | grep -qF "$needle"; then
+  if grep -qF "$needle" <<<"$haystack"; then
     echo "PASS: $name"
     PASSED=$((PASSED + 1))
   else

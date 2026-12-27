@@ -6,10 +6,11 @@
 # INFRA-024 init flow uses this to decide whether to recommend
 # verify-quality.orchestrator = "task" on first run. Returns 0 when both
 # targets are present, 1 otherwise. Missing Taskfile.yml also returns 1.
+# Returns 2 when there is no project directory to look in.
 #
 # Usage (sourced):
 #   source cpf-taskfile-detect.sh
-#   if has_taskfile_lint_test "$CLAUDE_PROJECT_DIR"; then ...
+#   if has_taskfile_lint_test <project_dir>; then ...
 #
 # Usage (CLI):
 #   cpf-taskfile-detect.sh has-lint-test <project_dir>
@@ -26,11 +27,14 @@
 
 set -euo pipefail
 
+CPF_TD_LIB_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=cpf-project-dir.sh
+# shellcheck disable=SC1091
+source "$CPF_TD_LIB_DIR/cpf-project-dir.sh"
+
 has_taskfile_lint_test() {
     local project_dir="${1:-}"
-    if [[ -z "$project_dir" ]]; then
-        return 1
-    fi
+    cpf_require_project_dir cpf-taskfile-detect.sh "$project_dir" || return 2
 
     local taskfile=""
     for candidate in Taskfile.yml Taskfile.yaml; do
@@ -78,11 +82,9 @@ if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
     case "${1:-}" in
         has-lint-test)
             shift
-            if has_taskfile_lint_test "${1:-}"; then
-                exit 0
-            else
-                exit 1
-            fi
+            rc=0
+            has_taskfile_lint_test "${1:-}" || rc=$?
+            exit "$rc"
             ;;
         *)
             cat >&2 <<'USAGE'
@@ -90,7 +92,7 @@ Usage: cpf-taskfile-detect.sh has-lint-test <project_dir>
 
 Exits 0 when <project_dir>/Taskfile.{yml,yaml} declares both `lint:`
 and `test:` top-level tasks. Exits 1 otherwise (including when the
-Taskfile is absent).
+Taskfile is absent), 2 when <project_dir> is empty or not a directory.
 USAGE
             exit 2
             ;;

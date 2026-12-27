@@ -7,22 +7,32 @@
     ".gitignore"
   ],
   "tiers": {
-    "customizable": [".cpf/policy.json"],
+    "customizable": [".cpf/policy.json", ".prettierrc.json"],
     "overwrite": [
       ".cpf/scripts/hooks/pre-commit",
       ".cpf/scripts/hooks/commit-msg",
+      ".cpf/scripts/hooks/post-checkout",
+      ".cpf/scripts/hooks/post-merge",
+      ".cpf/scripts/hooks/post-rewrite",
       ".cpf/scripts/install-hooks.sh",
       ".cpf/scripts/doctor.sh",
       ".github/workflows/ci-base.yml",
       "ci/gitlab/gitlab-ci-base.yml",
+      "ci/gitlab/gitlab-ci-base.mise.yml",
       ".cpf/runtime/verify.sh",
       ".cpf/runtime/VERSION",
       ".cpf/runtime/lib/cpf-policy.sh",
+      ".cpf/runtime/lib/cpf-secrets.sh",
       ".cpf/runtime/lib/cpf-shellcheck-fragment.sh",
       ".cpf/runtime/lib/cpf-shellcheck.sh",
       ".cpf/runtime/lib/cpf-tools.sh",
+      ".cpf/runtime/lib/cpf-mise.sh",
+      ".cpf/runtime/lib/cpf-toolchain.sh",
+      ".cpf/runtime/lib/cpf-toolchain-cli.sh",
+      ".cpf/runtime/lib/cpf-trigger.sh",
       ".cpf/runtime/commit-check.sh",
       ".cpf/runtime/pins.sh",
+      ".cpf/runtime/report.sh",
       ".cpf/.gitignore"
     ],
     "review": [
@@ -35,7 +45,6 @@
       ".github/ISSUE_TEMPLATE/config.yml",
       ".github/ISSUE_TEMPLATE/feature_request.yml",
       "Jenkinsfile",
-      ".prettierrc.json",
       "ci/github/repo-settings.md",
       "ci/github/CODEOWNERS.template",
       "ci/github/dependabot.yml",
@@ -55,9 +64,11 @@
       "README.md",
       ".gitignore",
       "init.sh",
+      ".cpf/gitlab.json",
       ".cpf/overrides/",
       ".cpf/upstream-cache/",
-      ".cpf/pending/"
+      ".cpf/pending/",
+      ".cpf/kept-files.txt"
     ],
     "plugin-cache": [
       ".specify/templates/",

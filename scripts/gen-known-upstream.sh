@@ -1,7 +1,8 @@
 #!/bin/bash
 # Generate .claude-plugin/lib/cpf-known-upstream.json: the sha256 of each
 # version cpf has ever shipped (every v* release tag plus the working tree)
-# for every overwrite-tier path -- including versions shipped at the
+# for every overwrite-tier path and the Jenkinsfile (review tier, upgraded
+# by the same helper) -- including versions shipped at the
 # path's older location (upgrade-tiers.json relocations) -- and for every
 # file under a migration's reorg_paths (files that moved into the plugin).
 #
@@ -19,7 +20,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 TIERS=".claude-plugin/upgrade-tiers.json"
 OUT=".claude-plugin/lib/cpf-known-upstream.json"
-SCAFFOLD_DIRS=(common github gitlab jenkins)
+SCAFFOLD_DIRS=(common github gitlab gitlab-current jenkins)
 
 sha256_stdin() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -58,7 +59,7 @@ while IFS= read -r path; do
             fi
         done
     done
-done < <(jq -r '.tiers.overwrite[]' "$TIERS")
+done < <(jq -r '.tiers.overwrite[], "Jenkinsfile"' "$TIERS")
 
 # Files that moved into the plugin (migration reorg_paths such as
 # prompts/ or .specify/WORKFLOW.md): the migration guide uses these hashes

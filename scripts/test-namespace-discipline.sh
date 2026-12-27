@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-031: namespace-discipline lint test harness.
 # Exercises scripts/check-namespace-discipline.sh against the
 # real source repo (pass path) and against synthesized fixture
@@ -92,7 +96,7 @@ else
     fail "foreign root entry: expected exit 1, got $FAIL_A_RC"
 fi
 
-if echo "$FAIL_A_OUT" | grep -qF 'foo-bar.txt'; then
+if grep -qF 'foo-bar.txt' <<<"$FAIL_A_OUT"; then
     pass "violation report names the offending entry"
 else
     fail "violation report missing offending entry: $FAIL_A_OUT"
@@ -127,7 +131,7 @@ else
     fail "review tier rogue entry: expected exit 1, got $FAIL_B_RC"
 fi
 
-if echo "$FAIL_B_OUT" | grep -qF 'arbitrary/path/file.md'; then
+if grep -qF 'arbitrary/path/file.md' <<<"$FAIL_B_OUT"; then
     pass "review-tier violation names the offending entry"
 else
     fail "review-tier violation missing entry: $FAIL_B_OUT"
@@ -180,7 +184,7 @@ echo "=== skip tier is out of scope ==="
 # host-only-file.txt is in the pass fixture's skip tier and does
 # not classify into a, b, or c. It must NOT raise a violation
 # because skip-tier entries are not projected.
-if echo "$PASS_OUT" | grep -qF 'host-only-file.txt'; then
+if grep -qF 'host-only-file.txt' <<<"$PASS_OUT"; then
     fail "skip-tier entry was scanned (should be excluded): $PASS_OUT"
 else
     pass "skip-tier entry correctly excluded from scan"

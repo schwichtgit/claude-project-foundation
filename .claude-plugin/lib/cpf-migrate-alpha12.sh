@@ -13,7 +13,10 @@
 #      prompting.
 #   3. Policy seed prompt. If .cpf/policy.json is absent, prompts
 #      `Create .cpf/policy.json? [defaults/infer/skip]` and handles
-#      each answer.
+#      each answer. `infer` is recommended when the host already has
+#      lint configs (.prettierignore, .markdownlint-cli2.yaml,
+#      .cpf/shellcheck-excludes.txt): `defaults` would replace their
+#      excludes with the bundled ones.
 #   4. Reorg notice. Enumerates each path listed in reorg_paths and
 #      names the `.cpf/overrides/<path>` replacement target when the
 #      host copy diverges from the last-shipped scaffold version.
@@ -30,13 +33,17 @@
 #   cpf-migrate-alpha12.sh [--rerun-migration <version>]
 #     [--project-dir <path>] [--tiers-file <path>]
 #
-# Non-interactive testing: set CPF_MIGRATE_ANSWER={defaults,infer,skip}
-# to skip the read. No default; absence + TTY-absent drops to `skip`.
+# Non-interactive callers (the upgrade skill runs this without a TTY) set
+# CPF_MIGRATE_ANSWER={defaults,infer,skip}. Without an answer and without
+# a TTY, or with an unrecognized answer, the script prints the question
+# and the recommendation, exits 4, and does NOT mark the migration
+# applied, so the next run asks again.
 #
 # Exit codes:
 #   0  success (guide ran, or suppressed, or idempotent no-op)
 #   2  usage error or missing prerequisites
 #   3  policy validation / write failure
+#   4  answer needed: rerun with CPF_MIGRATE_ANSWER set
 
 set -euo pipefail
 
@@ -44,15 +51,15 @@ CPF_MIG_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=cpf-policy.sh
 # shellcheck disable=SC1091
 source "$CPF_MIG_LIB_DIR/cpf-policy.sh"
-# shellcheck source=cpf-taskfile-detect.sh
-# shellcheck disable=SC1091
-source "$CPF_MIG_LIB_DIR/cpf-taskfile-detect.sh"
 # shellcheck source=cpf-resolve-asset.sh
 # shellcheck disable=SC1091
 source "$CPF_MIG_LIB_DIR/cpf-resolve-asset.sh"
 # shellcheck source=cpf-managed-file.sh
 # shellcheck disable=SC1091
 source "$CPF_MIG_LIB_DIR/cpf-managed-file.sh"
+# shellcheck source=cpf-project-dir.sh
+# shellcheck disable=SC1091
+source "$CPF_MIG_LIB_DIR/cpf-project-dir.sh"
 
 MIG_TARGET_VERSION_DEFAULT="0.1.0-alpha.12"
 
@@ -85,11 +92,9 @@ _mig_resolve_tiers_file() {
         printf '%s' "$explicit"
         return 0
     fi
-    local plugin_root="${CLAUDE_PLUGIN_ROOT:-}"
-    if [[ -z "$plugin_root" ]]; then
-        plugin_root="$(cd "$CPF_MIG_LIB_DIR/.." && pwd)"
-    fi
-    printf '%s/upgrade-tiers.json' "$plugin_root"
+    # The tiers file next to this script. CLAUDE_PLUGIN_ROOT is no help: it
+    # names the directory that holds .claude-plugin/.
+    printf '%s/upgrade-tiers.json' "$(cd "$CPF_MIG_LIB_DIR/.." && pwd)"
 }
 
 # Detect the cpf plugin source repo. Belt-and-suspenders: the skill
@@ -127,6 +132,19 @@ _mig_mark_applied() {
     fi
 }
 
+# Return 0 when .specforge-version is <version> or later and the project
+# has a policy. Without the policy the guide still runs: that is what it
+# asks about. Only 0.1.0-alpha.N versions are compared.
+_mig_set_up_since() {
+    local project_dir="$1" version="$2" have re='^0\.1\.0-alpha\.([0-9]+)([.].*)?$' have_n
+    [[ -f "$project_dir/.cpf/policy.json" && -f "$project_dir/.specforge-version" ]] || return 1
+    have="$(<"$project_dir/.specforge-version")"
+    [[ "$have" =~ $re ]] || return 1
+    have_n="${BASH_REMATCH[1]}"
+    [[ "$version" =~ $re ]] || return 1
+    [[ "$have_n" -ge "${BASH_REMATCH[1]}" ]]
+}
+
 _mig_unmark_applied() {
     local project_dir="$1" version="$2"
     local file
@@ -135,25 +153,53 @@ _mig_unmark_applied() {
     local tmp
     tmp="$(mktemp "${file}.XXXXXX")"
     grep -Fxv "$version" "$file" >"$tmp" || true
-    mv "$tmp" "$file"
+    # In place: a file moved here would keep mktemp's mode 0600.
+    cat "$tmp" >"$file"
+    rm -f "$tmp"
 }
 
 # --- policy seed -----------------------------------------------------------
 
+# Prints the answer; returns 1 when there is none (no CPF_MIGRATE_ANSWER
+# and no TTY to read from).
 _mig_read_answer() {
     local answer=""
     if [[ -n "${CPF_MIGRATE_ANSWER:-}" ]]; then
         printf '%s' "$CPF_MIGRATE_ANSWER"
         return 0
     fi
-    # Non-interactive fallback: default to skip. Callers driving the guide
-    # in CI should set CPF_MIGRATE_ANSWER explicitly.
     if ! [[ -t 0 ]]; then
-        printf 'skip'
-        return 0
+        return 1
     fi
     IFS= read -r answer || true
     printf '%s' "$answer"
+}
+
+# `infer` when the host has lint configs to infer from, else `defaults`.
+_mig_recommended_answer() {
+    local project_dir="$1" f
+    for f in .prettierignore .markdownlint-cli2.yaml .markdownlintignore \
+        .cpf/shellcheck-excludes.txt; do
+        if [[ -f "$project_dir/$f" ]]; then
+            printf 'infer'
+            return 0
+        fi
+    done
+    printf 'defaults'
+}
+
+_mig_answer_needed() {
+    local project_dir="$1" why="$2" rec
+    rec="$(_mig_recommended_answer "$project_dir")"
+    echo "policy: $why" >&2
+    echo "  Create .cpf/policy.json? [defaults/infer/skip] (recommended: $rec)" >&2
+    if [[ "$rec" == infer ]]; then
+        echo "  This project has lint configs; infer keeps their excludes," \
+            "defaults would replace them with the bundled ones." >&2
+    fi
+    echo "  Rerun with CPF_MIGRATE_ANSWER=<answer>. The migration is not" \
+        "marked applied until it is answered." >&2
+    return 4
 }
 
 _mig_prompt_policy_seed() {
@@ -164,9 +210,13 @@ _mig_prompt_policy_seed() {
         return 0
     fi
 
-    echo "Create .cpf/policy.json? [defaults/infer/skip]"
+    echo "Create .cpf/policy.json? [defaults/infer/skip]" \
+        "(recommended: $(_mig_recommended_answer "$project_dir"))"
     local answer
-    answer="$(_mig_read_answer)"
+    if ! answer="$(_mig_read_answer)"; then
+        _mig_answer_needed "$project_dir" "no answer (no TTY and CPF_MIGRATE_ANSWER unset)"
+        return $?
+    fi
     answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
 
     case "$answer" in
@@ -177,77 +227,47 @@ _mig_prompt_policy_seed() {
             _mig_seed_infer "$project_dir"
             ;;
         skip | "")
-            echo "policy: skipped. Subsequent hook runs will emit the" \
-                "INFRA-019 deprecation notice until .cpf/policy.json is created."
+            echo "policy: skipped. Upgrade creates none and generates no lint" \
+                "configs. Hook runs emit the INFRA-019 deprecation notice" \
+                "until .cpf/policy.json is created (/cpf:specforge init)."
             ;;
         *)
-            echo "policy: unrecognized answer '$answer'; treating as skip." >&2
-            echo "policy: skipped. Subsequent hook runs will emit the" \
-                "INFRA-019 deprecation notice until .cpf/policy.json is created."
+            _mig_answer_needed "$project_dir" "unrecognized answer '$answer'"
+            return $?
             ;;
     esac
 }
 
-_mig_seed_defaults() {
-    local project_dir="$1"
+_mig_seed_defaults() { _mig_seed "$1" defaults --defaults; }
+
+_mig_seed_infer() { _mig_seed "$1" "inferred from host lint configs"; }
+
+# _mig_seed <project_dir> <label> [--defaults]: both answers go through
+# cpf-policy-infer.sh, which picks the orchestrator from the Taskfile and
+# writes the layout prettier wants.
+_mig_seed() {
+    local project_dir="$1" label="$2" orchestrator
     local policy_file="$project_dir/.cpf/policy.json"
-    local bundled
-    bundled="$(CLAUDE_PROJECT_DIR="$project_dir" cpf_resolve_asset \
-        "scaffold/common/.cpf/policy.json")" || {
-        echo "ERROR: bundled default policy not resolvable" >&2
-        return 3
-    }
-
-    mkdir -p "$(dirname "$policy_file")"
-    local stage
-    stage="$(mktemp "${policy_file}.XXXXXX")"
-
-    # If host has Taskfile with lint+test, swap verify-quality.orchestrator to "task".
-    # Otherwise keep the bundled default. The bundled default currently ships
-    # "task"; the swap below normalizes it to "none" when Taskfile is absent,
-    # so fresh hosts don't inherit a broken orchestrator pointer.
-    local orchestrator="none"
-    if has_taskfile_lint_test "$project_dir"; then
-        orchestrator="task"
-    fi
-    jq --arg orch "$orchestrator" \
-        '.hooks["verify-quality"].orchestrator = $orch' \
-        "$bundled" >"$stage"
-
-    if ! cpf_validate_policy "$stage"; then
-        rm -f "$stage"
-        echo "ERROR: bundled policy failed validation" >&2
+    shift 2
+    if ! cpf_path_in_project "$project_dir" .cpf/policy.json; then
+        echo "ERROR: $policy_file is not inside the project" >&2
         return 3
     fi
-    mv "$stage" "$policy_file"
-    echo "policy: wrote $policy_file (defaults; verify-quality.orchestrator=$orchestrator)"
-}
-
-_mig_seed_infer() {
-    local project_dir="$1"
-    local policy_file="$project_dir/.cpf/policy.json"
-    local infer_lib="$CPF_MIG_LIB_DIR/cpf-policy-infer.sh"
-    if [[ ! -x "$infer_lib" ]]; then
-        echo "ERROR: cpf-policy-infer.sh not executable at $infer_lib" >&2
-        return 3
-    fi
-    if ! bash "$infer_lib" "$project_dir" "$policy_file"; then
+    if ! "${BASH:-bash}" "$CPF_MIG_LIB_DIR/cpf-policy-infer.sh" "$project_dir" "$policy_file" "$@"; then
         echo "ERROR: cpf-policy-infer failed" >&2
         return 3
     fi
-    if ! cpf_validate_policy "$policy_file"; then
-        echo "ERROR: inferred policy failed validation" >&2
-        return 3
-    fi
-    echo "policy: wrote $policy_file (inferred from host lint configs)"
+    orchestrator="$(jq -r '.hooks["verify-quality"].orchestrator' "$policy_file")"
+    echo "policy: wrote $policy_file ($label; verify-quality.orchestrator=$orchestrator)"
 }
 
 # --- reorg notice ----------------------------------------------------------
 
 _mig_reorg_notice() {
     local project_dir="$1" tiers_file="$2" version="$3"
-    local -a paths
-    mapfile -t paths < <(jq -r --arg v "$version" \
+    local paths=() line
+    # No mapfile: macOS ships bash 3.2.
+    while IFS= read -r line; do paths+=("$line"); done < <(jq -r --arg v "$version" \
         '.migrations[$v].reorg_paths[]? // empty' "$tiers_file")
     if [[ ${#paths[@]} -eq 0 ]]; then
         return 0
@@ -359,9 +379,9 @@ _mig_announce_jenkinsfile() {
     fi
     echo ""
     echo "Jenkinsfile review-tier change (INFRA-028):"
-    echo "  Jenkinsfile now uses the upstream-cache diff flow. The baseline is"
-    echo "  .cpf/upstream-cache/Jenkinsfile, so local uncommenting stays invisible"
-    echo "  and the diff shows only upstream-vs-upstream changes."
+    echo "  Upgrade compares your Jenkinsfile with the version it was made from"
+    echo "  (.cpf/upstream-cache/Jenkinsfile) and the new one, and offers to merge."
+    echo "  Your own stages are kept."
 }
 
 _mig_announce_countdown() {
@@ -396,6 +416,7 @@ cpf_migrate_alpha12() {
                 ;;
             --project-dir)
                 project_dir="${2:-}"
+                cpf_require_project_dir cpf-migrate-alpha12.sh "$project_dir" || return 2
                 shift 2
                 ;;
             --tiers-file)
@@ -421,10 +442,7 @@ cpf_migrate_alpha12() {
     project_dir="$(_mig_resolve_project_dir "$project_dir")"
     tiers_file="$(_mig_resolve_tiers_file "$tiers_file")"
 
-    if [[ ! -d "$project_dir" ]]; then
-        echo "ERROR: project directory not found: $project_dir" >&2
-        return 2
-    fi
+    cpf_require_project_dir cpf-migrate-alpha12.sh "$project_dir" || return 2
     if [[ ! -f "$tiers_file" ]]; then
         echo "ERROR: tiers file not found: $tiers_file" >&2
         return 2
@@ -461,6 +479,14 @@ cpf_migrate_alpha12() {
 
     # Idempotence: skip entirely if already applied.
     if _mig_is_applied "$project_dir" "$version"; then
+        return 0
+    fi
+
+    # Set up at or after this version: init already produced the new
+    # layout, so record the migration instead of showing its guide.
+    if _mig_set_up_since "$project_dir" "$version"; then
+        echo "cpf-migrate: set up at $(<"$project_dir/.specforge-version"); no migration needed for $version."
+        _mig_mark_applied "$project_dir" "$version"
         return 0
     fi
 

@@ -5,10 +5,9 @@ on:
     tags:
       - 'v*'
 
+# Only the release job can write: the lint job installs and runs tools.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -19,7 +18,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Extract and compare versions
         id: version
         run: |
@@ -43,10 +42,12 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
+          # No caches in a workflow that publishes.
+          package-manager-cache: false
       - name: Install pinned linters (package-lock.json)
         run: npm ci
       - name: cpf checks runtime (ci boundary)
@@ -55,28 +56,9 @@ jobs:
   plugin-validation:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Validate plugin.json
-        run: |
-          jq empty .claude-plugin/plugin.json
-          jq -e '.name' .claude-plugin/plugin.json > /dev/null
-          jq -e '.version' .claude-plugin/plugin.json > /dev/null
-          jq -e '.hooks' .claude-plugin/plugin.json > /dev/null
-      - name: Validate referenced paths
-        run: |
-          SKILLS_PATH=$(jq -r '.skills // empty' .claude-plugin/plugin.json)
-          [ -z "$SKILLS_PATH" ] || test -d "$SKILLS_PATH" || { echo "FAIL: $SKILLS_PATH"; exit 1; }
-          for path in $(jq -r '.agents[]? // empty' .claude-plugin/plugin.json); do
-            test -f "$path" || { echo "FAIL: $path"; exit 1; }
-          done
-      - name: Validate hooks.json
-        run: |
-          HOOKS_PATH=$(jq -r '.hooks' .claude-plugin/plugin.json)
-          jq empty "$HOOKS_PATH"
-          jq -r '.. | .command? // empty' "$HOOKS_PATH" | while IFS= read -r cmd; do
-            SCRIPT=$(echo "$cmd" | sed 's|\${CLAUDE_PLUGIN_ROOT}|.|g')
-            test -f "$SCRIPT" || { echo "FAIL: $SCRIPT"; exit 1; }
-          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate the manifest and every path it references
+        run: bash scripts/validate-plugin.sh
 
   # ---------------------------------------------------------------------------
   # Create GitHub release with artifact attestation
@@ -84,26 +66,30 @@ jobs:
   release:
     needs: [validate-version, lint, plugin-validation]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.validate-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create release tarball
         run: |
-          VERSION="${{ needs.validate-version.outputs.version }}"
           tar -czf "cpf-${VERSION}.tar.gz" \
             --exclude='.git' \
             --exclude='node_modules' \
             .claude-plugin/
           echo "ARTIFACT=cpf-${VERSION}.tar.gz" >> "$GITHUB_ENV"
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ env.ARTIFACT }}
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${{ needs.validate-version.outputs.version }}"
           gh release create "$GITHUB_REF_NAME" \
-            "${{ env.ARTIFACT }}" \
+            "$ARTIFACT" \
             --title "cpf v${VERSION}" \
             --generate-notes

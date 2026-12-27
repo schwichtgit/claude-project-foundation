@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # End-to-end migration test: a GitHub project scaffolded by the real
 # v0.1.0-alpha.10 release, carrying the kinds of local edits downstream
 # projects make, is upgraded through the deterministic steps of
@@ -35,15 +39,16 @@ fail() {
 }
 
 if ! git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$FROM_TAG" >/dev/null; then
-    echo "SKIP: tag $FROM_TAG not available (git fetch --tags)"
-    exit 0
+    cpf_test_skip "tag $FROM_TAG not available (git fetch --tags)"
 fi
 
 WORKDIR=""
 trap '[[ -n "$WORKDIR" && -d "$WORKDIR" ]] && rm -rf "$WORKDIR"' EXIT
 WORKDIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'cpf-e2e')"
 HOST="$WORKDIR/host"
-mkdir -p "$HOST"
+mkdir -p "$HOST" "$WORKDIR/bin"
+ln -s "$(cpf_test_pinned_shellcheck)" "$WORKDIR/bin/shellcheck"
+export PATH="$WORKDIR/bin:$PATH"
 
 # --- 1. Project the alpha.10 scaffold (common + github) -----------------
 while IFS= read -r src; do
@@ -101,8 +106,8 @@ upgrade() {
         state="$(bash "$MF" status "$HOST" "$path" "$new")"
         echo "status $path $state" >>"$log"
         case "$state" in
-            missing | current | clean | unchanged) bash "$MF" apply "$HOST" "$path" "$new" >>"$log" ;;
-            modified | unknown) bash "$MF" keep "$HOST" "$path" "$new" >>"$log" ;;
+            missing | current | clean | merged | unchanged) bash "$MF" apply "$HOST" "$path" "$new" >>"$log" ;;
+            modified | unknown | symlink | blocked) bash "$MF" keep "$HOST" "$path" "$new" >>"$log" ;;
         esac
     done < <(jq -r '.tiers.overwrite[]' "$TIERS")
     # Step 12: customizable tier (seed only when missing).
@@ -172,10 +177,12 @@ fi
 missing_cache=0
 while IFS= read -r path; do
     [[ -f "$CPF/scaffold/common/$path" || -f "$CPF/scaffold/github/$path" ]] || continue
-    [[ -f "$HOST/.cpf/upstream-cache/$path" ]] || missing_cache=1
+    # A kept file is on record instead. It has no baseline when the version
+    # it was made from is unknown.
+    [[ -f "$HOST/.cpf/upstream-cache/$path" ]] || grep -qs "  $path\$" "$HOST/.cpf/kept-files.txt" || missing_cache=1
 done < <(jq -r '.tiers.overwrite[]' "$TIERS")
 if [[ "$missing_cache" -eq 0 ]]; then
-    pass "baseline cached for every managed file"
+    pass "baseline cached, or on record as kept, for every managed file"
 else
     fail "baseline missing for some managed files"
 fi
@@ -212,6 +219,10 @@ fi
     git config user.email t@e
     git config user.name t
     git checkout -q -b feat/upgrade
+    # Remove the old copies the upgrade said can go (alpha.10's doctor.sh
+    # fails shellcheck 0.12).
+    sed -nE 's/^(adopted|leftover): ([^ ]+) .*/\2/p' "$WORKDIR/run1.log" | sort -u |
+        while IFS= read -r old; do rm -f "$old"; done
     bash .cpf/scripts/install-hooks.sh >/dev/null
     git add -A >/dev/null
     git commit -q --no-verify -m "chore: baseline after upgrade"

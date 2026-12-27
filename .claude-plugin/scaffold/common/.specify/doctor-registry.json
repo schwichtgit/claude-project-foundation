@@ -151,9 +151,9 @@
       "version_flag": "--version",
       "aliases": [],
       "install": {
-        "darwin": "Pin it: add 'shellcheck 0.11.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
-        "linux": "Pin it: add 'shellcheck 0.11.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
-        "generic": "Pin it: add 'shellcheck 0.11.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)"
+        "darwin": "Pin it: add 'shellcheck 0.12.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
+        "linux": "Pin it: add 'shellcheck 0.12.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)",
+        "generic": "Pin it: add 'shellcheck 0.12.0' to .tool-versions; cpf installs it checksum-verified (bash .cpf/runtime/pins.sh report)"
       }
     },
     {
@@ -203,9 +203,9 @@
       "version_flag": "--version",
       "aliases": [],
       "install": {
-        "darwin": "pip install black",
-        "linux": "pip install black",
-        "generic": "pip install black"
+        "darwin": "uv tool install black (or: pipx install black)",
+        "linux": "uv tool install black (or: pipx install black)",
+        "generic": "uv tool install black (or: pipx install black)"
       }
     },
     {
@@ -216,9 +216,9 @@
       "version_flag": "--version",
       "aliases": [],
       "install": {
-        "darwin": "pip install autopep8",
-        "linux": "pip install autopep8",
-        "generic": "pip install autopep8"
+        "darwin": "uv tool install autopep8 (or: pipx install autopep8)",
+        "linux": "uv tool install autopep8 (or: pipx install autopep8)",
+        "generic": "uv tool install autopep8 (or: pipx install autopep8)"
       }
     },
     {

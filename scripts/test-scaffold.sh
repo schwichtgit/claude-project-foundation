@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # TEST-003: Scaffold Projection Test
 # Validates that the scaffold directory structure is correct for all 3 platforms.
 
@@ -25,7 +29,7 @@ assert_exit() {
 assert_contains() {
   local name="$1" haystack="$2" needle="$3"
   TOTAL=$((TOTAL + 1))
-  if echo "$haystack" | grep -qF "$needle"; then
+  if grep -qF "$needle" <<<"$haystack"; then
     echo "PASS: $name"
     PASSED=$((PASSED + 1))
   else
@@ -110,6 +114,8 @@ COMMON_FILES=(
   ".cpf/runtime/lib/cpf-shellcheck-fragment.sh"
   ".cpf/runtime/lib/cpf-shellcheck.sh"
   ".cpf/runtime/lib/cpf-tools.sh"
+  ".cpf/runtime/lib/cpf-mise.sh"
+  ".cpf/runtime/lib/cpf-secrets.sh"
   "CLAUDE.md.template"
 )
 
@@ -148,6 +154,12 @@ echo "=== GitLab scaffold files ==="
 
 assert_file_exists "gitlab/.gitlab-ci.yml" "$SCAFFOLD/gitlab/.gitlab-ci.yml"
 assert_file_exists "gitlab/ci/gitlab/gitlab-ci-guide.md" "$SCAFFOLD/gitlab/ci/gitlab/gitlab-ci-guide.md"
+# Both CI bases at both feature levels; gitlab-current holds nothing else,
+# since its files replace the ones of the same path.
+for file in gitlab-ci-base.yml gitlab-ci-base.mise.yml; do
+  assert_file_exists "gitlab/ci/gitlab/$file" "$SCAFFOLD/gitlab/ci/gitlab/$file"
+  assert_file_exists "gitlab-current/ci/gitlab/$file" "$SCAFFOLD/gitlab-current/ci/gitlab/$file"
+done
 
 # --- 8: Jenkins-specific files ---
 echo ""

@@ -68,6 +68,19 @@ cannot merge their own pull requests. Classic branch protection
 (`repos/{owner}/{repo}/branches/main/protection`) works as well, with
 the same single required check.
 
+**Merge queue:** the required check must also run on the queue's branch, or
+the queue waits for it until it times out. The scaffold `ci.yml` has the
+`merge_group` trigger for this; upgrade never changes `ci.yml`, so in a
+project from an older release add `merge_group:` under `on:` yourself. The
+run checks the commits of the merge group. The standalone
+`commit-standards.yml` runs only for pull requests and must not be required
+together with a merge queue.
+
+**Manual runs** (`workflow_dispatch`) on a branch report the same check for
+the same commit as the pull request's run. They check the commits that are
+not on the default branch. They cannot see the pull request's title: after
+a manual run, look at the pull request's own run before merging.
+
 Projects that add their own jobs to `ci.yml` can either require those
 jobs as additional checks or leave them out of the ruleset.
 
@@ -130,6 +143,36 @@ scaffold does with `codeql.yml`: failures stay independent, each
 scanner gets its own triggers (for example, container scanning only
 when a Dockerfile changes), and ownership stays clear. Add Trivy,
 Grype, or other container scanners the same way.
+
+## 5. Pins in the Workflows
+
+- **Actions** are pinned to a commit SHA with the version as a comment,
+  and runners to an Ubuntu release. cpf upgrades bump them. The
+  projected `dependabot.yml` also opens pull requests for them, which
+  gives fixes sooner; but `ci-base.yml` is cpf-owned, so after merging
+  one the next upgrade reports it as locally modified and writes the new
+  version to `.cpf/pending/`. To leave its pins to cpf, add this to the
+  `github-actions` entry:
+
+  ```yaml
+  exclude-paths:
+    - '.github/workflows/ci-base.yml'
+  ```
+
+- **Node** comes from `.nvmrc` or `.node-version` in the node root or the
+  project root, or a `nodejs` line in `.tool-versions`; without one, a
+  pinned node 22.
+- **Node linters** are installed from the project's lockfile with its own
+  package manager (npm, pnpm, yarn, or bun) at the version
+  `packageManager` in `package.json` declares, without lifecycle scripts.
+- **Python tools** come from the project's `uv.lock`:
+  `uv sync --frozen` with each extra and dependency group that holds ruff,
+  black, mypy, pytest, or shellcheck-py. When the lock declares conflicts
+  between them, only the default groups are installed: name the ones with
+  the tools in `[tool.uv] default-groups`. CI never runs
+  `toolchain.sync_command` from the policy, which may run install scripts.
+- **mise** is optional: with a mise config in the project, the workflows
+  install its tools and use them before any other, node included.
 
 ## Reference Copies
 

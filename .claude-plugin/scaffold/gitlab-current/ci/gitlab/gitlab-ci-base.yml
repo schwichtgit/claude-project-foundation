@@ -1,0 +1,367 @@
+# ---------------------------------------------------------------------------
+# GitLab CI -- equivalent quality gates to the GitHub Actions CI workflow
+# ---------------------------------------------------------------------------
+# Stages: lint -> test -> release
+# The `summary` job in the test stage runs when every cpf job has passed. If
+# one fails, GitLab skips `summary` and the pipeline fails. The merge gate is
+# the pipeline: GitLab cannot require a single job. Switch on "Pipelines must
+# succeed" (ci/gitlab/gitlab-ci-guide.md, Merge Request Settings).
+#
+# Images are pinned by tag and digest (multi-arch index digest), so every
+# pipeline runs the same image. Each job names its image and its scripts, so
+# the host file's `default:` (image, before_script) changes none of them.
+# To use another image, set it for the job in the host .gitlab-ci.yml
+# (`checks: image:`).
+# Projects with a mise config use ci/gitlab/gitlab-ci-base.mise.yml instead.
+# This file is cpf-owned: keep Renovate out of it (see the host file).
+#
+# Feature level: current (GitLab 16.10 or later)
+# cpf ships this file at two levels, safe and current (GitLab 16.10 or
+# later), and picks one by the project's GitLab version (.cpf/gitlab.json).
+# ---------------------------------------------------------------------------
+
+stages:
+  - lint
+  - test
+  - release
+
+variables:
+  # The node version of the images below. Kept for host jobs that read it;
+  # changing it does not change an image (they are pinned by digest).
+  NODE_VERSION: 22.24.0
+
+# No `default:` here: GitLab rejects a file in which `default:` and the top
+# level set the same keyword (image, services, cache, ...), and the host
+# file may have either. Host jobs without an image run in the host file's
+# own default image, or in the runner's.
+
+# ===========================================================================
+# Lint stage: the cpf checks runtime (.cpf/runtime/), the same code the
+# Claude Code hooks and git hooks run. Scope comes from .cpf/policy.json;
+# tool versions from the project's pins (lockfiles, .tool-versions). The
+# apt shellcheck and the unversioned npm install are
+# fallbacks for a project without pins; pins.sh reports them and, with
+# "pins": {"severity": "error"} in the policy, fails the job.
+# Project-specific jobs belong in the host .gitlab-ci.yml, not in this file.
+# ===========================================================================
+
+checks:
+  stage: lint
+  # node 22.24.0-slim (Docker Hub library/node)
+  # Not the host file's default image, which may lack node: to use another
+  # image for this job, set `checks: image:` in the host file.
+  image: node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+  # On the default branch, checks that have started run to the end. In MRs
+  # a newer pipeline may cancel them (auto-cancel redundant pipelines), at
+  # the current level only: rules:interruptible needs GitLab 16.10. GitLab
+  # does so only while no job that is not interruptible has started, a job
+  # of the host file included.
+  interruptible: false
+  before_script:
+    - |
+      apt-get update -qq &&
+        apt-get install -y -qq --no-install-recommends \
+          bash git jq curl xz-utils ca-certificates python3-yaml \
+          shellcheck >/dev/null # cpf: unpinned fallback
+    # Node linters come from the project's lockfile, installed with its own
+    # package manager: npm, pnpm, yarn, or bun, at the version package.json
+    # declares ("packageManager"), without lifecycle scripts. The lockfile
+    # is in the node root ("node": {"root"} in .cpf/policy.json, default
+    # the project root) or, for a workspace, in the project root.
+    # The unpinned fallback is for projects without any lockfile.
+    # Every CI template has this same script.
+    - |
+      root="$(jq -r '.node.root // "."' .cpf/policy.json 2>/dev/null || echo .)"
+      mise=""
+      if command -v mise >/dev/null 2>&1; then
+        mise="$(CPF_PROJECT_ROOT=. bash -c '. .cpf/runtime/lib/cpf-mise.sh && cpf_mise_configs' 2>/dev/null || true)"
+      fi
+      if [ -n "$mise" ]; then
+        # The node that mise pins, ahead of any other on PATH.
+        mise_env="$(mise env -s bash)"
+        eval "$mise_env"
+      fi
+      dir="$root"
+      lock=""
+      for d in "$root" .; do
+        for f in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock bun.lock bun.lockb; do
+          if [ -z "$lock" ] && [ -f "$d/$f" ]; then
+            dir="$d"
+            lock="$f"
+          fi
+        done
+      done
+      # pm: the command; pkg: its npm package; major: when the project
+      # declares no version.
+      pm=""
+      case "$lock" in
+        package-lock.json | npm-shrinkwrap.json)
+          npm ci --ignore-scripts --prefix "$dir"
+          ;;
+        pnpm-lock.yaml)
+          pm=pnpm pkg=pnpm major=10
+          # Lockfile 5.x was written by pnpm 7 or older, 6.x by pnpm 8.
+          case "$(sed -n "s/^lockfileVersion: *//p" "$dir/$lock" | tr -d "'")" in
+            5.*) major=7 ;;
+            6.*) major=8 ;;
+          esac
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+        yarn.lock)
+          if grep -q '^__metadata:' "$dir/$lock"; then
+            # Yarn 2 or later. The runtime needs node_modules, not PnP.
+            pm=yarn pkg=@yarnpkg/cli-dist major=4
+            export YARN_NODE_LINKER=node-modules YARN_ENABLE_SCRIPTS=false
+            set -- install --immutable
+          else
+            pm=yarn pkg=yarn major=1
+            set -- install --frozen-lockfile --ignore-scripts
+          fi
+          ;;
+        bun.lock | bun.lockb)
+          pm=bun pkg=bun major=1
+          set -- install --frozen-lockfile --ignore-scripts
+          ;;
+      esac
+      if [ -n "$pm" ]; then
+        # The version package.json declares, else the one on PATH (from mise,
+        # for example), else the newest that reads the lockfile.
+        want="$(jq -r --arg pm "$pm" '
+          [(.packageManager // "" | strings | select(startswith($pm + "@"))
+              | split("@")[1] | split("+")[0]),
+            (.devEngines.packageManager // empty | if type == "array" then .[] else . end
+              | select(.name == $pm) | .version // empty)][0] // empty
+        ' "$dir/package.json" 2>/dev/null || true)"
+        have="$(cd "$dir" && "$pm" --version 2>/dev/null || true)"
+        case "$pkg:$have" in
+          @yarnpkg/cli-dist:1.*) have="" ;; # yarn 1 cannot read this lockfile
+        esac
+        # Yarn rewrites the lockfile format between minor versions: no guess.
+        if [ "$pkg:$want$have" = @yarnpkg/cli-dist: ] && ! grep -qs '^yarnPath:' "$dir/.yarnrc.yml"; then
+          echo "$dir/package.json must name the yarn version (packageManager: yarn@X.Y.Z)" >&2
+          exit 1
+        fi
+        bin="$pm"
+        if [ -n "$want" ] || [ -z "$have" ]; then
+          if [ -z "$want" ]; then
+            echo "$dir/package.json declares no packageManager: using $pm $major (unpinned)"
+            want="$major"
+          fi
+          # Installed outside the project: npm refuses to run in one whose
+          # devEngines names another package manager.
+          # Its .npmrc may switch install scripts off, but bun needs its own.
+          tools="$(mktemp -d)"
+          cp "$dir/.npmrc" "$tools/" 2>/dev/null || true
+          (cd "$tools" && npm install --ignore-scripts=false --no-audit --no-fund --prefix "$tools" "$pkg@$want")
+          bin="$tools/node_modules/.bin/$pm"
+        fi
+        (cd "$dir" && "$bin" "$@")
+      fi
+      if [ -z "$lock" ]; then
+        set --
+        for t in prettier@3 markdownlint-cli2; do # cpf: unpinned fallback
+          if [ -z "$mise" ] || ! mise which "${t%@*}" >/dev/null 2>&1; then
+            set -- "$@" "$t"
+          fi
+        done
+        if [ $# -gt 0 ]; then
+          echo "No lockfile in $root: installing unpinned node linters (commit a lockfile to pin them)"
+          # npm stops in a project whose devEngines names another manager.
+          force=""
+          if jq -e .devEngines.packageManager "$root/package.json" >/dev/null 2>&1; then
+            force=--force
+          fi
+          npm install $force --ignore-scripts --no-save --no-package-lock --prefix "$root" "$@" # cpf: unpinned fallback
+        fi
+      fi
+    # Python tools (ruff, black, mypy) come from the project's uv
+    # environments. Only with a uv.lock: a pinned, checksum-verified uv.
+    - |
+      if [ -n "$(git -c core.quotePath=false ls-files uv.lock '*/uv.lock')" ] && ! command -v uv >/dev/null 2>&1; then
+        uv_version=0.14.0
+        case "$(uname -m)" in
+          x86_64) uv_arch=x86_64 uv_sha=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;;
+          *) uv_arch=aarch64 uv_sha=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;;
+        esac
+        uv_name="uv-$uv_arch-unknown-linux-gnu"
+        curl -fsSL --retry 3 -o /tmp/uv.tar.gz \
+          "https://github.com/astral-sh/uv/releases/download/$uv_version/$uv_name.tar.gz"
+        echo "$uv_sha  /tmp/uv.tar.gz" | sha256sum -c -
+        tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 "$uv_name/uv"
+      fi
+      git -c core.quotePath=false ls-files uv.lock '*/uv.lock' | while IFS= read -r f; do
+        dir="$(dirname "$f")"
+        # The extras and groups that hold a tool cpf runs, chosen by the
+        # runtime as for a local sync (pins.sh ensure).
+        flags="$(bash -c '. .cpf/runtime/lib/cpf-toolchain.sh && cpf_toolchain_uv_flags "$1"' _ "$dir" 2>/dev/null || true)"
+        # shellcheck disable=SC2086  # one word per flag
+        uv sync --frozen $flags --project "$dir" </dev/null
+      done
+  script:
+    - bash .cpf/runtime/verify.sh --boundary ci --report cpf-verify-report.json
+    - bash .cpf/runtime/pins.sh check
+  # Per-gate results in the MR test widget (JUnit) and the JSON record.
+  # after_script runs whether script passed or failed, in this same job.
+  after_script:
+    - |
+      bash .cpf/runtime/report.sh junit cpf-verify-report.json \
+        >cpf-verify-junit.xml || true
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - cpf-verify-report.json
+      - cpf-verify-junit.xml
+    reports:
+      junit: cpf-verify-junit.xml
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+      interruptible: true
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+commit-standards:
+  stage: lint
+  # A newer pipeline for the same MR may cancel this one (auto-cancel
+  # redundant pipelines). It runs only for MRs.
+  interruptible: true
+  # alpine 3.25.1 (Docker Hub library/alpine)
+  image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+  # A before_script or after_script in the host file's default: is written
+  # for the host's image, not for this one.
+  before_script: []
+  after_script: []
+  # The whole history: GitLab clones 20 commits by default, and commits
+  # beyond the clone's edge would not be checked.
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - apk add --no-cache bash git >/dev/null
+    # The commits this merge request adds, from the SHAs GitLab names. The
+    # clone's target branch says nothing about them: a fork's pipeline runs
+    # in the fork, whose copy of that branch may be old, missing, or the
+    # source branch itself. In a merged results or merge train pipeline HEAD
+    # is a commit GitLab made on top of the target branch: the head of the
+    # source branch counts.
+    # Then run both checks so every problem is reported, and fail. GitLab
+    # uses the MR title as the squash commit message.
+    - |
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}"
+      head="${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-HEAD}"
+      export GIT_TERMINAL_PROMPT=0
+      if ! git cat-file -e "$head^{commit}" 2>/dev/null; then
+        # A merge train can hold rebased or squashed copies of the commits.
+        git fetch --quiet origin "+refs/merge-requests/$CI_MERGE_REQUEST_IID/head:refs/cpf/head" || true
+      fi
+      if [ -z "$base" ]; then
+        echo "GitLab names no diff base for this pipeline: comparing with the target branch."
+        from=origin
+        if [ "$CI_MERGE_REQUEST_PROJECT_ID" != "$CI_PROJECT_ID" ]; then
+          from="${CI_MERGE_REQUEST_PROJECT_URL:?}.git"
+        fi
+        if git fetch --quiet "$from" "+refs/heads/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME:refs/cpf/target"; then
+          base="$(git rev-parse refs/cpf/target)"
+        fi
+      fi
+      rc=0
+      if [ -n "$base" ] && git cat-file -e "$base^{commit}" && git cat-file -e "$head^{commit}"; then
+        bash .cpf/runtime/commit-check.sh --range "$base..$head" || rc=1
+      else
+        echo "The commits of this merge request were not checked: base '$base' or head '$head' is not in this clone. Run a new pipeline; a GIT_DEPTH in the project's CI/CD variables must be 0." >&2
+        rc=1
+      fi
+      bash .cpf/runtime/commit-check.sh --title "$CI_MERGE_REQUEST_TITLE" --gitlab-draft || rc=1
+      exit "$rc"
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+
+# ---------------------------------------------------------------------------
+# Plugin validation is NOT part of the scaffold base. Downstream projects
+# consume the cpf plugin from the Claude Code plugin cache and have no
+# plugin source of their own. Projects that author their own Claude Code
+# plugin can add a plugin-validation job to the host .gitlab-ci.yml (see
+# the commented example there).
+# ---------------------------------------------------------------------------
+
+# ===========================================================================
+# Test stage
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Summary -- the last job of a passing pipeline
+# ---------------------------------------------------------------------------
+# Skipped, not failed, when a job in its needs: fails. Do not make it run
+# always: it would be green although one of them failed.
+# ---------------------------------------------------------------------------
+summary:
+  stage: test
+  needs:
+    - job: checks
+      optional: true
+    - job: commit-standards
+      optional: true
+  image: node:22.24.0-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+  interruptible: false
+  before_script: []
+  after_script: []
+  script:
+    - echo "All upstream lint jobs passed (or were not created)."
+    # A line in the log, never a failure: could this project use another
+    # feature level, or is the GitLab version it records out of date?
+    # A level that the project set itself is its own business, and with
+    # several GitLab instances ("others") this one does not decide.
+    - |
+      level=current
+      major="${CI_SERVER_VERSION_MAJOR:-0}"
+      minor="${CI_SERVER_VERSION_MINOR:-0}"
+      record=.cpf/gitlab.json
+      chosen="$(sed -n -e 's/.*"level": *"\([a-z]*\)".*/\1/p' -e 's/.*"\(others\)".*/\1/p' "$record" 2>/dev/null || true)"
+      known="$(sed -n 's/.*"version": *"\([0-9]*\)[.].*/\1/p' "$record" 2>/dev/null || true)"
+      if [ -n "$chosen" ]; then
+        :
+      elif [ "$level" = safe ] && { [ "$major" -gt 16 ] || { [ "$major" -eq 16 ] && [ "$minor" -ge 10 ]; }; } 2>/dev/null; then
+        echo "cpf: note: this GitLab ($CI_SERVER_VERSION) supports cpf's current CI level; this project uses the safe one. Run /cpf:specforge upgrade and name this version."
+      elif [ -n "$known" ] && [ "$known" != "$major" ]; then
+        echo "cpf: note: $record is out of date: this GitLab is $CI_SERVER_VERSION. Run /cpf:specforge upgrade and name this version."
+      fi
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+# ===========================================================================
+# Release stage
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Validate tag version against plugin.json and create release
+# ---------------------------------------------------------------------------
+release:
+  stage: release
+  # alpine 3.25.1 (Docker Hub library/alpine)
+  image: alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+  interruptible: false
+  before_script:
+    - apk add --no-cache jq
+  after_script: []
+  script:
+    - TAG_VERSION="${CI_COMMIT_TAG#v}"
+    - |
+      # Only projects that author a Claude Code plugin have a plugin
+      # manifest to compare against; others skip the version check.
+      if [ ! -f .claude-plugin/plugin.json ]; then
+        echo "No plugin manifest: tag version check skipped."
+        exit 0
+      fi
+      PLUGIN_VERSION=$(jq -r '.version' .claude-plugin/plugin.json)
+      echo "Tag version:    $TAG_VERSION"
+      echo "Plugin version: $PLUGIN_VERSION"
+
+      if [ "$TAG_VERSION" != "$PLUGIN_VERSION" ]; then
+        echo "FAIL: Tag ($TAG_VERSION) != plugin.json ($PLUGIN_VERSION)"
+        exit 1
+      fi
+
+      echo "PASS: versions match"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/

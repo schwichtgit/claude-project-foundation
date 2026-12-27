@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # TEST-004: Upgrade Tier Test
 # Validates the upgrade-tiers.json structure and coverage.
 
@@ -25,7 +29,7 @@ assert_exit() {
 assert_contains() {
   local name="$1" haystack="$2" needle="$3"
   TOTAL=$((TOTAL + 1))
-  if echo "$haystack" | grep -qF "$needle"; then
+  if grep -qF "$needle" <<<"$haystack"; then
     echo "PASS: $name"
     PASSED=$((PASSED + 1))
   else
@@ -205,10 +209,10 @@ PLUGIN_CACHE_ENTRIES=$(jq -r '.tiers["plugin-cache"] // [] | .[]' "$TIERS_FILE" 
 DUPLICATES=0
 while IFS= read -r entry; do
   COUNT=0
-  echo "$OVERWRITE_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
-  echo "$REVIEW_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
-  echo "$SKIP_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
-  echo "$PLUGIN_CACHE_ENTRIES" | grep -qFx "$entry" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$OVERWRITE_ENTRIES" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$REVIEW_ENTRIES" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$SKIP_ENTRIES" && COUNT=$((COUNT + 1))
+  grep -qFx "$entry" <<<"$PLUGIN_CACHE_ENTRIES" && COUNT=$((COUNT + 1))
   if [[ "$COUNT" -gt 1 ]]; then
     echo "  DUPLICATE: $entry appears in $COUNT tiers"
     DUPLICATES=$((DUPLICATES + 1))
@@ -228,7 +232,7 @@ echo ""
 echo "=== Tier content validation ==="
 
 TOTAL=$((TOTAL + 1))
-if echo "$PLUGIN_CACHE_ENTRIES" | grep -qFx "ci/principles/"; then
+if grep -qFx "ci/principles/" <<<"$PLUGIN_CACHE_ENTRIES"; then
   echo "PASS: plugin-cache tier includes ci/principles/"
   PASSED=$((PASSED + 1))
 else
@@ -238,7 +242,7 @@ fi
 
 # --- 9: Review tier includes .github/workflows/*.yml ---
 TOTAL=$((TOTAL + 1))
-if echo "$REVIEW_ENTRIES" | grep -q '\.github/workflows/.*\.yml'; then
+if grep -q '\.github/workflows/.*\.yml' <<<"$REVIEW_ENTRIES"; then
   echo "PASS: review tier includes .github/workflows/*.yml"
   PASSED=$((PASSED + 1))
 else
@@ -249,11 +253,11 @@ fi
 # --- 10: Skip tier includes CLAUDE.md and feature_list.json ---
 TOTAL=$((TOTAL + 1))
 SKIP_HAS_BOTH=true
-if ! echo "$SKIP_ENTRIES" | grep -qFx "CLAUDE.md"; then
+if ! grep -qFx "CLAUDE.md" <<<"$SKIP_ENTRIES"; then
   echo "  MISSING from skip: CLAUDE.md"
   SKIP_HAS_BOTH=false
 fi
-if ! echo "$SKIP_ENTRIES" | grep -qFx "feature_list.json"; then
+if ! grep -qFx "feature_list.json" <<<"$SKIP_ENTRIES"; then
   echo "  MISSING from skip: feature_list.json"
   SKIP_HAS_BOTH=false
 fi
@@ -279,13 +283,24 @@ else
   FAILED=$((FAILED + 1))
 fi
 
+# --- 11b: review tier is limited to the chosen CI platform ---
+TOTAL=$((TOTAL + 1))
+if grep -q 'is skipped entirely. It is neither reviewed nor' "$SKILL_FILE" \
+    && grep -q "is reviewed only for \`jenkins\`" "$SKILL_FILE"; then
+  echo "PASS: SKILL.md limits review-tier files to the CI platform"
+  PASSED=$((PASSED + 1))
+else
+  echo "FAIL: SKILL.md does not limit review-tier files to the CI platform"
+  FAILED=$((FAILED + 1))
+fi
+
 # --- 12: overwrite tier is managed (never discards local edits) ---
 echo ""
 echo "=== Managed overwrite tier ==="
 
 TOTAL=$((TOTAL + 1))
 if grep -q 'cpf-managed-file.sh" apply' "$SKILL_FILE" \
-  && grep -q 'seed the upgrade baseline' "$SKILL_FILE"; then
+  && grep -q 'seeds the upgrade baseline' "$SKILL_FILE"; then
   echo "PASS: init seeds .cpf/upstream-cache via cpf-managed-file.sh apply"
   PASSED=$((PASSED + 1))
 else
@@ -295,13 +310,42 @@ fi
 
 TOTAL=$((TOTAL + 1))
 if grep -q 'Overwrite tier (never discards local edits)' "$SKILL_FILE" \
-  && grep -q '\[keep/replace\] (default keep)' "$SKILL_FILE"; then
+  && grep -q '\[merge/keep/replace\] (default keep)' "$SKILL_FILE" \
+  && grep -q 'Never offer replace: it' "$SKILL_FILE"; then
   echo "PASS: upgrade overwrite tier keeps locally edited files by default"
   PASSED=$((PASSED + 1))
 else
   echo "FAIL: SKILL.md upgrade overwrite tier does not protect local edits"
   FAILED=$((FAILED + 1))
 fi
+
+# --- 12b: what the prompts of upgrade say ---
+# The text without its line breaks.
+SKILL_TEXT="$(tr -s ' \n' ' ' <"$SKILL_FILE")"
+says() { # <label> <text>...
+  local label="$1" text
+  shift
+  TOTAL=$((TOTAL + 1))
+  for text in "$@"; do
+    if [[ "$SKILL_TEXT" != *"$text"* ]]; then
+      echo "FAIL: SKILL.md: $label (no \"$text\")"
+      FAILED=$((FAILED + 1))
+      return
+    fi
+  done
+  echo "PASS: SKILL.md: $label"
+  PASSED=$((PASSED + 1))
+}
+# shellcheck disable=SC2016  # backticks of Markdown
+says "an edited pre-commit: merge is recommended, and what keep means" \
+  'For `pre-commit` recommend merge, and say what keep means' 'the upgrade commit included'
+# shellcheck disable=SC2016
+says "the default image is asked about for every replaced or merged GitLab base" \
+  'or `modified`, `unknown` or `symlink` when the user wants it merged or replaced' \
+  'before anybody merges a kept base by hand'
+# shellcheck disable=SC2016
+says "a review-tier file the project does not have is asked about once, default no" \
+  '`missing:`: the project has no such file' '[y/N] (default no)' 'run the `decline` command'
 
 # --- 13: no projected tier entry is also a plugin-cache path ---
 echo ""

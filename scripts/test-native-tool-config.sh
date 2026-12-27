@@ -1,6 +1,10 @@
 #!/bin/bash
 set -uo pipefail
 
+# shellcheck source=lib/test-env.sh
+# shellcheck disable=SC1091
+source "$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/lib/test-env.sh"
+
 # INFRA-019: native-tool-config-for-hooks acceptance tests.
 # Each of the 11 testing_steps from feature_list.json maps to an assertion
 # in this script. Fixtures live in mktemp_d workdirs; the only external
@@ -166,19 +170,19 @@ fi
 echo ""
 echo "=== 3. missing policy falls back to alpha.11 mode ==="
 FIX="$(new_fixture nopol)"
-mkdir -p "$FIX/node_modules/tool"
-cat >"$FIX/node_modules/tool/helper.sh" <<'EOF'
+mkdir -p "$FIX/tools"
+cat >"$FIX/tools/helper.sh" <<'EOF'
 #!/bin/bash
 echo hi
 EOF
-(cd "$FIX" && git add -f node_modules/tool/helper.sh && git commit -q -m init)
-echo "echo bye" >>"$FIX/node_modules/tool/helper.sh"
+(cd "$FIX" && git add tools/helper.sh && git commit -q -m init)
+echo "echo bye" >>"$FIX/tools/helper.sh"
 : >"$FIX/shfmt.log"
 run_hook "$FORMAT_HOOK" "$FIX" CPF_TEST_SHFMT_LOG="$FIX/shfmt.log"
 # Legacy mode: format ran (or attempted). The acceptance is that the hook
 # emits the deprecation notice rather than silently doing nothing -- the
 # alpha.11 contract is "format unconditionally."
-if echo "$LAST_OUT" | grep -q 'legacy mode'; then
+if grep -q 'legacy mode' <<<"$LAST_OUT"; then
     pass "missing policy emits legacy-mode notice"
 else
     fail "missing policy did not emit legacy-mode notice; got: $LAST_OUT"
@@ -197,7 +201,7 @@ echo "=== 4. verify-quality deprecation notice names v0.2.0 ==="
 FIX="$(new_fixture verifynop)"
 # No .cpf/policy.json on disk. CPF_POLICY_FILE points at the missing file.
 run_hook "$VERIFY_HOOK" "$FIX"
-if echo "$LAST_OUT" | grep -q 'REMOVE AT v0\.2\.0'; then
+if grep -q 'REMOVE AT v0\.2\.0' <<<"$LAST_OUT"; then
     pass "verify-quality stderr contains v0.2.0 deprecation notice"
 else
     fail "verify-quality stderr missing v0.2.0 notice; got: $LAST_OUT"
@@ -211,6 +215,7 @@ echo "=== 5. severity=warning -> exit 0 with WARNING ==="
 FIX="$(new_fixture sevwarn)"
 write_policy "$FIX" '{
   "hooks": {
+    "prettier": { "include": ["**/*.md"] },
     "post-edit": { "severity": "warning" }
   }
 }'
@@ -229,7 +234,7 @@ LAST_OUT="$(
         bash "$POSTEDIT_HOOK" <<<"$INPUT_JSON" 2>&1
 )" && LAST_RC=0 || LAST_RC=$?
 if [[ "$LAST_RC" -eq 0 ]] \
-    && echo "$LAST_OUT" | grep -q 'WARNING'; then
+    && grep -q 'WARNING' <<<"$LAST_OUT"; then
     pass "severity=warning -> exit 0 + WARNING log"
 else
     fail "severity=warning failed: rc=$LAST_RC out=$LAST_OUT"
@@ -243,6 +248,7 @@ echo "=== 6. severity=error -> exit 2 ==="
 FIX="$(new_fixture severr)"
 write_policy "$FIX" '{
   "hooks": {
+    "prettier": { "include": ["**/*.md"] },
     "post-edit": { "severity": "error" }
   }
 }'
@@ -276,8 +282,8 @@ SCOPE_PATTERN='(--ignore-path|--exclude|--config[ =])'
 HITS=0
 for hook in "$FORMAT_HOOK" "$VERIFY_HOOK" "$POSTEDIT_HOOK" "$DISPATCH_LIB"; do
     while IFS= read -r line; do
-        if echo "$line" | grep -qE "$TOOLS_PATTERN" \
-            && echo "$line" | grep -qE "$SCOPE_PATTERN"; then
+        if grep -qE "$TOOLS_PATTERN" <<<"$line" \
+            && grep -qE "$SCOPE_PATTERN" <<<"$line"; then
             echo "  hit: $hook -> $line"
             HITS=$((HITS + 1))
         fi
@@ -306,14 +312,14 @@ write_policy "$FIX" '{
 }'
 CPF_POLICY_FILE="$FIX/.cpf/policy.json" \
     bash "$GENERATOR" --project-dir "$FIX" >/dev/null 2>&1
-HOOK_FRAGMENT="$(bash "$FRAGMENT_HELPER" emit-find-fragment "$FIX" | tr -d '\n' | sed 's/[[:space:]]\+$//')"
+HOOK_FRAGMENT="$(bash "$FRAGMENT_HELPER" emit-find-fragment "$FIX" | tr -d '\n' | sed 's/[[:space:]]*$//')"
 # Reproduce the ci-base inline loop verbatim.
 INLINE_FRAGMENT=""
 while IFS= read -r glob || [ -n "$glob" ]; do
     case "$glob" in '' | \#*) continue ;; esac
     INLINE_FRAGMENT="$INLINE_FRAGMENT -not -path '$glob'"
 done <"$FIX/.cpf/shellcheck-excludes.txt"
-INLINE_FRAGMENT="$(echo "$INLINE_FRAGMENT" | sed 's/^[[:space:]]\+//;s/[[:space:]]\+$//')"
+INLINE_FRAGMENT="$(echo "$INLINE_FRAGMENT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 if [[ "$HOOK_FRAGMENT" == "$INLINE_FRAGMENT" ]]; then
     pass "hook fragment == ci-base inline fragment"
 else

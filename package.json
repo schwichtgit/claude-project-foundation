@@ -10,5 +10,8 @@
     "format": "bash scripts/lint.sh --fix prettier markdownlint",
     "format:check": "bash scripts/lint.sh",
     "lint": "bash scripts/lint.sh"
+  },
+  "overrides": {
+    "katex": "0.18.2"
   }
 }
